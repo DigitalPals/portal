@@ -110,8 +110,10 @@ scripts/on-beast.sh "Portal container test" python3 scripts/test-container.py po
 python3 scripts/test-sidecar.py portal:dev            # the real Tailscale image, without a login
 python3 scripts/test-mounts.py                        # real mounts are refused
 python3 scripts/test-image-import.py IMAGE            # a real docker save goes through the importer
+sudo python3 scripts/test-installer.py IMAGE          # a real installation, up to the Tailscale link, with a terminal
 ```
 
-The last four use a lease of `agent-resource`, or a GitHub runner. The first of them runs on The Beast, because building
-the image needs the internet and The Dragon's firewall gives containers none. None of them joins a tailnet: signing in, HTTPS
+The last one changes the machine it runs on, so it only runs on a GitHub runner. The others use a lease of
+`agent-resource`, or a GitHub runner. The container test runs on The Beast, because building the image needs the
+internet and The Dragon's firewall gives containers none. None of them joins a tailnet: signing in, HTTPS
 certificates and access from another device need a person.

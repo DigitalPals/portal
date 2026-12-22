@@ -492,17 +492,17 @@ def ensure_path(path, directory=False, uid=0, private=True):
     for part in [*reversed(path.parents), path]:
         info = part.lstat()
         if stat.S_ISLNK(info.st_mode):
-            fail("unsafe_path", "Symbolic links are forbidden in managed paths")
+            fail("unsafe_path", str(part) + " is a symbolic link, which Portal does not follow")
         if part != path or directory:
             if not stat.S_ISDIR(info.st_mode):
-                fail("unsafe_path", "A managed path component is not a directory")
+                fail("unsafe_path", str(part) + " is not a folder")
         elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            fail("unsafe_path", "Managed files must be regular files without hard links")
+            fail("unsafe_path", str(part) + " is not a regular file with one name")
         if part == path:
             if info.st_uid != uid or info.st_mode & (0o077 if private else 0o022):
-                fail("ownership_mismatch", "Managed path ownership or permissions do not match")
+                fail("ownership_mismatch", str(part) + " has the wrong owner or permissions. " + ("Only its owner, user " + str(uid) + ", may use it" if private else "It must belong to root, and nobody else may write to it: chown root:root and chmod go-w"))
         elif info.st_uid != 0 or info.st_mode & 0o022:
-            fail("unsafe_path", "Managed parent directories must be root-owned and not writable by others")
+            fail("unsafe_path", str(part) + " must belong to root, and nobody else may write to it: chown root:root and chmod go-w")
     return path
 
 

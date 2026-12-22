@@ -1367,6 +1367,14 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaises(d.DeployError):
                 d.ensure_path(path)
 
+    def test_a_folder_that_others_can_write_to_is_named_with_the_remedy(self):
+        # Like /opt on some machines. /tmp is one everywhere.
+        for private in (True, False):
+            with self.assertRaises(d.DeployError) as raised:
+                d.ensure_path("/tmp", directory=True, private=private)
+            self.assertIn("/tmp has the wrong owner or permissions", str(raised.exception))
+        self.assertIn("chmod go-w", str(raised.exception))
+
     def test_command_line_needs_root_and_a_known_command(self):
         for argv, code, text in ((["status"], 1, b"sudo"), (["reinstall"], 2, b"invalid choice"), ([], 2, b"required"),
                                  (["passkey", "--add", "--reset"], 2, b"not allowed")):

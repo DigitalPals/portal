@@ -2144,11 +2144,8 @@ mod tests {
         for user in [
             "john",
             "j.doe-2",
-            "_svc$",
-            "CORP\\john",
             "john@corp.example",
             "john%h",
-            "$HOME",
             "root+token",
             "John Smith",
             "Jörg",
@@ -2157,6 +2154,11 @@ mod tests {
         ] {
             assert!(validate_target("host", 22, user).is_ok(), "{user}");
             assert!(!refused_by_ssh(user), "{user}");
+        }
+        // Ubuntu's ssh refuses these by itself and says so. Others need them, for Active
+        // Directory and for service accounts, so Portal leaves it to ssh.
+        for user in ["_svc$", "$HOME", "CORP\\john"] {
+            assert!(validate_target("host", 22, user).is_ok(), "{user}");
         }
         for user in [
             "-oX", "a -b", "a\\", "a'b", "a\"b", "a`b", "a;b", "a&b", "a|b", "a<b", "a>b", "$(id)",

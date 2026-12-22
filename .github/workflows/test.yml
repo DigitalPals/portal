@@ -74,11 +74,12 @@ jobs:
         run: python3 scripts/test-container.py portal:ci
       - name: Validate pinned Tailscale networking
         run: python3 scripts/test-sidecar.py portal:ci
-      - name: Validate real Docker image import
+      - name: Validate real Docker image import and a real installation
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
           docker tag portal:ci "localhost/portal:$version"
           python3 scripts/test-image-import.py "localhost/portal:$version"
+          sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-installer.py "localhost/portal:$version"
       - name: Validate real bind-mount guards
         run: sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-mounts.py
 
