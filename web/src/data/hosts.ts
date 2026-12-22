@@ -9,7 +9,7 @@ export const findHost = (id: string | undefined): Host | undefined =>
 export const findGroup = (id: string | undefined): HostGroup | undefined =>
   sync.services.hosts.payload.groups.find((group) => group.id === id);
 
-/** A draft with every field the desktop requires. Not saved until `saveHost`. */
+/** A draft with every field a host has. Not saved until `saveHost`. */
 export function newHost(init: Partial<Host> = {}): Host {
   const at = now();
   return {
@@ -18,10 +18,8 @@ export function newHost(init: Partial<Host> = {}): Host {
   };
 }
 
-// The desktop compares whole payloads and uploads its own form when they differ.
-// That form has no connection details, and `updated_at` equals `created_at`
-// (canonical_hosts_payload in src/hub/sync.rs). Anything else here would make
-// every edit bounce back and forth.
+// The form in which hosts are synced since the old desktop app: without connection
+// details, and `updated_at` equals `created_at`. So only real changes are saved.
 function tidy(host: Host): Host {
   host.name = host.name.trim();
   host.hostname = host.hostname.trim();
@@ -60,7 +58,7 @@ export function saveHost(draft: Host, base: Host | undefined = findHost(draft.id
 /** Where deleted items stood, so undo puts them back in place. */
 const places = new Map<string, number>();
 
-/** Hosts that jump through this one keep their setting, like on the desktop. */
+/** Hosts that jump through this one keep their setting. */
 export function deleteHost(id: string): Promise<void> {
   return edit("hosts", ({ hosts }) => {
     const at = hosts.findIndex((host) => host.id === id);
@@ -123,8 +121,7 @@ export function deleteGroup(id: string): Promise<void> {
   });
 }
 
-// What this browser learned about a host. The desktop keeps the same details out
-// of the synced profile, so they live in local storage here.
+// What this browser learned about a host. It is not synced.
 
 export interface HostFacts { os?: string; connected?: string }
 const FACTS = "portal.hosts";
@@ -143,7 +140,7 @@ export function lastConnected(host: Host): string | undefined {
 export type HostField = "name" | "hostname" | "port" | "username";
 export type HostErrors = Partial<Record<HostField, string>>;
 
-/** The desktop's rules (src/validation.rs). The port may still be the text of an input. */
+/** The port may still be the text of an input. */
 export function validateHost(draft: { name: string; hostname: string; port: number | string; username: string }): HostErrors {
   const errors: HostErrors = {};
   if (!draft.name.trim()) errors.name = "Enter a name.";

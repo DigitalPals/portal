@@ -10,7 +10,7 @@ import { entriesOf } from "./entries";
 import { askPasskey, CANNOT_OPEN, newSecret, seal, secretId, unseal, type PasskeyKey } from "./passkey";
 import { clearKeys, loadKey, saveKey } from "./store";
 
-// One random secret encrypts everything this client puts in the vault. The Hub has
+// One random secret encrypts everything this client puts in the vault. The server has
 // it sealed for each of the owner's passkeys, so signing in opens the vault. The
 // first sign-in makes the secret. It is only ever in memory, as bytes, and is wiped
 // at sign-out.
@@ -152,7 +152,7 @@ async function openWith(key: PasskeyKey, mine: number): Promise<boolean> {
   }
 }
 
-/** The Hub keeps the first copy for each passkey, and copies of one secret only. */
+/** The server keeps the first copy for each passkey, and copies of one secret only. */
 const give = async (key: PasskeyKey, value: Bytes): Promise<string> => {
   const sealed = await seal(key, value);
   await request("PUT", `${PASSKEYS}/${key.credential}`, { sealed_secret: sealed, secret_id: await secretId(value) });
@@ -208,7 +208,7 @@ async function unlock(mine: number): Promise<void> {
   await first;
   if (mine !== generation) throw new Error(GONE);
   if (secret) return;
-  // The Hub may have been away at the start. Another passkey can still fit when this one does not.
+  // The server may have been away at the start. Another passkey can still fit when this one does not.
   if (own && await openWith(own, mine).catch((error) => { if (error instanceof ApiError || mine !== generation) throw error; return false; })) return;
   const passkeys = await listPasskeys();
   const able = passkeys.filter((item) => item.sealed_secret);

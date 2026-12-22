@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "mock": "node dev/mock-hub.mjs",
+    "mock": "node dev/mock-server.mjs",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

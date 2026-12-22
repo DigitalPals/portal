@@ -34,8 +34,8 @@
 .host-name { font-weight: 550; line-height: 21px; }
 .host-line { grid-column: 2 / -1; display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-2); font-size: 13px; }
 .host-line > .badge { flex: none; }
-.host-card[data-desktop] .os-tile { opacity: .55; }
-.host-card[data-desktop] .host-name { color: var(--text-2); }
+.host-card[data-closed] .os-tile { opacity: .55; }
+.host-card[data-closed] .host-name { color: var(--text-2); }
 /* Tags that do not fit wrap onto a second line, out of sight. */
 .host-side { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 5px; min-width: 0; height: 20px; overflow: hidden; }
 .host-side::before { content: ""; width: 1px; height: 20px; margin-right: -6px; }
@@ -70,16 +70,13 @@
 .running-item:focus-visible { outline-offset: -2px; }
 .running-time { margin-left: auto; padding-left: 6px; font-size: 12px; font-weight: 450; color: var(--text-2); white-space: nowrap; }
 
-/* Shown only when the Hub takes longer than a blink. */
+/* Shown only when the server takes longer than a blink. */
 .hosts-loading { animation: appear 160ms 140ms backwards; }
 @keyframes appear { from { opacity: 0; } }
 .skeleton-title { width: 96px; height: 12px; border-radius: 6px; }
 
 .first-run { max-width: 440px; margin: 0 auto; }
 .first-run .empty { margin-bottom: 28px; }
-.first-run-note { display: flex; gap: 12px; padding: 16px 4px 0; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
-.first-run-note .icon { margin-top: 2px; }
-.first-run-note strong { font-weight: 600; color: var(--text); }
 
 .section-title:disabled { cursor: default; background: none !important; color: var(--text-2) !important; }
 .section-title:disabled > .icon { opacity: .4; }

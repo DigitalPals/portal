@@ -2,7 +2,7 @@ export type Bytes = Uint8Array<ArrayBuffer>;
 
 export const utf8 = (text: string): Bytes => new TextEncoder().encode(text) as Bytes;
 
-/** Throws on anything that is not padded standard base64, like the desktop. */
+/** Throws on anything that is not padded standard base64. */
 export function fromBase64(text: string): Bytes {
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4) throw new Error("invalid base64");
   const raw = atob(text);
@@ -22,5 +22,5 @@ export const fromBase64Url = (text: string): Bytes => fromBase64(text.replace(/-
 export const toBase64Url = (buffer: ArrayBuffer): string =>
   toBase64(new Uint8Array(buffer)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-/** The desktop's limit for a private key file. */
+/** The limit for a private key file. */
 export const MAX_KEY_BYTES = 1024 * 1024;

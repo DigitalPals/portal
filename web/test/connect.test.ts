@@ -1,7 +1,7 @@
 import { createStore } from "solid-js/store";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "./browser";
-import { host } from "./fake-hub";
+import { host } from "./fake-server";
 import type { VaultAccess } from "../src/vault/vault";
 
 const key = (id: string) => ({ id, name: id });
@@ -146,7 +146,7 @@ describe("connecting", () => {
     connect({ ...server, username: " " });
     expect(state.overlays[0]).toMatchObject({ kind: "host", focus: "username" });
     connect({ ...server, protocol: "vnc" });
-    expect(state.toasts[0]).toMatch(/desktop app/);
+    expect(state.toasts[0]).toMatch(/can't open remote desktops/);
     await settle();
     expect(tabs).toHaveLength(0);
   });

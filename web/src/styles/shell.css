@@ -69,7 +69,7 @@
 .sidebar-foot { margin-top: auto; }
 
 /* Always there, so the message moves nothing. In a full bar only its dot fits. */
-.hub-state { flex: 1; display: flex; justify-content: flex-end; min-width: 40px; container-type: inline-size; }
+.sync-state { flex: 1; display: flex; justify-content: flex-end; min-width: 40px; container-type: inline-size; }
 .banner { display: flex; align-items: center; gap: 8px; min-width: 0; height: 28px; margin: 0 4px 0 auto; padding: 0 12px; border-radius: 14px; font-size: 12.5px; font-weight: 550; color: color-mix(in srgb, var(--warn) 60%, var(--text)); background: color-mix(in srgb, var(--warn) 13%, transparent); white-space: nowrap; animation: fade 200ms; }
 @container (max-width: 330px) { .banner { padding: 0 10px; } .banner-text { display: none; } }
 
@@ -100,7 +100,7 @@
   .input, .input.code, .select, .search > input, .tag-input > input { font-size: 16px; } /* stops iOS from zooming in on focus */
   .terminal-actions .wide, .btn > .wide { display: none; }
   /* There is no room in the tabs, so it floats over the page. A terminal says it itself. */
-  .hub-state { flex: 0; min-width: 0; container-type: normal; }
+  .sync-state { flex: 0; min-width: 0; container-type: normal; }
   .banner { visibility: visible; position: fixed; bottom: calc(68px + env(safe-area-inset-bottom)); left: 50%; translate: -50%; height: 34px; margin: 0; padding: 0 15px; border-radius: 17px; z-index: 3; background: color-mix(in srgb, var(--warn) 13%, var(--surface)); box-shadow: var(--shadow), 0 0 0 1px var(--border); }
   .banner-text { display: inline; }
   .app[data-terminal] .banner { display: none; }

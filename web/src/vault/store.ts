@@ -2,7 +2,7 @@ import type { PasskeyKey } from "./passkey";
 
 // Keeps the key of the passkey that signed in, so that a reload opens the vault
 // without another question. It opens nothing without the sealed secret, which the
-// Hub only gives to who is signed in. It goes when the page sees that nobody is.
+// server only gives to who is signed in. It goes when the page sees that nobody is.
 
 export interface StoredKey extends PasskeyKey { user: string }
 

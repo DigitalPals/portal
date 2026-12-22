@@ -10,7 +10,7 @@ import { isIpv6, validateHost } from "./hosts";
 import { sync } from "./sync";
 import { openTab, type Target } from "./tabs";
 
-// Chosen in this browser: the desktop does not sync its own default key.
+// Chosen in this browser.
 const DEFAULT_KEY = "portal.defaultKey";
 const [chosenKey, setChosenKey] = createSignal(readStorage<string | null>(localStorage, DEFAULT_KEY, null));
 export function setDefaultKey(id: string | undefined): void {
@@ -56,7 +56,7 @@ async function open(name: string, target: Target, host: Host | undefined, run: s
 /** Start a new session on a saved host, optionally typing a command once it is up. */
 export function connect(host: Host, run?: string): void {
   if (host.protocol === "vnc") {
-    toast("Remote desktops open in the Portal desktop app only.", { kind: "info" });
+    toast("Portal can't open remote desktops.", { kind: "info" });
     return;
   }
   if (!host.username.trim()) {

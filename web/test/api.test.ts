@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { windowEvents } from "./browser";
-import { FakeStream, json } from "./fake-hub";
+import { FakeStream, json } from "./fake-server";
 import { eventParser, readEvents } from "../src/api/events";
 import { api, sessionKey, setSessionKey, socketProtocols } from "../src/api/http";
 import { checkSession, guardSignOut, session, signIn, signOut, signOutEverywhere, takePasskeyKey } from "../src/api/session";
@@ -67,7 +67,7 @@ describe("the session key", () => {
 });
 
 describe("signing out", () => {
-  it("works without the Hub", async () => {
+  it("works without the server", async () => {
     answer = () => { throw new TypeError("network"); };
     await signOut();
     expect(sessionKey()).toBe("");
@@ -81,9 +81,9 @@ describe("signing out", () => {
     expect(session().state).toBe("signed-in");
   });
 
-  it("signs out everywhere only when the Hub did it", async () => {
+  it("signs out everywhere only when the server did it", async () => {
     answer = () => { throw new TypeError("network"); };
-    await expect(signOutEverywhere()).rejects.toThrow("Can't reach your Hub");
+    await expect(signOutEverywhere()).rejects.toThrow("Can't reach Portal");
     expect(session().state).toBe("signed-in");
     answer = () => new Response(null, { status: 204 });
     await signOutEverywhere();
@@ -124,7 +124,7 @@ describe("event streams", () => {
     await done;
   });
 
-  it("ends when the Hub closes the stream, and gives up on a silent one", async () => {
+  it("ends when the server closes the stream, and gives up on a silent one", async () => {
     vi.useFakeTimers();
     answer = (path, init) => new FakeStream(path, init.signal).response;
     const ended = vi.fn();
@@ -139,7 +139,7 @@ describe("event streams", () => {
 });
 
 describe("signing in", () => {
-  it("opens the vault with the same answer, which the Hub does not get", async () => {
+  it("opens the vault with the same answer, which the server does not get", async () => {
     const bodies: string[] = [];
     answer = (path, init) => {
       bodies.push(init.body as string);

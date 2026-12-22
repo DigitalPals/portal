@@ -5,7 +5,7 @@ import type { Plugin } from "vite";
 import solid from "vite-plugin-solid";
 import { defineConfig } from "vitest/config";
 
-/** The Hub embeds dist/ and serves the .br file when the browser accepts it. */
+/** The server embeds dist/ and serves the .br file when the browser accepts it. */
 function precompress(): Plugin {
   const walk = (dir: string): string[] =>
     readdirSync(dir).flatMap((name) => {
@@ -30,15 +30,15 @@ function precompress(): Plugin {
   };
 }
 
-// `npm run dev` proxies to a real Hub (PORTAL_HUB=http://portal-hub.localhost:8080)
-// or, by default, to the mock Hub started with `npm run mock`.
-const hub = process.env.PORTAL_HUB ?? "http://127.0.0.1:8787";
+// `npm run dev` proxies to a real server (PORTAL_SERVER=http://portal.localhost:8080)
+// or, by default, to the mock server started with `npm run mock`.
+const server = process.env.PORTAL_SERVER ?? "http://127.0.0.1:8787";
 const proxy = {
-  target: hub,
+  target: server,
   ws: true,
   changeOrigin: true,
-  // The Hub accepts cookie requests from its own origin only.
-  headers: { origin: new URL(hub).origin },
+  // The server accepts cookie requests from its own origin only.
+  headers: { origin: new URL(server).origin },
 };
 
 export default defineConfig({

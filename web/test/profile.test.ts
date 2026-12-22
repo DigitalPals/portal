@@ -1,17 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FakeHub, FakeStream, host } from "./fake-hub";
+import { FakeServer, FakeStream, host } from "./fake-server";
 import {
   deleteGroup, deleteHost, duplicateHost, findHost, hostOs, lastConnected, newGroup, newHost, noteHost, restoreHost, saveGroup, saveHost, validateHost,
 } from "../src/data/hosts";
 import { deleteSnippet, newSnippet, restoreSnippet, saveSnippet } from "../src/data/snippets";
 import { startSync, sync } from "../src/data/sync";
 
-let hub: FakeHub;
+let server: FakeServer;
 let stop: () => void;
-const saved = () => hub.services.hosts.payload as { hosts: any[]; groups: any[] };
+const saved = () => server.services.hosts.payload as { hosts: any[]; groups: any[] };
 beforeEach(async () => {
   FakeStream.all = [];
-  hub = new FakeHub([host(1), host(2, { hub_routing: "hub" } as never), host(3)]);
+  server = new FakeServer([host(1), host(2, { hub_routing: "server" } as never), host(3)]);
   stop = startSync();
   await vi.waitFor(() => expect(sync.ready).toBe(true));
 });
@@ -19,7 +19,7 @@ afterEach(() => stop());
 const id = (n: number) => host(n).id;
 
 describe("hosts", () => {
-  it("writes a new host in the desktop's own form", async () => {
+  it("writes a new host in the form that is synced", async () => {
     await saveHost({ ...newHost(), updated_at: "2027-01-01T00:00:00Z", name: " web ", hostname: " example.net ", notes: "  ", tags: [" a ", ""], group_id: "", detected_os: "debian", last_connected: "x", auth: { type: "public_key" } });
     const { id: _id, created_at, updated_at, ...rest } = saved().hosts[3];
     expect(rest).toEqual({
@@ -32,24 +32,24 @@ describe("hosts", () => {
   it("changes only what the user changed", async () => {
     const base = structuredClone(host(2));
     const draft = { ...base, name: "renamed", notes: "hello" };
-    hub.announce = false;
-    hub.change("hosts", (payload) => { payload.hosts[1].username = "root"; payload.hosts[1].port_forwards = []; });
+    server.announce = false;
+    server.change("hosts", (payload) => { payload.hosts[1].username = "root"; payload.hosts[1].port_forwards = []; });
     await saveHost(draft, base);
-    expect(saved().hosts[1]).toEqual({ ...host(2), hub_routing: "hub", name: "renamed", notes: "hello", username: "root", port_forwards: [] });
+    expect(saved().hosts[1]).toEqual({ ...host(2), hub_routing: "server", name: "renamed", notes: "hello", username: "root", port_forwards: [] });
     await saveHost({ ...findHost(id(2))!, notes: "" });
     expect("notes" in saved().hosts[1]).toBe(false);
   });
 
   it("sends nothing when nothing changed", async () => {
-    hub.requests = [];
+    server.requests = [];
     await saveHost(findHost(id(1))!);
-    expect(hub.requests).toHaveLength(0);
+    expect(server.requests).toHaveLength(0);
   });
 
   it("says when the host is gone", async () => {
     const draft = { ...host(1), name: "late" };
-    hub.announce = false;
-    hub.change("hosts", (payload) => { payload.hosts.shift(); });
+    server.announce = false;
+    server.change("hosts", (payload) => { payload.hosts.shift(); });
     await expect(saveHost(draft)).rejects.toThrow("host-1 was deleted on another device.");
     expect(saved().hosts).toHaveLength(2);
   });
@@ -70,7 +70,7 @@ describe("hosts", () => {
     const copy = await duplicateHost(id(2));
     expect(copy.name).toBe("host-2 copy");
     expect(copy.id).not.toBe(id(2));
-    expect(saved().hosts[3]).toMatchObject({ hub_routing: "hub", hostname: "h2.example.net" });
+    expect(saved().hosts[3]).toMatchObject({ hub_routing: "server", hostname: "h2.example.net" });
     expect(saved().hosts[3].port_forwards[0].id).not.toBe("f1");
     expect((await duplicateHost(id(2))).name).toBe("host-2 copy 2");
   });
@@ -87,26 +87,26 @@ describe("hosts", () => {
   });
 
   it("remembers the system and last connection in this browser only", () => {
-    hub.requests = [];
+    server.requests = [];
     noteHost(id(1), { os: "debian" });
     noteHost(id(1), { connected: "2026-12-21T10:00:00Z" });
     expect(hostOs(findHost(id(1)))).toBe("debian");
     expect(lastConnected(findHost(id(1))!)).toBe("2026-12-21T10:00:00Z");
     expect(lastConnected({ ...host(1), last_connected: "2026-12-22T10:00:00.123456789Z" })).toBe("2026-12-22T10:00:00.123456789Z");
-    expect(hub.requests).toHaveLength(0);
+    expect(server.requests).toHaveLength(0);
   });
 });
 
 it("saves, deletes and restores snippets", async () => {
-  const snippets = () => hub.services.snippets.payload.snippets;
+  const snippets = () => server.services.snippets.payload.snippets;
   const first = newSnippet({ name: "disk", command: " df -h ", description: " " });
   await saveSnippet(first);
   await saveSnippet(newSnippet({ name: "second", command: "ls" }));
   expect(Object.keys(snippets()[0]).sort()).toEqual(["command", "created_at", "host_ids", "id", "name", "tags", "updated_at"]);
   expect(snippets()[0].command).toBe("df -h");
-  hub.requests = [];
+  server.requests = [];
   await saveSnippet({ ...snippets()[0] });
-  expect(hub.requests).toHaveLength(0);
+  expect(server.requests).toHaveLength(0);
   const copy = structuredClone(snippets()[0]);
   await deleteSnippet(first.id);
   expect(snippets().map((item: any) => item.name)).toEqual(["second"]);

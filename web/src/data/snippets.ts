@@ -6,7 +6,7 @@ import { edit, sync } from "./sync";
 export const findSnippet = (id: string | undefined): Snippet | undefined =>
   sync.services.snippets.payload.snippets.find((snippet) => snippet.id === id);
 
-/** A draft with every field the desktop requires. Not saved until `saveSnippet`. */
+/** A draft with every field a snippet has. Not saved until `saveSnippet`. */
 export function newSnippet(init: Partial<Snippet> = {}): Snippet {
   const at = now();
   return { id: crypto.randomUUID(), name: "", command: "", tags: [], host_ids: [], created_at: at, updated_at: at, ...plain(init) };

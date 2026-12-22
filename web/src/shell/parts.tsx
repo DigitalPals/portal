@@ -20,7 +20,7 @@ export function createParts<K extends string>(files: Record<K, () => Promise<Par
   return {
     get: (name: K): Part | undefined => parts()[name],
     load,
-    /** Not part of the first load, but there before anyone needs them, and before a Hub update takes the files away. */
+    /** Not part of the first load, but there before anyone needs them, and before a server update takes the files away. */
     prefetch: () => { for (const name in files) load(name).catch(() => {}); },
   };
 }

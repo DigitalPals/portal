@@ -5,7 +5,7 @@ import { ApiError, api, sessionKey } from "../api/http";
 import type { Payloads, ServiceName, SyncResponse } from "../api/types";
 import { same } from "./patch";
 
-// Profile data lives on the Hub. The store shows the Hub's copy with unsaved local
+// Profile data lives on the server. The store shows the server's copy with unsaved local
 // edits applied on top. An edit is a function on the payload, so after a revision
 // conflict it is applied again to the newer payload instead of overwriting it.
 //
@@ -28,14 +28,14 @@ const empty = (): Services => ({
 const [sync, setStore] = createStore<{ ready: boolean; error?: string; services: Services }>({ ready: false, services: empty() });
 const [online, setOnline] = createSignal(true);
 const [unsaved, setUnsaved] = createSignal(0);
-/** `unsaved` counts edits the Hub does not have yet, for example while offline. */
+/** `unsaved` counts edits the server does not have yet, for example while offline. */
 export { sync, online, unsaved };
 
 let remote = empty();
 let queue: Edit[] = [];
 /** The user whose edits these are. */
 let owner = "";
-/** The Hub has newer data than `remote`, or nothing was loaded yet. */
+/** The server has newer data than `remote`, or nothing was loaded yet. */
 let stale = true;
 /** Revisions announced during a request. They are compared once it is done. */
 let announced: Revisions | undefined;
@@ -60,7 +60,7 @@ function normalize(services: Services): Services {
 const behind = (revisions: Revisions): boolean =>
   names.some((name) => revisions[name] !== undefined && revisions[name] !== remote[name].revision);
 
-/** The Hub's payload with `edits` applied. An edit that throws is left out and reported. */
+/** The server's payload with `edits` applied. An edit that throws is left out and reported. */
 function withEdits(name: ServiceName, edits: Edit[], refused?: (edit: Edit, error: unknown) => void): unknown {
   let payload: unknown = structuredClone(remote[name].payload);
   for (const edit of edits) {
@@ -112,7 +112,7 @@ function changes(edits: Edit[]): Record<string, unknown> | undefined {
   return Object.keys(services).length ? services : undefined;
 }
 
-// 502 to 504 come from a proxy in front of a Hub that is restarting.
+// 502 to 504 come from a proxy in front of a server that is restarting.
 const unreachable = (error: unknown): boolean => error instanceof ApiError && [0, 502, 503, 504].includes(error.status);
 /** A connection that died without a word would hold up everything after it. */
 const limit = () => AbortSignal.timeout(30_000);
@@ -154,7 +154,7 @@ async function work(mine: number): Promise<void> {
       queue = queue.filter((edit) => !sent.includes(edit));
       if (announced && behind(announced)) stale = true;
       failures = 0;
-      // A stream from before the Hub was away can look open while it is dead.
+      // A stream from before the server was away can look open while it is dead.
       if (!online()) connect();
       batch(() => {
         show();
@@ -167,7 +167,7 @@ async function work(mine: number): Promise<void> {
       if (mine !== generation) return;
       if (reading) stale = true;
       if (unreachable(error)) {
-        // Edits stay queued. When the Hub did save but its answer got lost, the retry
+        // Edits stay queued. When the server did save but its answer got lost, the retry
         // meets a newer revision, reads it and finds nothing left to change.
         setOnline(false);
         if (!sync.ready) setStore("error", (error as Error).message);
@@ -210,9 +210,9 @@ export function refresh(): Promise<void> {
 }
 
 /**
- * Change synced data. Shows at once, then saves. While the Hub is out of reach the
+ * Change synced data. Shows at once, then saves. While the server is out of reach the
  * edit waits and the promise stays open. It rejects, and the change disappears
- * again, when the Hub refuses it or `apply` throws. `apply` can run several times:
+ * again, when the server refuses it or `apply` throws. `apply` can run several times:
  * look items up by id and do nothing when they are gone.
  */
 export function edit<K extends ServiceName>(service: K, apply: (draft: Payloads[K]) => void): Promise<void> {
@@ -258,7 +258,7 @@ export function startSync(user = ""): () => void {
       }
     }).catch(() => {}).then(() => {
       if (signal.aborted) return;
-      // One dropped stream says little. After a second one a read finds out whether the Hub is gone.
+      // One dropped stream says little. After a second one a read finds out whether the server is gone.
       if (++drops > 1) void refresh();
       reopen = setTimeout(connect, Math.min(30_000, 500 * 2 ** drops));
     });
@@ -273,7 +273,7 @@ export function startSync(user = ""): () => void {
     else if (!online() || Date.now() - hiddenAt > 60_000) connect();
   };
   const back = () => connect();
-  // Not taken at its word: the Hub can still be reachable, for example on this computer.
+  // Not taken at its word: the server can still be reachable, for example on this computer.
   const lost = () => void refresh();
 
   void refresh();

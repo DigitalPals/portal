@@ -20,7 +20,7 @@ export function installBrowser(): void {
   vi.stubGlobal("localStorage", memoryStorage());
   vi.stubGlobal("sessionStorage", memoryStorage());
   vi.stubGlobal("document", page);
-  vi.stubGlobal("location", new URL("http://hub.test/"));
+  vi.stubGlobal("location", new URL("http://portal.test/"));
   vi.stubGlobal("history", { replaceState() {}, pushState() {} });
   vi.stubGlobal("addEventListener", windowEvents.addEventListener.bind(windowEvents));
   vi.stubGlobal("removeEventListener", windowEvents.removeEventListener.bind(windowEvents));

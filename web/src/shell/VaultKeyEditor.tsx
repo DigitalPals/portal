@@ -65,8 +65,8 @@ export function VaultKeyEditor(props: { reopen?: VaultKey; done?: () => void; on
   return (
     <Dialog title={props.reopen ? `Unlock ${props.reopen.name} for your passkey` : "Add key"} width={580} onClose={props.onClose} onSubmit={save}
       description={props.reopen
-        ? "This key was added in Portal desktop or before a passkey reset, so your passkey can't open it. Choose the same key file once. Portal desktop keeps its own copy."
-        : "The key is encrypted in this browser before it goes to the Hub. Only your passkey opens it, so keep the key file too: nobody can recover the key when you lose your passkey."}
+        ? "This key was added in the old desktop app or before a passkey reset, so your passkey can't open it. Choose the same key file once."
+        : "The key is encrypted in this browser before it goes to the server. Only your passkey opens it, so keep the key file too: nobody can recover the key when you lose your passkey."}
       footer={<>
         <span class="start editor-failure" role="alert">{failure()}</span>
         <Button onClick={props.onClose}>Cancel</Button>

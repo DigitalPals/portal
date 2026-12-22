@@ -15,7 +15,7 @@ import { vaultKey, vaultKeys } from "../vault/entries";
 import { openOverlay } from "./overlays";
 import "../styles/overlays.css";
 
-/** "vault" and "file" are both the desktop's public_key. "file" and "prompts" only show for a host that has them. */
+/** "vault" and "file" are both public_key. "file" and "prompts" only show for a host that has them. */
 type SignIn = "vault" | "agent" | "password" | "file" | "prompts";
 const signInOf = (auth: AuthMethod): SignIn =>
   auth.type === "public_key" ? (auth.vault_key_id ? "vault" : "file") : auth.type === "keyboard_interactive" ? "prompts" : auth.type;
@@ -61,13 +61,13 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   // An empty id means "vault key" is chosen while the vault has none.
   const chosenKey = () => { const id = draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined; return vaultKey(id ?? undefined)?.id ?? id; };
   const signInHint = (): string => {
-    const here = defaultKey() ? `Here the vault key ${defaultKey()!.name} signs in.` : "Here the server asks for a password in the terminal.";
+    const here = defaultKey() ? `The vault key ${defaultKey()!.name} signs in.` : "The server asks for a password in the terminal.";
     switch (signIn()) {
       case "vault": return "";
       case "password": return "You type it in the terminal. Portal does not store it.";
       case "prompts": return "The server asks its questions in the terminal, for example for a code.";
-      case "agent": return `Portal desktop uses your SSH agent. ${here}`;
-      case "file": return `Portal desktop uses ${(draft.auth as { key_path?: string | null }).key_path ?? "the key files on your computer"}. ${here}`;
+      case "agent": return here;
+      case "file": return `A browser can't use ${(draft.auth as { key_path?: string | null }).key_path ?? "the key files on your computer"}. ${here}`;
     }
   };
 
@@ -124,7 +124,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
     work.push(saveHost(next, base));
     done = true;
     props.onClose();
-    // The change is on screen already. When the Hub refuses it, offer the text back.
+    // The change is on screen already. When the server refuses it, offer the text back.
     Promise.all(work).catch((error) => toast(errorText(error), { kind: "error", action: { label: "Edit again", run: () => openOverlay({ kind: "host", host: base, draft: next }) } }));
     if (andConnect) connect(next);
   };
@@ -176,7 +176,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
         </div>
         <Show when={!vnc}>
           <div class="half">
-            <Field label="Username" error={errors.username} hint={connectFirst ? "Portal Hub needs a username to sign in." : undefined}>
+            <Field label="Username" error={errors.username} hint={connectFirst ? "Portal needs a username to sign in." : undefined}>
               {(id) => <input id={id} class="input code" type="text" autofocus={atUsername} autocomplete="off" autocapitalize="off" spellcheck={false} value={draft.username} onInput={set("username")} onBlur={() => blur("username")} />}
             </Field>
           </div>
@@ -242,8 +242,8 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
         <Field label="Notes" optional>
           {(id) => <textarea id={id} class="input notes" rows={2} aria-keyshortcuts={isMac ? "Meta+Enter" : "Control+Enter"} value={draft.notes ?? ""} onInput={(event) => setDraft("notes", event.currentTarget.value)} />}
         </Field>
-        <Show when={vnc}><p class="kept"><Icon name="info" size={14} /><span>This is a remote desktop. It opens in the Portal desktop app, which also keeps its password and display settings.</span></p></Show>
-        <Show when={!vnc && kept()}>{(text) => <p class="kept"><Icon name="info" size={14} /><span>Kept, but only used by Portal desktop: {text()}.</span></p>}</Show>
+        <Show when={vnc}><p class="kept"><Icon name="info" size={14} /><span>This is a remote desktop. Portal can't open it, but keeps its details.</span></p></Show>
+        <Show when={!vnc && kept()}>{(text) => <p class="kept"><Icon name="info" size={14} /><span>Kept, but Portal doesn't use it: {text()}.</span></p>}</Show>
       </div>
     </Dialog>
   );

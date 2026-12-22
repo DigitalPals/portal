@@ -5,7 +5,7 @@ import { hostOs, noteHost } from "../data/hosts";
 import { tabName } from "../data/names";
 import { closeTab, hostOf, moveTab, openTab, tabs, updateTab, type Tab } from "../data/tabs";
 import { api, ApiError, socketProtocols } from "../api/http";
-import type { HubSession } from "../api/types";
+import type { Session } from "../api/types";
 import { currentTab } from "../lib/router";
 import { errorText, isMac, now } from "../lib/util";
 import { overlay } from "../shell/overlays";
@@ -180,7 +180,7 @@ export function TerminalPane(props: { tab: Tab }): JSX.Element {
 
   // Connection
 
-  /** A new session on the same host, in the same place. The old one keeps its history on the Hub. */
+  /** A new session on the same host, in the same place. The old one keeps its history on the server. */
   function startAgain(): void {
     const at = tabs.findIndex((item) => item.id === id), next = crypto.randomUUID();
     openTab({ id: next, hostId: tab.hostId, name: tab.name, target: { ...tab.target }, keyId: tab.keyId, attach: false });
@@ -279,7 +279,7 @@ export function TerminalPane(props: { tab: Tab }): JSX.Element {
         restore: (data, fresh) => { setContent(true); return created.restore(data, fresh); },
       },
       socket: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/sessions/terminal`, socketProtocols()),
-      session: async () => (await api<{ sessions: HubSession[] }>("GET", "/api/sessions")).sessions.find((session) => session.session_id === id),
+      session: async () => (await api<{ sessions: Session[] }>("GET", "/api/sessions")).sessions.find((session) => session.session_id === id),
       output: (bytes) => sessionOutput(id, bytes).catch((error) => {
         if (error instanceof ApiError && error.status === 404) return new Uint8Array();
         throw error;

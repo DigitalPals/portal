@@ -1,6 +1,6 @@
 import { OS } from "./os";
 
-/** Parse the Hub's OS detection the way the desktop does. */
+/** Parse what the server detected of the system. */
 export function detectOs(uname: string, osRelease?: string): string {
   const family = uname.trim().toLowerCase();
   if (family === "darwin") return "macos";

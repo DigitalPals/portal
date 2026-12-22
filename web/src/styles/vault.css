@@ -18,20 +18,8 @@
 .vault-used { flex: none; font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .vault-actions { display: flex; flex: none; }
 .vault-open { flex: none; }
-.vault-buttons { flex: none; gap: 4px; }
 .vault-note { margin: 10px 2px 0; font-size: 12.5px; color: var(--text-2); }
 .vault-callout { margin-top: 14px; }
-.vault-history { margin-top: 14px; font-size: 13px; color: var(--text-2); }
-.vault-history summary { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 2px; border-radius: var(--r-s); cursor: pointer; list-style: none; }
-.vault-history summary::-webkit-details-marker { display: none; }
-.vault-history summary:hover { color: var(--text); }
-.vault-history summary .icon { transition: transform var(--fast); }
-.vault-history[open] summary .icon { transform: rotate(90deg); }
-.vault-history ul { display: grid; gap: 6px; margin: 6px 0 0; padding: 0 0 0 22px; list-style: none; }
-.vault-history li { display: flex; justify-content: space-between; gap: 16px; }
-.vault-history li > :last-child { flex: none; }
-.vault-sure { display: flex; align-items: flex-start; gap: 10px; margin-top: 18px; cursor: pointer; }
-.vault-sure input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
 .dialog .callout + .muted { margin-top: 12px; }
 .dialog .muted + .muted { margin-top: 8px; }
 .dialog .muted + .callout { margin-top: 14px; }
@@ -45,12 +33,9 @@
 @media (hover: none) { .fine-only { display: none; } .vault-actions .icon-btn { width: 38px; height: 38px; } }
 @media (max-width: 720px) {
   .vault-status { flex-wrap: wrap; padding: 14px; }
-  .vault-request, .vault-key[data-closed] { flex-wrap: wrap; }
+  .vault-key[data-closed] { flex-wrap: wrap; }
   .vault-key[data-closed] .lines { flex-basis: 120px; }
   .vault-open { order: 1; margin-left: 46px; }
-  .vault-request .vault-buttons { margin-left: 33px; }
-  .vault-request .lines { flex-basis: 220px; }
-  .vault-request .lines > span { white-space: normal; }
   .vault-text { flex-basis: 220px; }
   .vault-side { width: 100%; }
   .vault-side .btn { flex: 1; }

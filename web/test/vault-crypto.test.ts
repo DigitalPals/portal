@@ -1,20 +1,17 @@
-import { createHash, createPrivateKey } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fromBase64, toBase64, utf8, type Bytes } from "../src/vault/bytes";
 import { decrypt, encrypt } from "../src/vault/cipher";
 import { cleanPrivateKey, keyDetails } from "../src/vault/openssh";
 import { newSecret, seal, secretId, unseal } from "../src/vault/passkey";
-import { wrapSecret } from "../src/vault/wrap";
 import { FakePasskey } from "./passkey";
-// @ts-expect-error plain JavaScript, shared with the mock Hub
-import { openSecret } from "../dev/open-secret.mjs";
 
-const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../hub/contracts/portal-hub/v2/fixtures/${name}.json`, import.meta.url), "utf8"));
+const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../server/contracts/v2/fixtures/${name}.json`, import.meta.url), "utf8"));
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
-describe("the desktop's format", () => {
+describe("the vault format", () => {
   for (const name of ["vault-key-desktop", "vault-key-web"]) {
     it(`decrypts ${name}`, async () => {
       const { vault_secret, private_key_sha256, key } = fixture(name);
@@ -26,15 +23,6 @@ describe("the desktop's format", () => {
     });
   }
 
-  it("wraps the secret for another device like the desktop does", async () => {
-    const { vault_secret, private_key_jwk, public_key_der_base64, encrypted_secret_base64 } = fixture("vault-enrollment-secret-desktop");
-    const device = createPrivateKey({ key: private_key_jwk, format: "jwk" });
-    expect(openSecret(device, encrypted_secret_base64)).toBe(vault_secret);
-    const wrapped = await wrapSecret(public_key_der_base64, utf8(vault_secret));
-    expect(fromBase64(wrapped)).toHaveLength(384);
-    expect(openSecret(device, wrapped)).toBe(vault_secret);
-  });
-
   it("writes the same fields and parameters", async () => {
     const written = await encrypt(utf8("key"), utf8("secret"));
     const { key } = fixture("vault-key-desktop");
@@ -43,15 +31,6 @@ describe("the desktop's format", () => {
     expect(fromBase64(written.salt_base64)).toHaveLength(16);
     expect(fromBase64(written.nonce_base64)).toHaveLength(24);
     expect(text(await decrypt(written, utf8("secret")))).toBe("key");
-  });
-});
-
-describe("wrapping", () => {
-  it("refuses a damaged key and a weak key", async () => {
-    await expect(wrapSecret("AAAA", utf8("x"))).rejects.toThrow(/cannot be used/);
-    const small = await crypto.subtle.generateKey({ name: "RSA-OAEP", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
-    const publicKey = toBase64(new Uint8Array(await crypto.subtle.exportKey("spki", small.publicKey)));
-    await expect(wrapSecret(publicKey, utf8("x"))).rejects.toThrow(/too short/);
   });
 });
 
@@ -68,7 +47,7 @@ describe("sealing with a passkey", () => {
     damaged[20]! ^= 1;
     await expect(unseal(key, toBase64(damaged))).rejects.toThrow();
   });
-  it("makes secrets like the desktop's, and an ID that tells them apart", async () => {
+  it("makes secrets, and an ID that tells them apart", async () => {
     const [one, two] = [newSecret(), newSecret()];
     expect(fromBase64(text(one))).toHaveLength(32);
     expect(text(one)).not.toBe(text(two));

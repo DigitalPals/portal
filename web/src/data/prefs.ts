@@ -4,8 +4,8 @@ import { readStorage, writeStorage } from "../lib/util";
 import { textOn, themeById } from "../lib/themes";
 import { sync } from "./sync";
 
-// Appearance belongs to this browser. Until something is changed here it follows
-// the settings synced from Portal desktop, which this client only reads.
+// Appearance belongs to this browser. Until something is changed here it follows what
+// the old desktop app synced, if anything.
 
 export interface Prefs {
   theme?: string;
@@ -34,7 +34,7 @@ addEventListener("storage", (event) => { if (event.key === KEY) setPrefs(reconci
 
 const settings = () => sync.services.settings.payload;
 export const FONT_SIZE = { min: 6, max: 20, fallback: 14 };
-/** The desktop stores lines per step and shows 2 as 100% (TERMINAL_SCROLL_SPEED_BASE). */
+/** Synced as lines per step; 2 is 100%. */
 const SCROLL_BASE = 2;
 
 export const { theme, fontSize, scrollSpeed } = createRoot(() => {

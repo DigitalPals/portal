@@ -1,4 +1,3 @@
-// The same six palettes as Portal desktop (src/theme.rs). Keep both in step.
 
 export interface PortalTheme {
   id: string;
@@ -71,7 +70,7 @@ export const THEMES: readonly PortalTheme[] = [
 export const themeById = (id: string | undefined): PortalTheme =>
   THEMES.find((theme) => theme.id === id) ?? THEMES[0]!;
 
-/** Black or white, whichever reads better on `background` (same rule as the desktop). */
+/** Black or white, whichever reads better on `background`. */
 export function textOn(background: string): string {
   const [r, g, b] = [1, 3, 5].map((at) => {
     const c = parseInt(background.slice(at, at + 2), 16) / 255;

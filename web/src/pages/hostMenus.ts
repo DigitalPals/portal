@@ -1,4 +1,4 @@
-import type { Host, HostGroup, HubSession } from "../api/types";
+import type { Host, HostGroup, Session } from "../api/types";
 import { connect } from "../data/connect";
 import { duplicateHost } from "../data/hosts";
 import { openSession } from "../data/names";
@@ -12,7 +12,7 @@ import type { MenuItem } from "../ui/Menu";
 import { toast } from "../ui/toast";
 import { change, view } from "./Hosts";
 
-export function hostMenu(host: Host, running: HubSession[]): MenuItem[] {
+export function hostMenu(host: Host, running: Session[]): MenuItem[] {
   const ssh = host.protocol === "ssh";
   return [
     { label: "Connect", icon: "terminal", disabled: !ssh, onSelect: () => connect(host) },

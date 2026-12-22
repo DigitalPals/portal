@@ -1,9 +1,8 @@
-// Wire types. Schemas: hub/contracts/portal-hub/v2. Synced payloads mirror the
-// desktop's Rust types (src/config/hosts.rs, snippets.rs, src/hub/vault.rs).
-// Payload objects can carry fields this client does not know: always edit them in
-// place and never rebuild them, or another device loses data.
+// Wire types. Schemas: server/contracts/v2. Synced payloads still have the form that
+// the old desktop app gave them, and can carry fields this client does not know:
+// always edit them in place and never rebuild them, or data gets lost.
 
-export interface HubInfo {
+export interface ServerInfo {
   api_version: number;
   version: string;
   public_url: string;
@@ -74,7 +73,7 @@ export interface VaultKey {
   encryption: VaultEncryption;
 }
 
-/** The parts of the desktop's settings the web client reads. It never writes them. */
+/** What the old desktop app synced and this client still reads. Nothing writes it any more. */
 export interface SyncedSettings {
   theme?: string;
   terminal_font_size?: number;
@@ -101,7 +100,7 @@ export interface SyncResponse {
   services: { [K in ServiceName]: ServiceState<K> };
 }
 
-export interface HubSession {
+export interface Session {
   session_id: string;
   session_name: string;
   display_name?: string;
@@ -115,20 +114,7 @@ export interface HubSession {
   last_output_at?: string | null;
 }
 
-export interface VaultEnrollment {
-  id: string;
-  device_name: string;
-  public_key_algorithm: string;
-  public_key_der_base64: string;
-  status: "pending" | "approved" | "revoked";
-  encrypted_secret_base64: string | null;
-  created_at: string;
-  updated_at: string;
-  approved_at: string | null;
-  revoked_at: string | null;
-}
-
-/** Text frames on the terminal WebSocket, Hub to browser. */
+/** Text frames on the terminal WebSocket, server to browser. */
 export type TerminalServerMessage =
   | { type: "started"; session_id: string }
   | { type: "closed" }

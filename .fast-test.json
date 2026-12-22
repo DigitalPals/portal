@@ -7,47 +7,40 @@
       "run": "cargo fmt --all -- --check"
     },
     {
-      "name": "portal",
-      "about": "Clippy and the unit tests of the desktop app (the contract-backed tests read hub/contracts).",
-      "when": ["src/**", "tests/validation_tests.rs", "build.rs", "hub/contracts/**", "Cargo.toml", "Cargo.lock"],
-      "run": "cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --lib --test validation_tests",
-      "timeout": 40
-    },
-    {
-      "name": "hub",
-      "about": "Clippy and tests of Portal Hub, in the dev shell (its runtime tests need dtach and sshd).",
-      "when": ["hub/**", "Cargo.lock", "flake.nix", "flake.lock"],
-      "unless": ["hub/**/*.md"],
-      "run": "nix --extra-experimental-features 'nix-command flakes' develop --command sh -c 'cargo clippy --locked -p portal-hub --all-targets -- -D warnings && cargo test --locked -p portal-hub'",
+      "name": "server",
+      "about": "Clippy and tests of the server, in the dev shell (its runtime tests need dtach and sshd).",
+      "when": ["server/**", "Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock"],
+      "unless": ["server/**/*.md"],
+      "run": "nix --extra-experimental-features 'nix-command flakes' develop --command sh -c 'cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'",
       "timeout": 40
     },
     {
       "name": "web",
-      "about": "Types, unit tests and production build of the web client. The Hub's own tests pass with and without that build, so a change in web/ does not run them.",
-      "when": ["web/**", "assets/icons/os/**", "hub/contracts/**"],
+      "about": "Types, unit tests and production build of the web client. The server's own tests pass with and without that build, so a change in web/ does not run them.",
+      "when": ["web/**", "server/contracts/**"],
       "unless": ["web/**/*.md"],
       "run": "npm ci --prefix web && npm run check --prefix web",
       "timeout": 10
     },
     {
-      "name": "hub-deploy",
-      "about": "The deployment helper's tests.",
-      "when": ["deploy/hub/**"],
-      "run": "python3 -m unittest discover -s deploy/hub/tests"
+      "name": "installer",
+      "about": "The installer's tests.",
+      "when": ["deploy/**"],
+      "run": "python3 -m unittest discover -s deploy/tests"
     },
     {
-      "name": "hub-container",
+      "name": "container",
       "about": "The container smoke test, when the image or that test changed: on The Beast, in a throwaway lease, as the image's build needs the internet and The Dragon's firewall gives containers none.",
-      "when": ["deploy/hub/Dockerfile", "scripts/test-hub-container.py", "scripts/on-beast.sh"],
+      "when": ["deploy/Dockerfile", "scripts/test-container.py", "scripts/on-beast.sh"],
       "worksOn": "beast",
-      "run": "scripts/on-beast.sh 'Portal Hub container smoke test' python3 scripts/test-hub-container.py portal-hub:dev --build",
+      "run": "scripts/on-beast.sh 'Portal container smoke test' python3 scripts/test-container.py portal:dev --build",
       "timeout": 40
     },
     {
-      "name": "hub-real",
-      "about": "A real-boundary script (leased fixtures) when that script itself changed; otherwise run them by hand.",
-      "when": ["scripts/test-hub-ssh.py", "scripts/test-hub-mounts.py"],
-      "run": "for f in {files}; do python3 \"$f\" || exit 1; done",
+      "name": "mounts",
+      "about": "The real bind-mount test (leased fixture) when that script itself changed; otherwise run it by hand.",
+      "when": ["scripts/test-mounts.py"],
+      "run": "python3 scripts/test-mounts.py",
       "alone": true,
       "timeout": 40
     },

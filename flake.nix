@@ -12,7 +12,7 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
-        # Development tools only. NixOS distribution will use Flatpak.
+        # Development tools only. Portal is released as a container image.
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.rustc
@@ -25,20 +25,6 @@
             pkgs.openssh
             pkgs.util-linux
             pkgs.python3
-          ];
-          buildInputs = [
-            pkgs.wayland
-            pkgs.libxkbcommon
-            pkgs.vulkan-loader
-            pkgs.glib
-            pkgs.systemdMinimal
-          ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-            pkgs.wayland
-            pkgs.libxkbcommon
-            pkgs.vulkan-loader
-            pkgs.glib
-            pkgs.systemdMinimal
           ];
         };
       });

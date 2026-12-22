@@ -68,7 +68,7 @@ export function StatePanel(props: {
           <div class="term-ended" role="status">
             <p>
               <strong>{props.refused ? "The server did not accept the sign-in" : "Session ended"}</strong>
-              <span>{props.refused ? "Check the user name and the key of this host." : state().gone ? "Your Hub no longer has this session." : "The shell on the server has stopped."}</span>
+              <span>{props.refused ? "Check the user name and the key of this host." : state().gone ? "Portal no longer has this session." : "The shell on the server has stopped."}</span>
             </p>
             <Show when={props.refused}><EditHost /></Show>
             <Button variant="ghost" onClick={() => closeTab(props.tab.id)}>Close tab</Button>
@@ -102,7 +102,7 @@ function HostKey(props: { name: string; question: HostKeyQuestion; answer: (acce
   const Print = (row: { label: string; value: string }) => <><dt>{row.label}</dt><dd class="mono">{row.value}</dd></>;
   return (
     <Card icon={changed() ? "alert" : "shield"} tone={changed() ? "danger" : undefined} label="Check the server's key" title={changed() ? `The key of ${props.name} has changed` : `First connection to ${props.name}`}>
-      <Show when={changed()} fallback={<p>Your Hub has not seen this server before. If you know its fingerprint, compare it now.</p>}>
+      <Show when={changed()} fallback={<p>Portal has not seen this server before. If you know its fingerprint, compare it now.</p>}>
         <p>This is normal after the server was reinstalled. If it was not, someone may be reading along: do not continue before you know why.</p>
       </Show>
       <dl>
@@ -111,7 +111,7 @@ function HostKey(props: { name: string; question: HostKeyQuestion; answer: (acce
         <Print label={changed() ? "New key" : `${TYPES[props.question.key_type] ?? props.question.key_type} key`} value={props.question.fingerprint} />
       </dl>
       <footer>
-        <small>Your Hub waits one minute.</small>
+        <small>Portal waits one minute.</small>
         <span class="grow" />
         <Show when={changed()} fallback={<>
           <Button onClick={() => props.answer(false)}>Cancel</Button>

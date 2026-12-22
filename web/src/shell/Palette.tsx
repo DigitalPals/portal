@@ -146,7 +146,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
         id: item.id, group: "Theme", title: item.name, icon: theme().id === item.id ? "check" : "palette", quiet: true, hint: () => (item.dark ? "Dark" : "Light"),
         also: [{ text: "theme appearance colours colors", weight: 0.7 }, { text: item.dark ? "dark" : "light", weight: 0.6 }], verb: "Use theme", run: () => setPref("theme", item.id),
       })),
-      ...(prefs.theme ? [{ id: "theme", group: "Theme", title: "Follow Portal desktop", icon: "device" as const, quiet: true, also: also("theme appearance colours colors same"), verb: "Use theme", run: () => setPref("theme", undefined) }] : []),
+      ...(prefs.theme ? [{ id: "theme", group: "Theme", title: "Default theme", icon: "palette" as const, quiet: true, also: also("theme appearance colours colors same"), verb: "Use theme", run: () => setPref("theme", undefined) }] : []),
     ];
   };
 
