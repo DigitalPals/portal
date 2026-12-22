@@ -92,7 +92,7 @@ docs/                    # server.md, api.md, manual-install.md
 
 ## Technical Details
 
-- **Server**: Rust 2024 edition, MSRV 1.88, axum 0.7, Tokio, rusqlite (bundled SQLite), webauthn-rs, OpenSSH and dtach as
+- **Server**: Rust 2024 edition, MSRV 1.89, axum 0.7, Tokio, rusqlite (bundled SQLite), webauthn-rs, OpenSSH and dtach as
   processes.
 - **Web client**: TypeScript, SolidJS 1.9, xterm.js 6 with WebGL, Vite, Vitest.
 - **Installer**: Python 3.9 standard library only.

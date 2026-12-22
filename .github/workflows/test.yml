@@ -9,7 +9,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  RUST_VERSION: "1.88"
+  RUST_VERSION: "1.89"
 
 # Linux x64 jobs of trusted events run on ephemeral Beast VMs (DigitalPals/ci-platform
 # github-runners): push, workflow_dispatch, schedule and same-repository pull requests.
