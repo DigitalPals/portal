@@ -16,7 +16,6 @@ import { byName, plural } from "../lib/text";
 import { THEMES } from "../lib/themes";
 import { address, ago, isMac } from "../lib/util";
 import { terminal } from "../terminal/registry";
-import { vaultAccess } from "../vault/vault";
 import { Icon, Kbd, Modal, osLabel, OsTile, type IconName } from "../ui";
 import { report } from "./actions";
 import { closeOverlay, openOverlay, type PaletteScope } from "./overlays";
@@ -135,9 +134,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ...(hosts.length ? [{ id: "edit-host", group: "Actions", title: "Edit a host", icon: "pencil" as const, quiet: true, also: also("change rename server"), verb: "Choose a host", stay: true, run: () => ask({ ask: "edit" }) }] : []),
       { id: "new-snippet", group: "Actions", title: "New snippet", icon: "plus", also: also("add create command"), verb: "Open", run: () => openOverlay({ kind: "snippet" }) },
       { id: "new-group", group: "Actions", title: "New group", icon: "folder", quiet: true, also: also("add create folder"), verb: "Open", run: () => openOverlay({ kind: "group" }) },
-      vaultAccess() === "unlocked"
-        ? { id: "add-key", group: "Actions", title: "Add key to the vault", icon: "key", quiet: true, also: also("new import private ssh"), verb: "Open", run: () => openOverlay({ kind: "vault-key" }) }
-        : { id: "ask-access", group: "Actions", title: vaultAccess() === "empty" ? "Vault access" : "Ask for vault access", icon: "key", quiet: true, also: also("add key device approve unlock"), verb: "Go to the vault", run: () => go({ page: "vault" }) },
+      { id: "add-key", group: "Actions", title: "Add key to the vault", icon: "key", quiet: true, also: also("new import private ssh"), verb: "Open", run: () => openOverlay({ kind: "vault-key" }) },
       ...(matchMedia("(hover: none)").matches ? [] : [{ id: "shortcuts", group: "Actions", title: "Keyboard shortcuts", icon: "keyboard" as const, also: also("keys help"), verb: "Show", run: () => openOverlay({ kind: "shortcuts" }) }]),
       ...([["Larger", 1], ["Smaller", -1]] as const).map(([word, by]): Item => ({
         id: word, group: "Actions", title: `${word} terminal text`, icon: "text", quiet: true, also: also("font size zoom"), hint: () => `${fontSize()} px`, verb: `Make it ${word.toLowerCase()}`, stay: true, run: () => resize(by),

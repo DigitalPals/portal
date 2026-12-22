@@ -9,7 +9,6 @@ const views = createParts<Overlay["kind"]>({
   host: () => import("./HostEditor").then((file) => file.HostEditor),
   group: () => import("./GroupEditor").then((file) => file.GroupEditor),
   ask: () => import("./Ask").then((file) => file.Ask),
-  unlock: () => import("./Unlock").then((file) => file.Unlock),
   shortcuts: () => import("./Shortcuts").then((file) => file.Shortcuts),
   snippet: () => import("./SnippetEditor").then((file) => file.SnippetEditor),
   "vault-key": () => import("./VaultKeyEditor").then((file) => file.VaultKeyEditor),

@@ -20,7 +20,7 @@ use axum::extract::{Json, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -49,6 +49,7 @@ mod login;
 mod output;
 mod owner;
 mod pacing;
+mod vault_passkeys;
 use known_hosts::{HostKey, KnownKeys};
 use login::{Login, authenticated_login, authenticated_user};
 pub use owner::{SetupMode, owner_setup_cli};
@@ -416,6 +417,7 @@ async fn run_async(
     let app = Router::new()
         .merge(client::routes())
         .merge(browser::routes())
+        .merge(vault_passkeys::routes())
         .route("/admin", get(admin_page))
         .route("/pair/android", get(android_pairing_page))
         .route("/setup", get(owner::setup_page))
@@ -649,6 +651,14 @@ fn init_db(db: &Connection) -> Result<()> {
             passkey TEXT NOT NULL,
             created_at TEXT NOT NULL,
             last_used_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS vault_passkeys (
+            user_id TEXT NOT NULL,
+            credential_id TEXT NOT NULL,
+            secret_id TEXT NOT NULL,
+            sealed_secret TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, credential_id)
         );
         CREATE TABLE IF NOT EXISTS owner_setup_tokens (
             token_hash TEXT PRIMARY KEY,

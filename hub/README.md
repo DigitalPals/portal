@@ -31,7 +31,7 @@ still pre-1.0 and API or storage details may change before a stable release.
 | Web terminal transport | Portal connects through an OAuth-authenticated WebSocket instead of relying only on SSH forced-command mode. |
 | Passkey sign-in | The owner signs in with a passkey in the browser (OAuth authorization code + PKCE); Portal stores tokens in the OS keychain. There are no passwords. |
 | Profile sync | Hosts, settings, snippets, and vault metadata sync between Portal devices. |
-| Encrypted key vault sync | Private keys are stored as Portal-encrypted blobs; Hub never receives the vault passphrase or decrypted keys. |
+| Encrypted key vault sync | Private keys are stored as Portal-encrypted blobs; Hub never stores the vault's unlock key or decrypted keys. In the web client your passkey opens them. |
 | Tailscale Serve support | Use a clean HTTPS `.ts.net` URL while the Hub service binds safely to loopback. |
 | Operational tooling | `doctor`, `version --json`, `list`, `prune`, target allowlists, bounded logs, and systemd units. |
 
@@ -51,7 +51,8 @@ Portal Hub also keeps a revisioned sync store for Portal data:
 
 - Hosts, settings, and snippets are stored as readable JSON in the Hub state
   directory.
-- Vault entries are stored as encrypted blobs produced by Portal.
+- Vault entries are stored as encrypted blobs produced by Portal. In a browser the
+  passkey opens them; no other device has to approve that.
 - Sync v2 tracks each service independently and exposes an SSE event stream so
   other Portal clients can refresh quickly after a change.
 
@@ -103,8 +104,10 @@ Portal Hub is designed for Tailscale-only access.
 Portal Hub can sync encrypted vault blobs, but it must never receive the vault
 passphrase, derived key, or decrypted private keys. Android vault enrollment
 keeps that model: Hub stores an Android device public key and an encrypted
-unlock-key envelope produced by Portal desktop, but not the plaintext unlock
-key.
+unlock-key envelope produced by Portal desktop or the web client, but not the
+plaintext unlock key. For the web client it stores the unlock key sealed by the
+owner's passkey. Nobody can recover vault keys without that passkey, so keep the
+key files too.
 
 ## Session Logs And Retention
 

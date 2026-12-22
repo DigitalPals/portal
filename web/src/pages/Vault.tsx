@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Host, VaultEnrollment, VaultKey } from "../api/types";
 import { defaultKeyId, setDefaultKey } from "../data/connect";
 import { clock } from "../data/sessions";
@@ -9,175 +9,97 @@ import { ago, errorText } from "../lib/util";
 import { report } from "../shell/actions";
 import { DeviceCode } from "../shell/DeviceCode";
 import { openOverlay } from "../shell/overlays";
-import { Doubt, DoubtButtons } from "../shell/VaultDoubt";
-import { Button, createMenu, Dialog, EmptyState, Field, Icon, IconButton, PageHeader, RenameInput, Spinner, toast, type IconName, type MenuItem } from "../ui";
-import { approveDevice, defaultDeviceName, deleteVaultKey, hostsUsingKey, renameVaultKey } from "../vault/manage";
-import * as vault from "../vault/vault";
+import { Button, createMenu, Dialog, EmptyState, Icon, IconButton, PageHeader, RenameInput, toast, type IconName, type MenuItem } from "../ui";
+import { findClosedKeys, isClosed, isForeign } from "../vault/closed";
+import { refreshVaultDevices, revokeDevice, vaultDevices } from "../vault/devices";
+import { vaultKeys } from "../vault/entries";
+import { approveDevice, deleteVaultKey, hostsUsingKey, renameVaultKey } from "../vault/manage";
+import { checkVault, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
 import "../styles/overlays.css";
 import "../styles/vault.css";
 
 const names = (hosts: Host[], most = 6) => hosts.slice(0, most).map((host) => host.name).join(", ") + (hosts.length > most ? ` and ${hosts.length - most} more` : "");
 const copy = (text: string, what: string) => report(navigator.clipboard.writeText(text).then(() => toast(`Copied the ${what}`, { kind: "ok" })));
-const own = () => vault.vaultDevices().find((device) => device.id === vault.thisDevice());
-/** What had the focus can go away with its row or its step. The first of these that is there takes over. */
+const add = () => openOverlay({ kind: "vault-key" });
+/** What had the focus can go away with its row. The first of these that is there takes over. */
 const refocus = (...selectors: string[]) => setTimeout(() => {
   if (document.activeElement !== document.body) return;
-  for (const selector of [...selectors, ".vault-status h2"]) {
+  for (const selector of [...selectors, ".page h1"]) {
     const next = document.querySelector<HTMLElement>(selector);
     if (next) return next.focus({ preventScroll: true });
   }
 });
 
 export default function Vault(): JSX.Element {
-  const keys = createMemo(() => sync.services.vault.payload.keys.toSorted(byName));
+  const keys = createMemo(() => vaultKeys().toSorted(byName));
   const passwords = () => sync.services.vault.payload.secrets?.length ?? 0;
-  const open = () => vault.vaultAccess() === "unlocked";
-  // Portal desktop makes the vault. Before that nobody could approve this browser.
-  const missing = () => !open() && !keys().length && !passwords() && !vault.vaultDevices().some((device) => device.status === "approved");
-  const add = () => openOverlay({ kind: "vault-key" });
 
   // Requests come from other devices, and nothing pushes the list.
-  const [listed, setListed] = createSignal(false);
   const [listError, setListError] = createSignal<string>();
-  const list = () => vault.refreshVaultDevices().then(() => setListError(undefined), (error) => setListError(errorText(error))).finally(() => setListed(true));
-  createEffect(on(vault.vaultAccess, () => void list()));
+  const list = () => refreshVaultDevices().then(() => setListError(undefined), (error) => setListError(errorText(error)));
+  void list();
   const timer = setInterval(() => { if (document.visibilityState === "visible") void list(); }, 10_000);
   onCleanup(() => clearInterval(timer));
+  checkVault().catch(() => {});
+  // Which keys the passkey does not open. It is only a hint, so a failure waits for the next visit.
+  createEffect(() => { if (vaultAccess() === "unlocked" && sync.services.vault.revision) findClosedKeys().catch(() => {}); });
 
   return (
     <div class="page">
       <div class="page-inner narrow">
-        <PageHeader title="Vault"><Show when={open() && keys().length > 0}><Button variant="primary" icon="plus" onClick={add}>Add key</Button></Show></PageHeader>
-        <Show when={sync.ready && listed() && vault.vaultAccess() !== "loading"} fallback={
-          <Show when={sync.error && !sync.ready} fallback={<div class="loading" aria-busy="true"><div class="skeleton vault-status-skeleton" /><div class="section"><div class="section-title">Keys</div><div class="skeleton vault-rows-skeleton" /></div></div>}>
+        <PageHeader title="Vault"><Show when={sync.ready && keys().length > 0}><Button variant="primary" icon="plus" onClick={add}>Add key</Button></Show></PageHeader>
+        <Show when={sync.ready && vaultAccess() !== "loading"} fallback={
+          <Show when={sync.error && !sync.ready} fallback={<div class="loading" aria-busy="true"><div class="section"><div class="section-title">Keys</div><div class="skeleton vault-rows-skeleton" /></div></div>}>
             <EmptyState icon="alert" title="Can't load your vault" actions={<Button icon="refresh" onClick={() => void refresh()}>Try again</Button>}>{sync.error}</EmptyState>
           </Show>
         }>
-          <Show when={!missing()} fallback={<NoVault />}>
-            <Status />
-            <Requests />
+          <Locked />
+          <Requests />
+          <Show when={keys().length > 0} fallback={
+            <EmptyState icon="key" title="No keys yet" actions={<Button variant="primary" icon="plus" onClick={add}>Add key</Button>}>
+              Add an SSH key, and your hosts can sign in with it from every browser. Your passkey opens it. The Hub only stores it, encrypted.
+            </EmptyState>
+          }>
             <section class="section">
-              <h2 class="section-title">Keys<Show when={keys().length}><span class="muted">{keys().length}</span></Show></h2>
-              <Show when={keys().length > 0} fallback={
-                <div class="rows"><p class="vault-none">The vault has no keys yet.</p></div>
-              }>
-                <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
+              <h2 class="section-title">Keys<span class="muted">{keys().length}</span></h2>
+              <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
+              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added in Portal desktop or before a passkey reset. Choose their key file once.</p></Show>
+              <p class="vault-note">{keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} The Hub can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
+              <Show when={unreadyPasskeys() > 0}>
+                <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. Sign in with it once, and choose Unlock here with the passkey you use now.</span></p>
               </Show>
-              <Show when={passwords()}><p class="vault-note">The vault also holds {plural(passwords(), "remote desktop password")} for the desktop app.</p></Show>
             </section>
-            <Show when={listError() && !vault.vaultDevices().length}><p class="vault-note" role="status">The list of devices is not available. {listError()}</p></Show>
-            <Devices />
           </Show>
+          <Show when={passwords()}><p class="vault-note">The vault also holds {plural(passwords(), "remote desktop password")} for the desktop app.</p></Show>
+          <Show when={listError() && !vaultDevices().length}><p class="vault-note" role="status">The list of devices is not available. {listError()}</p></Show>
+          <Devices />
         </Show>
       </div>
     </div>
   );
 }
 
-function Block(props: { /** Without an icon it is busy. */ icon?: IconName; tone?: "ok" | "warn" | "danger"; title: string; text?: JSX.Element; children?: JSX.Element; side?: JSX.Element }): JSX.Element {
-  return (
-    <section class="vault-status" aria-live="polite">
-      <span class="vault-icon" data-tone={props.tone}><Show when={props.icon} fallback={<Spinner />}>{(name) => <Icon name={name()} size={18} />}</Show></span>
-      <div class="vault-text"><h2 tabindex={-1}>{props.title}</h2><Show when={props.text}><p>{props.text}</p></Show>{props.children}</div>
-      <Show when={props.side}><div class="vault-side">{props.side}</div></Show>
-    </section>
-  );
-}
-
-const NoVault = (): JSX.Element => (
-  <Block icon="key" title="You have no vault yet" text="The vault keeps your SSH keys on the Hub, encrypted, so every device you approve can sign in with them. Portal desktop creates it; a browser can't.">
-    <ol class="steps">
-      <li>Open Portal on your computer and go to Vault.</li>
-      <li>Choose Add Key and save your first key.</li>
-      <li>Come back here and ask for access.</li>
-    </ol>
-  </Block>
-);
-
-/** What this browser may do with the vault, in one place. */
-function Status(): JSX.Element {
+/** Signing in opens the vault, so this only shows when that did not work. */
+function Locked(): JSX.Element {
   const [busy, setBusy] = createSignal(false);
-  const [leaving, setLeaving] = createSignal(false);
-  const act = (work: Promise<void>) => { setBusy(true); report(work.finally(() => setBusy(false))); };
-  createEffect(on(vault.vaultAccess, () => { setLeaving(false); refocus(); }, { defer: true }));
-  const approval = () => (own()?.approved_at ? `Approved as ${own()!.device_name}, ${day(own()!.approved_at!)}.` : "");
-  const leave = () => <Button variant="ghost" onClick={() => setLeaving(true)}>Remove access</Button>;
-  return (
-    <>
-      <Switch>
-        <Match when={vault.vaultAccess() === "unlocked"}>
-          <Block icon="check" tone="ok" title="The vault is open in this browser" text={`Hosts can sign in with your keys. ${approval()}`} side={leave()} />
-        </Match>
-        <Match when={vault.vaultAccess() === "empty"}>
-          <Block icon="check" tone="ok" title="This browser is approved" side={leave()}
-            text="Add your first key in Portal on your computer: go to Vault and choose Add Key. This browser then opens the vault by itself." />
-        </Match>
-        <Match when={vault.vaultAccess() === "checking"}>
-          <Block title="Checking your vault" text="This browser tries its access on everything in the vault. That takes a moment." />
-        </Match>
-        <Match when={vault.vaultAccess() === "doubt"}>
-          <Block icon="alert" tone="warn" title="Only a part of your vault opens"><Doubt /><div class="row vault-decide"><DoubtButtons /></div></Block>
-        </Match>
-        <Match when={vault.vaultAccess() === "pending"}>
-          <Block icon="device" tone="warn" title="Waiting for your approval" text="Approve this browser on a device that already has the vault. This page opens the vault by itself after that."
-            side={<Button variant="ghost" busy={busy()} onClick={() => act(vault.forgetVaultAccess())}>Cancel request</Button>}>
-            <ol class="steps">
-              <li>Open Portal on your computer and go to Vault.</li>
-              <li>Choose Check requests and find <strong>{own()?.device_name ?? "this browser"}</strong>.</li>
-              <li>Approve it if the code is the same:<Show when={vault.thisDeviceKey()}>{(key) => <DeviceCode publicKey={key()} />}</Show></li>
-            </ol>
-          </Block>
-        </Match>
-        <Match when={vault.vaultAccess() === "unsupported"}>
-          <Block icon="lock" title="This browser can't open the vault" text="Private windows and connections without https can't keep a vault key. You can still connect: the server then asks for your password in the terminal." />
-        </Match>
-        <Match when={vault.vaultAccess() === "revoked"}>
-          <Block icon="lock" tone="danger" title="This browser has no access any more" text="Its access to the vault was revoked. If that was not your doing, look at the devices below. To use your keys here again, ask again.">
-            <Ask label="Ask again" />
-          </Block>
-        </Match>
-        <Match when={true}>
-          <Block icon="lock" title="Use your keys in this browser" text="The vault keeps your SSH keys on the Hub, encrypted; the Hub itself can't read them. Ask for access here, then approve this browser in Portal on your computer.">
-            <Show when={vault.vaultProblem()}>{(problem) => <p class="callout" data-tone="warn" role="alert"><Icon name="alert" /><span>{problem()}</span></p>}</Show>
-            <Ask label="Ask for access" />
-          </Block>
-        </Match>
-      </Switch>
-      <Show when={leaving()}>
-        <Dialog title="Remove access from this browser?" onClose={() => setLeaving(false)}
-          description="Hosts that use a vault key then ask for a password here, until another device approves this browser again. Your keys stay in the vault."
-          footer={<>
-            <Button autofocus onClick={() => setLeaving(false)}>Keep access</Button>
-            <Button variant="danger" busy={busy()} onClick={() => { setLeaving(false); act(vault.forgetVaultAccess()); }}>Remove access</Button>
-          </>} />
-      </Show>
-    </>
-  );
-}
-
-function Ask(props: { label: string }): JSX.Element {
-  const [name, setName] = createSignal(defaultDeviceName());
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const ask = async (event: Event) => {
-    event.preventDefault();
-    if (!name().trim()) return setError("Give this browser a name, so you recognise it.");
+  const [error, setError] = createSignal<string>();
+  const unlock = async () => {
     setBusy(true);
-    setError("");
-    try {
-      await vault.requestVaultAccess(name().trim());
-    } catch (cause) {
-      setError(errorText(cause));
-      setBusy(false);
-    }
+    setError(undefined);
+    try { await unlockVault(); } catch (cause) { setError(errorText(cause)); }
+    setBusy(false);
   };
   return (
-    <form class="vault-ask" onSubmit={ask}>
-      <Field label="Name of this browser" error={error()}>
-        {(id) => <input id={id} class="input" autocomplete="off" maxlength={80} value={name()} onInput={(event) => { setName(event.currentTarget.value); setError(""); }} />}
-      </Field>
-      <Button type="submit" variant="primary" icon="key" busy={busy()}>{props.label}</Button>
-    </form>
+    <Show when={vaultAccess() === "locked"}>
+      <section class="vault-status" aria-live="polite">
+        <span class="vault-icon"><Icon name="lock" size={18} /></span>
+        <div class="vault-text">
+          <h2>Your vault is locked</h2>
+          <p>{error() ?? vaultProblem() ?? "Your passkey opens it. Portal also asks when you connect to a host that needs a key."}</p>
+        </div>
+        <div class="vault-side"><Button variant="primary" icon="passkey" busy={busy()} onClick={unlock}>Unlock</Button></div>
+      </section>
+    </Show>
   );
 }
 
@@ -197,7 +119,9 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
     try { await renameVaultKey(props.key.id, name); } catch (error) { toast(`Not renamed. ${errorText(error)}`, { kind: "error" }); }
     setNewName(undefined);
   };
+  const reopen = () => openOverlay({ kind: "vault-key", reopen: props.key });
   const items = (): MenuItem[] => [
+    ...(isClosed(props.key) ? [{ label: "Choose key file", icon: "folder" as const, onSelect: reopen }] : []),
     { label: "Copy public key", icon: "copy", disabled: !props.key.public_key, onSelect: () => copy(props.key.public_key!, "public key") },
     { label: "Copy fingerprint", icon: "passkey", disabled: !props.key.fingerprint, onSelect: () => copy(props.key.fingerprint!, "fingerprint") },
     { label: "Use as default here", icon: "key", disabled: isDefault(), onSelect: () => { setDefaultKey(props.key.id); toast(`${props.key.name} is the default key in this browser`, { kind: "ok" }); } },
@@ -206,17 +130,18 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
     { label: "Delete", icon: "trash", danger: true, onSelect: () => setMode("delete") },
   ];
   return (
-    <li class="vault-key" ref={row} onContextMenu={(event) => { if (!mode()) menu.open(event, items()); }}>
+    <li class="vault-key" data-closed={isClosed(props.key) ? "" : undefined} ref={row} onContextMenu={(event) => { if (!mode()) menu.open(event, items()); }}>
       <span class="vault-icon"><Icon name="key" size={16} /></span>
       <div class="lines">
         <Show when={mode() === "rename"} fallback={
-          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show></span>
+          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show><Show when={isClosed(props.key)}><span class="badge" data-tone="warn" title="Your passkey can't open this key yet. Choose its key file once.">Locked</span></Show></span>
         }>
           <RenameInput label="Key name" value={props.key.name} maxLength={120} onSave={rename} onCancel={() => { setMode(undefined); more.focus({ preventScroll: true }); }} />
         </Show>
         <span class="vault-print">{keyType(props.key.algorithm)}<Show when={props.key.fingerprint}>{(print) => <button type="button" class="mono" title={`${print()}\nClick to copy`} aria-label={`Copy fingerprint ${print()}`} onClick={() => copy(print(), "fingerprint")}>{print()}</button>}</Show></span>
       </div>
       <span class="vault-used" title={hosts().length ? names(hosts(), 30) : undefined}>{hosts().length ? plural(hosts().length, "host") : "Not used"}</span>
+      <Show when={isClosed(props.key)}><Button class="vault-open" onClick={reopen}>Choose key file</Button></Show>
       <div class="vault-actions">
         <IconButton icon="copy" label="Copy public key" class="fine-only" disabled={!props.key.public_key} onClick={() => copy(props.key.public_key!, "public key")} />
         <IconButton ref={more} icon="more" label={`More for ${props.key.name}`} aria-expanded={menu.isOpen()} onClick={(event) => menu.open(event, items())} />
@@ -247,14 +172,13 @@ function DeleteKey(props: { key: VaultKey; hosts: Host[]; onDelete: () => () => 
   );
 }
 
-const devicesWith = (status: VaultEnrollment["status"]) => vault.vaultDevices().filter((device) => device.status === status);
+const devicesWith = (status: VaultEnrollment["status"]) => vaultDevices().filter((device) => device.status === status);
 const deviceIcon = (device: VaultEnrollment): IconName => (/android|pixel|phone|galaxy|ipad/i.test(device.device_name) ? "phone" : "device");
 
-/** Other devices that ask for the vault. */
+/** Devices without a passkey of their own, such as Portal Android, that ask for the keys. */
 function Requests(): JSX.Element {
   const [reviewing, setReviewing] = createSignal<VaultEnrollment>();
-  const pending = () => devicesWith("pending").filter((device) => device.id !== vault.thisDevice());
-  const open = () => vault.vaultAccess() === "unlocked";
+  const pending = () => devicesWith("pending");
   return (
     <Show when={pending().length > 0}>
       <section class="section">
@@ -264,10 +188,10 @@ function Requests(): JSX.Element {
             {(device) => (
               <li class="vault-request">
                 <span class="vault-icon" data-tone="warn"><Icon name={deviceIcon(device)} size={16} /></span>
-                <div class="lines"><strong title={device.device_name}>{device.device_name}</strong><span>Asked {ago(device.created_at, clock())}{open() ? "" : ". Approve it on a device that has the vault."}</span></div>
+                <div class="lines"><strong title={device.device_name}>{device.device_name}</strong><span>Asked {ago(device.created_at, clock())}</span></div>
                 <div class="row vault-buttons">
-                  <Button variant="ghost" onClick={() => report(vault.revokeDevice(device.id).then(() => { toast(`Refused ${device.device_name}`); refocus(".vault-request .btn"); }))}>Refuse</Button>
-                  <Show when={open()}><Button onClick={() => setReviewing(device)}>Review</Button></Show>
+                  <Button variant="ghost" onClick={() => report(revokeDevice(device.id).then(() => { toast(`Refused ${device.device_name}`); refocus(".vault-request .btn"); }))}>Refuse</Button>
+                  <Button onClick={() => setReviewing(device)}>Review</Button>
                 </div>
               </li>
             )}
@@ -292,10 +216,10 @@ function Devices(): JSX.Element {
                 <li class="vault-device">
                   <span class="vault-icon"><Icon name={deviceIcon(device)} size={16} /></span>
                   <div class="lines">
-                    <span class="vault-name"><strong title={device.device_name}>{device.device_name}</strong><Show when={device.id === vault.thisDevice()}><span class="badge" data-tone="accent">This browser</span></Show></span>
+                    <span class="vault-name"><strong title={device.device_name}>{device.device_name}</strong></span>
                     <span>Approved {day(device.approved_at ?? device.updated_at)}</span>
                   </div>
-                  <Show when={device.id !== vault.thisDevice()}><Button variant="ghost" onClick={() => setRevoking(device)} aria-label={`Revoke ${device.device_name}`}>Revoke</Button></Show>
+                  <Button variant="ghost" onClick={() => setRevoking(device)} aria-label={`Revoke ${device.device_name}`}>Revoke</Button>
                 </li>
               )}
             </For>
@@ -316,7 +240,9 @@ function Devices(): JSX.Element {
 function Approve(props: { device: VaultEnrollment; onClose: () => void }): JSX.Element {
   const [sure, setSure] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const count = () => sync.services.vault.payload.keys.length;
+  const count = () => vaultKeys().length;
+  /** The new device opens what this browser wrote, not what the desktop wrote. */
+  const foreign = () => vaultKeys().some(isForeign);
   const approve = async () => {
     if (!sure()) return;
     setBusy(true);
@@ -328,7 +254,7 @@ function Approve(props: { device: VaultEnrollment; onClose: () => void }): JSX.E
     } catch (error) {
       setBusy(false);
       // A request that is not the one on the screen any more has to be reviewed again.
-      const now = vault.vaultDevices().find((device) => device.id === props.device.id);
+      const now = vaultDevices().find((device) => device.id === props.device.id);
       if (now?.status !== "pending" || now.public_key_der_base64 !== props.device.public_key_der_base64) props.onClose();
       toast(`Not approved. ${errorText(error)}`, { kind: "error" });
     }
@@ -339,6 +265,7 @@ function Approve(props: { device: VaultEnrollment; onClose: () => void }): JSX.E
       <Button type="submit" variant="primary" disabled={!sure()} busy={busy()}>Give access</Button>
     </>}>
       <p class="callout" data-tone="warn"><Icon name="alert" /><span>This device can then read {count() === 1 ? "your private key" : `your ${count()} private keys`} in the vault, and every key you add later.</span></p>
+      <Show when={foreign()}><p class="muted">Keys that were added in Portal desktop don't open on it. To use those, approve the device in Portal desktop instead.</p></Show>
       <p class="muted">It asked {ago(props.device.created_at, clock())}. When the device shows a code, it must be this one:</p>
       <DeviceCode publicKey={props.device.public_key_der_base64} />
       <label class="vault-sure"><input type="checkbox" checked={sure()} onChange={(event) => setSure(event.currentTarget.checked)} /><span>This is my own device and I asked for this myself.</span></label>
@@ -351,7 +278,7 @@ function Revoke(props: { device: VaultEnrollment; onClose: () => void }): JSX.El
   const revoke = async () => {
     setBusy(true);
     try {
-      await vault.revokeDevice(props.device.id);
+      await revokeDevice(props.device.id);
       toast(`${props.device.device_name} has no access any more`);
       props.onClose();
       refocus(".vault-device .btn");

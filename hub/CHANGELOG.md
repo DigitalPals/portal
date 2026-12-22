@@ -5,6 +5,14 @@
 - The Hub serves a web client: open its address in a browser and sign in with your
   passkey. The browser gets a session cookie, never a token, and a key without which
   the cookie is worth nothing. You can sign out one browser or all of them.
+- The web client opens the key vault with the passkey alone, so the Hub needs no Portal
+  desktop. The Hub stores the vault's unlock key only as the passkey sealed it. A key
+  that Portal desktop added asks for its key file once; the desktop keeps its own copy.
+  This needs a passkey with the PRF extension; the common password managers and most
+  security keys have it.
+- When Portal desktop can't open a vault key, for example one that the web client added,
+  it tries another entry of the same key and then the matching key file on its computer.
+  It now also recognises key files with a passphrase.
 - Signing out, expiry and a passkey reset disconnect the terminals and event streams
   that were opened with that login. The sessions on the Hub go on.
 - The Hub stores only the SSH host key that you were shown. Before, it stored all keys

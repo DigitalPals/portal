@@ -4,9 +4,6 @@ import { fromBase64, toBase64, type Bytes } from "./bytes";
 // SHA-1 in the mask function (src/hub/vault_enrollment.rs, the Android keystore's
 // default). WebCrypto cannot mix the two, so the RSA step is done here.
 
-/** What this browser stores: the RSA key, sealed with an AES key that scripts can use but not read. */
-export interface StoredKey { aes: CryptoKey; iv: Bytes; sealed: ArrayBuffer }
-
 const RSA = { name: "RSA-OAEP", hash: "SHA-256" };
 const HASH = 32;
 
@@ -43,46 +40,6 @@ async function mask(target: Bytes, seed: Bytes): Promise<void> {
   block.fill(0);
 }
 const emptyLabel = async (): Promise<Uint8Array> => new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(0)));
-
-export async function createKey(): Promise<{ publicKey: string; stored: StoredKey }> {
-  const pair = await crypto.subtle.generateKey({ ...RSA, modulusLength: 3072, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
-  const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plain = new TextEncoder().encode(JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey)));
-  const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, plain);
-  plain.fill(0);
-  return { publicKey: toBase64(new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey))), stored: { aes, iv, sealed } };
-}
-
-export async function openStored({ aes, iv, sealed }: StoredKey, wrapped: string): Promise<Bytes> {
-  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aes, sealed));
-  const jwk = JSON.parse(new TextDecoder().decode(plain)) as JsonWebKey;
-  plain.fill(0);
-  return unwrapSecret(jwk, wrapped);
-}
-
-export async function unwrapSecret(jwk: JsonWebKey, wrapped: string): Promise<Bytes> {
-  const failed = new Error("The vault secret could not be opened with this browser's key.");
-  const [n, p, q, dp, dq, qi] = [jwk.n, jwk.p, jwk.q, jwk.dp, jwk.dq, jwk.qi].map((part) => fromUrl(part!)) as [bigint, bigint, bigint, bigint, bigint, bigint];
-  const size = Math.ceil(n.toString(16).length / 2);
-  const cipher = fromBase64(wrapped);
-  const c = toBig(cipher);
-  if (cipher.length !== size || c >= n) throw failed;
-  const low = power(c, dq, q);
-  const high = (((power(c, dp, p) - low) * qi) % p + p) % p;
-  const block = toBytes(low + high * q, size);
-  const seed = block.subarray(1, 1 + HASH), data = block.subarray(1 + HASH);
-  await mask(seed, data);
-  await mask(data, seed);
-  const label = await emptyLabel();
-  const start = data.indexOf(1, HASH);
-  const ok = block[0] === 0 && start > 0 && data.subarray(0, HASH).every((byte, at) => byte === label[at])
-    && data.subarray(HASH, start).every((byte) => byte === 0);
-  const secret = ok ? data.slice(start + 1) : undefined;
-  block.fill(0);
-  if (!secret) throw failed;
-  return secret;
-}
 
 /** Encrypt the vault secret for another device, exactly like the desktop's approve(). */
 export async function wrapSecret(publicKey: string, secret: Bytes): Promise<string> {

@@ -5,8 +5,11 @@ import { edit, sync } from "../data/sync";
 import { now } from "../lib/util";
 import { utf8 } from "./bytes";
 import { encryptInWorker } from "./client";
-import { cleanPrivateKey, keyDetails } from "./openssh";
-import { currentSecret, ENROLLMENTS, forgetVaultAccess, replaceDevice } from "./vault";
+import { cleanPrivateKey, keyDetails, type KeyDetails } from "./openssh";
+import { entriesOf, vaultKey, vaultKeys } from "./entries";
+import { ENROLLMENTS, replaceDevice } from "./devices";
+import { opensKey } from "./closed";
+import { confirmVault, currentSecret } from "./vault";
 import { wrapSecret } from "./wrap";
 
 // What the vault page and its dialogs change: keys and the access of other devices.
@@ -14,7 +17,7 @@ import { wrapSecret } from "./wrap";
 
 /** `reviewed` is the request as the owner saw it: only the key behind the code on the screen gets the secret. */
 export async function approveDevice(reviewed: Pick<VaultEnrollment, "id" | "public_key_der_base64">): Promise<void> {
-  currentSecret();
+  await confirmVault();
   // Read again: the list can be old, and only a waiting request may get the secret.
   const { id } = reviewed;
   const enrollment = await api<VaultEnrollment>("GET", `${ENROLLMENTS}/${id}`);
@@ -26,32 +29,57 @@ export async function approveDevice(reviewed: Pick<VaultEnrollment, "id" | "publ
   replaceDevice(await api<VaultEnrollment>("POST", `${ENROLLMENTS}/${id}/approve`, { encrypted_secret_base64: encrypted }));
 }
 
-/** Turn down an approval that opens only a part of the vault. */
-export const refuseVaultAccess = (): Promise<void> => forgetVaultAccess(
-  "You refused the access, and it was revoked. If you did not approve this browser yourself, someone else may use your Hub: reset your passkey in Portal desktop.");
+const NO_NAME = "Enter a name.";
+const details = async (privateKey: string) => {
+  const text = cleanPrivateKey(privateKey);
+  return { text, found: await keyDetails(text) };
+};
 
-/** An empty vault cannot show that this browser has the right secret, and the first key would be encrypted with a wrong one. */
-export const FIRST_KEY = "The first key is added in Portal on your computer. After that you can add keys here too.";
+async function encrypted(name: string, text: string, found: KeyDetails | undefined): Promise<VaultKey> {
+  const encryption = await encryptInWorker(utf8(text), currentSecret);
+  const at = now();
+  return plain({ id: crypto.randomUUID(), name, ...found, created_at: at, updated_at: at, encryption });
+}
+const addTo = (keys: VaultKey[], key: VaultKey) => { if (!keys.some((item) => item.id === key.id)) keys.push(plain(key)); };
+const withPrint = (print: string | undefined) => (print ? vaultKeys().find((key) => key.fingerprint === print) : undefined);
 
 /** Encrypt a private key and add it to the vault. The errors say what is wrong with the key. */
 export async function addVaultKey(name: string, privateKey: string): Promise<void> {
-  if (!sync.services.vault.payload.keys.length) throw new Error(FIRST_KEY);
-  currentSecret();
   const title = name.trim();
-  if (!title) throw new Error("Enter a name.");
-  const text = cleanPrivateKey(privateKey);
-  const details = await keyDetails(text);
-  const twin = details && sync.services.vault.payload.keys.find((key) => key.fingerprint === details.fingerprint);
-  if (twin) throw new Error(`This key is already in the vault as ${twin.name}.`);
-  const encryption = await encryptInWorker(utf8(text), currentSecret);
-  const at = now();
-  const key: VaultKey = { id: crypto.randomUUID(), name: title, ...details, created_at: at, updated_at: at, encryption };
-  await edit("vault", ({ keys }) => { if (!keys.some((item) => item.id === key.id)) keys.push(plain(key)); });
+  if (!title) throw new Error(NO_NAME);
+  const { text, found } = await details(privateKey);
+  await confirmVault();
+  const twin = withPrint(found?.fingerprint);
+  if (twin && await opensKey(twin)) throw new Error(`This key is already in the vault as ${twin.name}.`);
+  if (twin) return reopenVaultKey(twin, privateKey);
+  const key = await encrypted(title, text, found);
+  await edit("vault", ({ keys }) => addTo(keys, key));
+}
+
+/**
+ * Make a key usable here that this vault secret does not open, from its key file.
+ * What the other client wrote stays as it is, so that client can go on using it.
+ */
+export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise<void> {
+  const { text, found } = await details(privateKey);
+  if (!found) throw new Error("This key file has an older format, so Portal can't see whether it is the right key. Convert the file with ssh-keygen -p -f and its name, and try again.");
+  if (key.fingerprint && found.fingerprint !== key.fingerprint) throw new Error(`This is another key. ${key.name} is ${key.fingerprint}.`);
+  await confirmVault();
+  const there = withPrint(found.fingerprint);
+  if (there && there.id !== vaultKey(key.id)?.id) throw new Error(`This is the file of ${there.name}, which is in the vault too. Choose the file of ${key.name}. When they are the same key, let your hosts use ${there.name} and delete ${key.name}.`);
+  // Another browser can have done it already.
+  const entry = there && await opensKey(there) ? undefined : await encrypted(`${key.name} (browser)`, text, found);
+  await edit("vault", ({ keys }) => {
+    // The desktop leaves the fingerprint out for a key with a passphrase. It is what makes the entries one key.
+    const first = keys.find((item) => item.id === key.id);
+    if (first && !first.fingerprint) Object.assign(first, found, { updated_at: now() });
+    if (entry) addTo(keys, entry);
+  });
 }
 
 export async function renameVaultKey(id: string, name: string): Promise<void> {
   const title = name.trim();
-  if (!title) throw new Error("Enter a name.");
+  if (!title) throw new Error(NO_NAME);
   const at = now();
   await edit("vault", ({ keys }) => {
     const key = keys.find((item) => item.id === id);
@@ -59,25 +87,15 @@ export async function renameVaultKey(id: string, name: string): Promise<void> {
   });
 }
 
+const idsOf = (id: string) => new Set<string | null | undefined>(entriesOf(id).map((entry) => entry.id));
+
 /** Hosts that use the key keep their setting; see `hostsUsingKey`. */
 export async function deleteVaultKey(id: string): Promise<void> {
-  await edit("vault", (draft) => { draft.keys = draft.keys.filter((key) => key.id !== id); });
+  const ids = idsOf(id);
+  await edit("vault", (draft) => { draft.keys = draft.keys.filter((key) => !ids.has(key.id)); });
 }
 
-export const hostsUsingKey = (id: string): Host[] =>
-  sync.services.hosts.payload.hosts.filter((host) => host.auth.type === "public_key" && host.auth.vault_key_id === id);
-
-/** For example "Firefox on Linux". */
-export function defaultDeviceName(agent = navigator.userAgent, touchPoints = navigator.maxTouchPoints ?? 0): string {
-  const find = (list: [RegExp, string][], fallback: string) => list.find(([pattern]) => pattern.test(agent))?.[1] ?? fallback;
-  const browser = find([
-    [/Edg(e|A|iOS)?\//, "Edge"], [/OPR\/|Opera/, "Opera"], [/Vivaldi\//, "Vivaldi"], [/SamsungBrowser\//, "Samsung Internet"],
-    [/Firefox\/|FxiOS\//, "Firefox"], [/Chrome\/|Chromium\/|CriOS\//, "Chrome"], [/Safari\//, "Safari"],
-  ], "Browser");
-  const system = find([
-    [/Android/, "Android"], [/iPhone/, "iPhone"], [/iPad/, "iPad"], [/CrOS/, "ChromeOS"], [/Windows/, "Windows"],
-    // An iPad says it is a Mac, but a Mac has no touch screen.
-    [/Macintosh|Mac OS X/, touchPoints > 1 ? "iPad" : "Mac"], [/Linux/, "Linux"],
-  ], "");
-  return system ? `${browser} on ${system}` : browser;
+export function hostsUsingKey(id: string): Host[] {
+  const ids = idsOf(id);
+  return sync.services.hosts.payload.hosts.filter((host) => host.auth.type === "public_key" && ids.has(host.auth.vault_key_id));
 }

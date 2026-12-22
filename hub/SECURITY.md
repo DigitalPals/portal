@@ -25,6 +25,19 @@ maintainer with:
   Hub state directory.
 - Vault private keys are stored as client-side encrypted blobs. Hub must never
   receive the vault passphrase, derived key, or decrypted private key material.
+- In the web client the owner's passkey opens the vault. The Hub stores the vault's
+  unlock key only as each passkey sealed it (WebAuthn PRF), so its database opens
+  nothing. A stolen login cannot replace what is stored; it can delete vault entries,
+  like any client. If it gets there before your first sign-in in a browser, your
+  passkey can't open the vault until you reset it; nothing is lost then. Someone who can use the passkey can use every key in the vault.
+- The web client keeps the key made from the passkey in the browser until you sign out,
+  or until the page next opens after the login ended. A reload then needs no question.
+  Page scripts can use it but not read it. A copy of the browser's profile with a login
+  that still works can open the vault: sign out on computers that are not yours.
+- A passkey that is lost with every copy, or a passkey reset, makes the entries that it
+  opened unreadable for good. Keep the key files. A second passkey only helps after you
+  signed in with it once and unlocked the vault with the first; the Vault page says when
+  that is still to do.
 - Sync and vault operations are written to `/var/lib/portal-hub/sync/audit.log`
   without private key blobs or terminal previews.
 - Web authentication stores users, OAuth tokens, profiles, and web audit events

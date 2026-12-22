@@ -1,4 +1,5 @@
 import { Match, onMount, Show, Switch, type JSX } from "solid-js";
+import type { VaultKey } from "../api/types";
 import { closeTab, hostOf, type Tab } from "../data/tabs";
 import { address } from "../lib/util";
 import { openOverlay } from "../shell/overlays";
@@ -25,6 +26,8 @@ export function StatePanel(props: {
   content: boolean;
   /** The server turned the sign-in down; undefined until that is known. */
   refused: boolean | undefined;
+  /** The key that failed is locked with another secret; its key file helps. */
+  closedKey: VaultKey | undefined;
   actions: PanelActions;
 }): JSX.Element {
   const is = <S extends ConnectionState["status"]>(status: S) => (props.state.status === status ? (props.state as Of<S>) : undefined);
@@ -53,7 +56,9 @@ export function StatePanel(props: {
               <Button variant="ghost" onClick={() => closeTab(props.tab.id)}>Close tab</Button>
               <span class="grow" />
               <Show when={state().key} fallback={<EditHost />}><Button onClick={() => props.actions.retry(true)}>Continue without the key</Button></Show>
-              <Button variant="primary" onClick={() => props.actions.retry()}>Try again</Button>
+              <Show when={state().key && props.closedKey} fallback={<Button variant="primary" onClick={() => props.actions.retry()}>Try again</Button>}>
+                {(key) => <Button variant="primary" icon="key" onClick={() => openOverlay({ kind: "vault-key", reopen: key(), done: () => props.actions.retry() })}>Choose key file</Button>}
+              </Show>
             </footer>
           </Card>
         )}

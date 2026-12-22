@@ -44,31 +44,7 @@
 .kept { display: flex; gap: 8px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
 .kept > .icon { margin-top: 2px; }
 
-.unlock { gap: 16px; }
-.unlock > p:first-child { color: var(--text-2); }
 .notes { min-height: 60px !important; }
-.doubt { display: grid; margin: 14px 0; border-radius: var(--r); background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
-.doubt > section { padding: 10px 14px 12px; min-width: 0; }
-.doubt > section + section { border-top: 1px solid var(--line); }
-.doubt h3 { display: flex; gap: 8px; font-size: 12.5px; font-weight: 600; }
-.doubt h3 > .muted { font-weight: 450; }
-.doubt ul { display: grid; gap: 5px; margin: 7px 0 0; padding: 0; list-style: none; font-size: 13.5px; }
-.doubt li { display: flex; gap: 9px; min-width: 0; }
-.doubt li > .icon { margin-top: 3px; color: var(--danger); }
-.doubt li > div { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 12px; min-width: 0; }
-.doubt li .truncate { max-width: 100%; }
-.doubt li .muted { font-size: 12.5px; }
-.doubt [data-open] li > .icon { color: var(--ok); }
-.doubt summary { width: fit-content; margin: 7px 0 0 23px; border-radius: 3px; font-size: 12.5px; font-weight: 550; color: var(--accent); cursor: pointer; list-style: none; }
-.doubt summary::-webkit-details-marker { display: none; }
-.doubt + .callout { max-width: none !important; }
-.unlock > .doubt { margin: 0; }
-.waiting { display: flex; align-items: center; gap: 10px; font-weight: 550; }
-.waiting > .spinner { color: var(--accent); }
-.steps { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; counter-reset: step; }
-.steps li { position: relative; padding-left: 32px; line-height: 21px; counter-increment: step; overflow-wrap: anywhere; }
-.steps li::before { content: counter(step); position: absolute; left: 0; width: 21px; height: 21px; border-radius: 50%; font-size: 11.5px; font-weight: 600; text-align: center; color: var(--text-2); background: color-mix(in srgb, var(--text-3) 16%, transparent); }
-.steps strong { font-weight: 600; }
 .device-code { display: block; margin-top: 8px; padding: 9px 12px; border-radius: var(--r); font: 500 11.5px/1.5 var(--mono); color: var(--term-fg); background: var(--term); overflow-wrap: anywhere; }
 
 .shortcuts { display: grid; margin: 0; }

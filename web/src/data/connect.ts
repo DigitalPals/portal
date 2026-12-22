@@ -3,6 +3,8 @@ import type { Host } from "../api/types";
 import { address, readStorage, writeStorage } from "../lib/util";
 import { openOverlay } from "../shell/overlays";
 import { toast } from "../ui/toast";
+import { opensKey } from "../vault/closed";
+import { vaultKey, vaultKeys } from "../vault/entries";
 import { vaultAccess, vaultSettled } from "../vault/vault";
 import { isIpv6, validateHost } from "./hosts";
 import { sync } from "./sync";
@@ -17,8 +19,8 @@ export function setDefaultKey(id: string | undefined): void {
 }
 /** The key for hosts that do not name one: the chosen key, or the only key there is. */
 export function defaultKeyId(): string | undefined {
-  const keys = sync.services.vault.payload.keys;
-  const has = (id: string | null | undefined) => (keys.some((key) => key.id === id) ? id! : undefined);
+  const keys = vaultKeys();
+  const has = (id: string | null | undefined) => vaultKey(id ?? undefined)?.id;
   return has(chosenKey()) ?? has(sync.services.settings.payload.portal_hub?.default_vault_key_id) ?? (keys.length === 1 ? keys[0]!.id : undefined);
 }
 
@@ -26,29 +28,28 @@ export function defaultKeyId(): string | undefined {
  * Which vault key signs in to a host. A browser has no SSH agent and no key files,
  * so those hosts use the default vault key when there is one. Without a key the
  * server's own prompt (password, 2FA) appears in the terminal. `required` means the
- * host is set up for a key, so it is worth asking to unlock the vault first.
+ * host is set up for a key, so it is worth asking for the passkey, and for the key
+ * file when the passkey can't open the default key: it is most likely the one.
  */
 export function keyFor(host?: Host): { id?: string; required: boolean } {
   const auth = host?.auth;
   if (auth?.type === "password" || auth?.type === "keyboard_interactive") return { required: false };
   const own = auth?.type === "public_key" ? auth.vault_key_id : undefined;
-  const id = own && sync.services.vault.payload.keys.some((key) => key.id === own) ? own : defaultKeyId();
+  const id = vaultKey(own ?? undefined)?.id ?? defaultKeyId();
   return { id, required: auth?.type === "public_key" && id !== undefined };
 }
 
-async function open(name: string, target: Target, host: Host | undefined, run: string | undefined, useKey: boolean): Promise<void> {
+async function opensByItself(id: string | undefined): Promise<boolean> {
+  if (!id) return false;
+  await vaultSettled();
+  const key = vaultKey(id);
+  return key !== undefined && vaultAccess() === "unlocked" && opensKey(key).catch(() => false);
+}
+
+async function open(name: string, target: Target, host: Host | undefined, run: string | undefined): Promise<void> {
   const key = keyFor(host);
-  if (useKey && key.id) await vaultSettled(key.required);
-  if (useKey && key.required && vaultAccess() !== "unlocked") {
-    openOverlay({
-      kind: "unlock",
-      hostName: name,
-      withoutKey: () => void open(name, target, host, run, false),
-      retry: () => void open(name, target, host, run, true),
-    });
-    return;
-  }
-  const keyId = useKey && vaultAccess() === "unlocked" ? key.id : undefined;
+  // The terminal asks for the passkey when a host needs its key. A default key is only used when it opens without a question.
+  const keyId = key.required || await opensByItself(key.id) ? key.id : undefined;
   openTab({ id: crypto.randomUUID(), hostId: host?.id, name, target, keyId, run, attach: false });
 }
 
@@ -62,25 +63,15 @@ export function connect(host: Host, run?: string): void {
     openOverlay({ kind: "host", host, focus: "username" });
     return;
   }
-  void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run, true);
+  void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run);
 }
 
-/** Run one command on several hosts, each in its own tab. Asks about a locked vault once. */
+/** Run one command on several hosts, each in its own tab. */
 export function connectAll(all: Host[], run: string): void {
   if (all.length === 1) return connect(all[0]!, run);
   const hosts = all.filter((host) => host.protocol === "ssh" && host.username.trim());
   if (hosts.length < all.length) toast(`Skipped ${all.filter((host) => !hosts.includes(host)).map((host) => host.name).join(", ")}: no username.`, { kind: "error" });
-  const start = (useKey: boolean) => {
-    for (const host of hosts) open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run, useKey);
-  };
-  const locked = vaultAccess() === "unlocked" ? [] : hosts.filter((host) => keyFor(host).required);
-  if (!locked.length) return start(true);
-  openOverlay({
-    kind: "unlock",
-    hostName: locked.length === 1 ? locked[0]!.name : `${locked[0]!.name} (and ${locked.length - 1} more)`,
-    withoutKey: () => start(false),
-    retry: () => connectAll(hosts, run),
-  });
+  for (const host of hosts) void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run);
 }
 
 /** An address the way people type or paste it. */
@@ -153,5 +144,5 @@ export function quickConnect({ hostname, port, username }: Target): void {
   const saved = sync.services.hosts.payload.hosts.find((host) => host.protocol === "ssh"
     && host.hostname.toLowerCase() === target.hostname.toLowerCase() && host.port === target.port && host.username === target.username);
   if (saved) connect(saved);
-  else void open(address(target), target, undefined, undefined, true);
+  else void open(address(target), target, undefined, undefined);
 }

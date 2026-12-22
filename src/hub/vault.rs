@@ -5,7 +5,7 @@ use chacha20poly1305::aead::{Aead, OsRng, rand_core::RngCore};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use chrono::{DateTime, Utc};
 use data_encoding::BASE64;
-use russh::keys::{HashAlg, PublicKeyBase64};
+use russh::keys::{HashAlg, PrivateKey, PublicKeyBase64};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -297,8 +297,14 @@ pub fn private_key_metadata(
         return Ok(None);
     }
 
-    let key = russh::keys::decode_secret_key(content, key_passphrase)
-        .map_err(|error| format!("failed to read private key metadata: {}", error))?;
+    let key = match russh::keys::decode_secret_key(content, key_passphrase) {
+        Ok(key) => key,
+        // An OpenSSH file shows its public part without the passphrase.
+        Err(error) => match PrivateKey::from_openssh(content) {
+            Ok(key) if key_passphrase.is_none() => key,
+            _ => return Err(format!("failed to read private key metadata: {}", error)),
+        },
+    };
     let public = key.public_key();
     let public_key = format!("{} {}", public.algorithm(), public.public_key_base64());
     let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
@@ -378,17 +384,50 @@ pub fn load_decrypted_private_key_or_local_file(
     key_path: Option<&Path>,
 ) -> Result<SecretString, String> {
     let vault = HubVaultConfig::load()?;
+    let vault_secret = load_stored_vault_secret()?;
+    decrypt_private_key_or_local_file(&vault, id, vault_secret.as_ref(), key_path)
+}
+
+/// The web client encrypts with a secret that only the owner's passkey opens, so
+/// this computer's secret does not fit every entry. A key that both clients use has
+/// an entry for each of them. When none opens here, the key file on this computer
+/// does the same job.
+fn decrypt_private_key_or_local_file(
+    vault: &HubVaultConfig,
+    id: Uuid,
+    vault_secret: Option<&SecretString>,
+    key_path: Option<&Path>,
+) -> Result<SecretString, String> {
     let key = vault
         .find_key(id)
         .ok_or_else(|| format!("vault key {} was not found", id))?;
-    match load_stored_vault_secret()? {
-        Some(vault_secret) => decrypt_private_key(key, &vault_secret),
-        None => {
-            if let Some(private_key) = load_matching_local_private_key(key, key_path)? {
-                return Ok(SecretString::from(private_key));
-            }
-            Err("Portal Hub vault is locked".to_string())
+    let mut error = "Portal Hub vault is locked".to_string();
+    if let Some(vault_secret) = vault_secret {
+        match decrypt_private_key(key, vault_secret) {
+            Ok(private_key) => return Ok(private_key),
+            Err(reason) => error = reason,
         }
+        let twins = vault.keys.iter().filter(|other| {
+            other.id != id && key.fingerprint.is_some() && other.fingerprint == key.fingerprint
+        });
+        for twin in twins {
+            let Ok(private_key) = decrypt_private_key(twin, vault_secret) else {
+                continue;
+            };
+            // What an entry says about its key can be wrong; the key itself cannot.
+            let found = private_key_metadata(private_key.expose_secret().as_bytes(), None);
+            if found
+                .ok()
+                .flatten()
+                .is_some_and(|found| Some(found.fingerprint) == key.fingerprint)
+            {
+                return Ok(private_key);
+            }
+        }
+    }
+    match load_matching_local_private_key(key, key_path)? {
+        Some(private_key) => Ok(SecretString::from(private_key)),
+        None => Err(error),
     }
 }
 
@@ -485,7 +524,7 @@ fn load_matching_local_private_key(
         };
         if vault_key_matches_metadata(vault_key, &metadata) {
             tracing::info!(
-                "Using matching local SSH key {} because Portal Hub vault is locked",
+                "Using matching local SSH key {} because the Portal Hub vault does not open it here",
                 path.display()
             );
             return Ok(Some(private_key));
@@ -702,6 +741,90 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The desktop fixture's key as an OpenSSH file.
+    fn key_file() -> String {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../hub/contracts/portal-hub/v2/fixtures/vault-key-desktop.json"
+        ))
+        .unwrap();
+        let key: VaultKey = serde_json::from_value(fixture["key"].clone()).unwrap();
+        let secret = SecretString::from(fixture["vault_secret"].as_str().unwrap());
+        let private_key = decrypt_private_key(&key, &secret).unwrap();
+        private_key.expose_secret().to_string()
+    }
+
+    /// The same key with a passphrase.
+    fn key_file_with_passphrase() -> String {
+        use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+        let kdf = Kdf::Bcrypt {
+            salt: vec![7; 16],
+            rounds: 1,
+        };
+        PrivateKey::from_openssh(key_file())
+            .unwrap()
+            .encrypt_with(Cipher::Aes256Ctr, kdf, 1, "passphrase")
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_key_with_a_passphrase_still_shows_which_key_it_is() {
+        let plain = private_key_metadata(key_file().as_bytes(), None).unwrap();
+        let file = key_file_with_passphrase();
+        assert!(plain.is_some());
+        assert_eq!(private_key_metadata(file.as_bytes(), None).unwrap(), plain);
+        let with = |passphrase| private_key_metadata(file.as_bytes(), Some(passphrase));
+        assert_eq!(with("passphrase").unwrap(), plain);
+        assert!(with("another one").is_err());
+
+        let secret = SecretString::from("vault secret");
+        let key = encrypt_private_key("work".to_string(), file.as_bytes(), &secret).unwrap();
+        assert_eq!(key.fingerprint, plain.map(|value| value.fingerprint));
+    }
+
+    #[test]
+    fn a_key_from_the_web_client_opens_with_its_twin_or_the_local_key_file() {
+        let theirs = SecretString::from("the web client's secret");
+        let ours = SecretString::from("this computer's secret");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_work");
+        let nowhere = dir.path().join("missing");
+
+        for file in [key_file(), key_file_with_passphrase()] {
+            std::fs::write(&path, &file).unwrap();
+            let entry =
+                |secret| encrypt_private_key("work".to_string(), file.as_bytes(), secret).unwrap();
+            let mut vault = HubVaultConfig {
+                keys: vec![entry(&theirs)],
+                ..Default::default()
+            };
+            let id = vault.keys[0].id;
+            let open = |vault: &HubVaultConfig, secret, path| {
+                decrypt_private_key_or_local_file(vault, id, secret, Some(path))
+                    .map(|private_key| private_key.expose_secret().to_string())
+            };
+
+            assert_eq!(open(&vault, Some(&theirs), &nowhere).unwrap(), file);
+            assert_eq!(open(&vault, Some(&ours), &path).unwrap(), file);
+            assert_eq!(open(&vault, None, &path).unwrap(), file);
+
+            vault.keys.push(entry(&ours));
+            assert_eq!(open(&vault, Some(&ours), &nowhere).unwrap(), file);
+
+            // Another key is no twin, whatever its entry says, and its file is not used.
+            for key in &mut vault.keys {
+                key.fingerprint = Some("SHA256:another-key".to_string());
+                key.public_key = None;
+            }
+            let error = open(&vault, Some(&ours), &path).unwrap_err();
+            assert!(error.contains("failed to decrypt"), "{error}");
+            let error = open(&vault, None, &path).unwrap_err();
+            assert!(error.contains("locked"), "{error}");
+        }
     }
 
     #[test]

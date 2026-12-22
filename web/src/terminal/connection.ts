@@ -41,6 +41,8 @@ export interface ConnectionOptions {
   session(): Promise<{ active: boolean } | undefined>;
   /** The last output of the session, empty when the Hub keeps none. */
   output(bytes: number): Promise<Uint8Array>;
+  /** Asks for the passkey when the vault is not open yet. The Hub only waits seconds for a start, so this comes first. */
+  unlock?(): Promise<void>;
   /** Decrypts the key to sign in with. Its result goes into the start message and nowhere else. */
   privateKey?(): Promise<string>;
   onState(state: ConnectionState): void;
@@ -302,6 +304,15 @@ export class Connection {
     const { options } = this;
     this.lastTry = Date.now();
     if (this.state.status !== "reconnecting") this.set({ status: this.state.status === "connected" ? "reconnecting" : "connecting" });
+
+    if (options.unlock && !this.existed && !this.unsure && !this.withoutKey) {
+      try {
+        await options.unlock();
+      } catch (error) {
+        if (current()) this.fail(error instanceof Error ? error.message : String(error), true);
+      }
+      if (!current()) return;
+    }
 
     // Opened first: signing in to the socket and reading the history take equally long.
     const socket = this.socket = options.socket();

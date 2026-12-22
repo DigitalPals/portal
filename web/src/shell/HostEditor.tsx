@@ -11,6 +11,7 @@ import { plural } from "../lib/text";
 import { errorText, isMac } from "../lib/util";
 import { Button, Dialog, Field, Icon, TagInput, toast } from "../ui";
 import { removeHost } from "./remove";
+import { vaultKey, vaultKeys } from "../vault/entries";
 import { openOverlay } from "./overlays";
 import "../styles/overlays.css";
 
@@ -20,9 +21,9 @@ const signInOf = (auth: AuthMethod): SignIn =>
   auth.type === "public_key" ? (auth.vault_key_id ? "vault" : "file") : auth.type === "keyboard_interactive" ? "prompts" : auth.type;
 const NEW_GROUP = "new";
 
-const keys = () => sync.services.vault.payload.keys;
+const keys = vaultKeys;
 /** The key for hosts without one of their own; the same choice as `keyFor` in data/connect.ts. */
-const defaultKey = () => keys().find((key) => key.id === sync.services.settings.payload.portal_hub?.default_vault_key_id) ?? (keys().length === 1 ? keys()[0] : undefined);
+const defaultKey = () => vaultKey(sync.services.settings.payload.portal_hub?.default_vault_key_id ?? undefined) ?? (keys().length === 1 ? keys()[0] : undefined);
 const firstAuth = (): AuthMethod => {
   const key = defaultKey() ?? keys()[0];
   return key ? { type: "public_key", key_path: null, vault_key_id: key.id } : { type: "agent" };
@@ -58,7 +59,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
       : next === "file" ? { type: "public_key", key_path: null } : { type: next === "prompts" ? "keyboard_interactive" : next }));
   };
   // An empty id means "vault key" is chosen while the vault has none.
-  const chosenKey = () => (draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined);
+  const chosenKey = () => { const id = draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined; return vaultKey(id ?? undefined)?.id ?? id; };
   const signInHint = (): string => {
     const here = defaultKey() ? `Here the vault key ${defaultKey()!.name} signs in.` : "Here the server asks for a password in the terminal.";
     switch (signIn()) {

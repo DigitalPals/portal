@@ -1,4 +1,6 @@
 import { createSignal } from "solid-js";
+import { fromBase64Url, toBase64Url } from "../vault/bytes";
+import { keyOf, PRF, type PasskeyKey } from "../vault/passkey";
 import { ApiError, api, onKeyChange, onUnauthorized, request, sessionKey, setSessionKey } from "./http";
 
 // The browser is signed in with an HttpOnly cookie that page scripts cannot read,
@@ -30,16 +32,17 @@ export async function checkSession(): Promise<void> {
   }
 }
 
-const fromBase64Url = (value: string): Uint8Array<ArrayBuffer> => {
-  const text = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(text, (char) => char.charCodeAt(0));
-};
-const toBase64Url = (buffer: ArrayBuffer): string =>
-  btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+let passkeyKey: PasskeyKey | undefined;
+/** What the passkey of the last sign-in opens the vault with. Only the first to ask gets it. */
+export function takePasskeyKey(): PasskeyKey | undefined {
+  const key = passkeyKey;
+  passkeyKey = undefined;
+  return key;
+}
 
 interface CeremonyStart {
   flow_id: string;
-  public_key: { publicKey: Record<string, unknown> & { challenge: string; allowCredentials?: { id: string; type: "public-key" }[] } };
+  public_key: { publicKey: Record<string, unknown> & { challenge: string; extensions?: object; allowCredentials?: { id: string; type: "public-key" }[] } };
 }
 
 /** `signal` puts the browser's passkey question away. */
@@ -52,8 +55,10 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
       ...options,
       challenge: fromBase64Url(options.challenge),
       allowCredentials: options.allowCredentials?.map((item) => ({ ...item, id: fromBase64Url(item.id) })),
+      extensions: { ...options.extensions, ...PRF },
     },
   })) as PublicKeyCredential;
+  const opens = await keyOf(credential);
   const response = credential.response as AuthenticatorAssertionResponse;
   const { key, ...user } = await api<User & { key: string }>("POST", "/api/web/session/finish", {
     flow_id: start.flow_id,
@@ -61,6 +66,7 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
       id: credential.id,
       rawId: toBase64Url(credential.rawId),
       type: credential.type,
+      // The answer for the vault stays here: the Hub must never have it.
       extensions: {},
       response: {
         clientDataJSON: toBase64Url(response.clientDataJSON),
@@ -70,6 +76,7 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
       },
     },
   });
+  passkeyKey = opens;
   setSessionKey(key);
   setSession({ state: "signed-in", user });
 }

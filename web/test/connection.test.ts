@@ -115,6 +115,44 @@ describe("starting", () => {
     expect(FakeSocket.last.json()[0]).not.toHaveProperty("private_key");
   });
 
+  it("asks for the passkey before anything goes to the Hub, once per session", async () => {
+    let answer!: { yes(): void; no(error: Error): void };
+    const unlock = vi.fn(() => new Promise<void>((yes, no) => { answer = { yes, no }; }));
+    const before = FakeSocket.all.length;
+    const { connection } = setup({ unlock, privateKey: async () => "SECRET-KEY" });
+    connection.start();
+    // The owner can take all the time they need.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(connection.state.status).toBe("connecting");
+    expect(FakeSocket.all).toHaveLength(before);
+    answer.no(new Error("You closed the question."));
+    await settle();
+    expect(connection.state).toEqual({ status: "failed", error: "You closed the question.", key: true });
+    connection.retry();
+    answer.yes();
+    await settle();
+    await FakeSocket.last.open();
+    expect(FakeSocket.last.json()[0]!.private_key).toBe("SECRET-KEY");
+    FakeSocket.last.say({ type: "started", session_id: "x" });
+    FakeSocket.last.break();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(FakeSocket.all).toHaveLength(before + 2);
+    expect(unlock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask for the passkey when the owner goes on without the key, or attaches", async () => {
+    const unlock = vi.fn(async () => { throw new Error("You closed the question."); });
+    const { connection } = setup({ unlock });
+    connection.start();
+    await settle();
+    connection.retry(true);
+    await FakeSocket.last.open();
+    expect(FakeSocket.last.json()[0]).not.toHaveProperty("private_key");
+    setup({ unlock, attach: true }).connection.start();
+    await settle();
+    expect(unlock).toHaveBeenCalledTimes(1);
+  });
+
   it("explains an error before the start and stays there", async () => {
     const { connection } = setup();
     connection.start();

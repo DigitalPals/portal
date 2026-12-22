@@ -1,9 +1,9 @@
 // End-to-end check of the web client in a real Chromium browser against a real
-// Hub and a real SSH server: passkey sign-in, a new host, vault access approved
-// like Portal desktop does, signing in with a vault key, the host key question,
-// typing, resuming after a reload and after a Hub restart, an edit made while the
-// Hub is away, and signing out. A service on another port of the Hub's host tries
-// to use the session cookie.
+// Hub and a real SSH server: passkey sign-in, which also opens the vault, a new
+// host, a key that Portal desktop locked, signing in with a vault key, the host key
+// question, typing, resuming after a reload and after a Hub restart, an edit made
+// while the Hub is away, signing out and back in. A service on another port of the
+// Hub's host tries to use the session cookie.
 //
 //   npm ci --prefix web && npm run build --prefix web && cargo build -p portal-hub
 //   nix develop --command node scripts/test-web-client.mjs target/debug/portal-hub
@@ -15,14 +15,23 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { wrapSecret } from "../web/dev/wrap-secret.mjs";
 import { openChromium, sleep } from "./chromium.mjs";
 
 const HUB = process.argv[2] || "target/debug/portal-hub";
 const fixture = JSON.parse(readFileSync(new URL("../hub/contracts/portal-hub/v2/fixtures/vault-key-desktop.json", import.meta.url)));
+const web = createRequire(new URL("../web/package.json", import.meta.url));
+const [{ argon2id }, { xchacha20poly1305 }] = await Promise.all(["hash-wasm", "@noble/ciphers/chacha.js"].map((name) => import(web.resolve(name))));
+/** What the desktop does with its own vault secret. */
+async function open({ kdf, salt_base64, nonce_base64, ciphertext_base64 }, password) {
+  const [salt, nonce, ciphertext] = [salt_base64, nonce_base64, ciphertext_base64].map((text) => new Uint8Array(Buffer.from(text, "base64")));
+  const key = await argon2id({ password, salt, parallelism: kdf.parallelism, iterations: kdf.iterations, memorySize: kdf.memory_kib, hashLength: 32, outputType: "binary" });
+  return Buffer.from(xchacha20poly1305(key, nonce).decrypt(ciphertext)).toString();
+}
+const keyFile = await open(fixture.key.encryption, fixture.vault_secret);
 const user = userInfo().username;
 const freePort = () => new Promise((resolve) => { const server = createServer().listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(() => resolve(port)); }); });
 const [port, sshPort] = [await freePort(), await freePort()];
@@ -50,6 +59,7 @@ function startSsh() {
   const dir = join(state, "ssh");
   mkdirSync(dir);
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(dir, "host")]);
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", join(dir, "second")]);
   writeFileSync(join(dir, "authorized_keys"), fixture.key.public_key + "\n");
   writeFileSync(join(dir, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(dir, "host")}\nPidFile none\nAuthorizedKeysFile ${join(dir, "authorized_keys")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\n`);
   // sshd insists on an absolute path.
@@ -62,7 +72,7 @@ try {
   check(info.capabilities.web_client, "this Hub contains the web client");
 
   browser = await openChromium("--window-size=1280,800");
-  const { page, evaluate, waitFor, navigate, addAuthenticator, problems } = browser;
+  const { page, evaluate, waitFor, navigate, addAuthenticator, passkeys, problems } = browser;
   const shot = async (name) => { if (process.env.SHOTS) writeFileSync(join(process.env.SHOTS, `${name}.png`), Buffer.from((await page("Page.captureScreenshot")).data, "base64")); };
   const find = (selector, text) => `[...document.querySelectorAll(${js(selector)})].find((node) => node.checkVisibility() && !node.disabled && [node.innerText, node.ariaLabel, node.title].some((name) => name?.trim().startsWith(${js(text)})))`;
   const click = async (text, selector = "button, a") => {
@@ -80,6 +90,8 @@ try {
   /** The terminal is a canvas, so read what the Hub recorded, through the page's own session. */
   const output = () => evaluate(`(async () => { const headers = { "X-Portal-Key": localStorage.getItem("portal.key") }; const { sessions } = await (await fetch("/api/sessions?active=true", { headers })).json(); return sessions.length ? (await fetch("/api/sessions/" + sessions[0].session_id + "/output", { headers })).text() : ""; })()`);
   const printed = async (text, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if ((await output()).includes(text)) return true; throw new Error(`"${text}" was not printed: ${js((await output()).slice(-400))}`); };
+  /** A new shell shows something first. What is typed earlier can get lost. */
+  const prompt = async () => { for (let i = 0; i < 100 && !(await output()); i++) await sleep(100); };
   const connected = () => waitFor("document.activeElement?.classList.contains('xterm-helper-textarea') && !document.querySelector('.term:not([hidden]) :is(.term-cover, .term-pill, .term-ended)')", "a connected terminal with the focus", 20000);
 
   // 1. A new Hub sends visitors to setup. The desktop's setup link makes the passkey.
@@ -107,9 +119,11 @@ try {
 
   // 2. The client signs in with the same passkey and never sees a token.
   problems.length = 0;
+  passkeys.used = 0;
   await navigate(origin);
   await click("Sign in with passkey");
   await see("New host", "the Hosts page");
+  check(passkeys.used === 1, "the passkey is asked once");
   check(await evaluate("document.cookie === '' && !Object.values(localStorage).join().includes('token')"), "page scripts can't see the session cookie");
   check((await fetch(`${local}/api/sessions/terminal`, { headers: { cookie: "portal_web=guess", origin: "http://evil.example" } })).status >= 400, "another site can't open a terminal");
   await shot("1-hosts-empty");
@@ -142,22 +156,25 @@ try {
   await shot("2-new-host");
   await click("Save and connect");
 
-  // 4. Its key is in the vault, which this browser may not open yet.
-  await see("Use your vault in this browser");
-  await click("Ask for access");
-  await see("Waiting for your approval");
-  await shot("3-waiting");
+  // 4. Portal desktop locked its key with a secret of its own. The key file opens it, once.
+  await see("Your passkey can't open this key");
+  await shot("3-locked-key");
   const saved = (await profile()).hosts.payload.hosts;
   check(saved.length === 1 && saved[0].hostname === "127.0.0.1" && saved[0].port === sshPort && saved[0].username === user && saved[0].auth.vault_key_id === fixture.key.id, "the desktop receives the new host");
-  const [request] = (await desktop("GET", "/api/vault/enrollments?status=pending")).enrollments;
-  await desktop("POST", `/api/vault/enrollments/${request.id}/approve`, { encrypted_secret_base64: wrapSecret(request.public_key_der_base64, Buffer.from(fixture.vault_secret)) });
+  await click("Choose key file");
+  await field("Private key", keyFile);
+  await click("Unlock key");
 
-  // 5. The approval opens the vault and the connection goes on by itself.
+  // 5. The connection goes on by itself, with nobody else needed.
   await see("First connection to test server", undefined, 20000);
   await shot("4-host-key");
   await click("Trust and connect");
   await connected();
-  check(true, "the approved browser signs in with the vault key");
+  check(passkeys.used === 1, "the browser signs in with the vault key, without another question");
+  const [theirs, ours] = (await profile()).vault.payload.keys;
+  check(js(theirs) === js(fixture.key) && ours.fingerprint === fixture.key.fingerprint && await open(ours.encryption, fixture.vault_secret).then(() => false, () => true), "the desktop keeps its own entry, and the browser's has another secret");
+  const kept = await evaluate(`fetch("/api/vault/passkeys", { headers: { "X-Portal-Key": ${js(key)} } }).then((response) => response.json())`);
+  check(kept.passkeys.length === 1 && kept.passkeys[0].sealed_secret && js(Object.keys(kept.passkeys[0]).sort()) === js(["credential_id", "sealed_secret"]), "the Hub has the vault's secret only as the passkey sealed it");
   await type("echo $((6 * 7))-first");
   await enter();
   check(await printed("42-first"), "typing reaches the shell");
@@ -208,7 +225,7 @@ try {
   await shot("8-after-restart");
   await enter();
   await connected();
-  for (let i = 0; i < 100 && !(await output()); i++) await sleep(100); // its prompt
+  await prompt();
   await type("exit");
   await enter();
   await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the shell");
@@ -221,10 +238,37 @@ try {
   check(await replay("/api/sync/v2", { "x-portal-key": key }) === 401 && await evaluate("localStorage.getItem('portal.key')") === null, "signing out ends the session on the Hub");
   await shot("9-signed-out");
 
+  // 9. The passkey is all it takes to come back, keys included.
+  await click("Sign in with passkey");
+  await click("Vault");
+  await see("Your passkey opens these keys");
+  await sleep(1000); // the keys are tried one by one
+  check(passkeys.used === 2 && await evaluate("!document.querySelector('.vault-status') && !document.querySelector('.vault-key .badge[data-tone=warn]')"), "signing in again opens the vault");
+  check(await evaluate("document.querySelectorAll('.vault-key').length") === 1, "the two entries show as one key");
+  await shot("10-vault");
+  await page("Page.reload");
+  await see("Your passkey opens these keys");
+  await click("Hosts");
+  await click("test server", ".host-main");
+  await connected();
+  await prompt();
+  await type("echo $((6 * 7))-again");
+  await enter();
+  check(await printed("42-again") && passkeys.used === 2, "a new session after a reload needs no passkey");
+  await click("Vault");
+  await click("Add key");
+  await field("Name", "second key");
+  await field("Private key", readFileSync(join(state, "ssh", "second"), "utf8"));
+  await click("Add key", "dialog button");
+  await see("second key");
+  for (let i = 0; i < 50 && (await profile()).vault.payload.keys.length < 3; i++) await sleep(100);
+  const [, , second] = (await profile()).vault.payload.keys;
+  check(second.name === "second key" && second.public_key === readFileSync(join(state, "ssh", "second.pub"), "utf8").trim().split(" ").slice(0, 2).join(" "), "a key added in the browser reaches the vault");
+
   // Broken connections and 401s are part of this test; anything else is not.
   const unexpected = problems.filter((text) => !/WebSocket connection to|status of 401|ERR_CONNECTION_REFUSED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|ERR_CONNECTION_RESET/.test(text));
   check(unexpected.length === 0, `no errors in the console${unexpected.length ? ": " + unexpected.join("\n") : ""}`);
-  console.log("PASS: the web client works from sign-in to sign-out in Chromium");
+  console.log("PASS: the web client works from sign-in to sign-out and back in Chromium");
 } catch (error) {
   if (process.env.SHOTS && browser) writeFileSync(join(process.env.SHOTS, "failed.png"), Buffer.from((await browser.page("Page.captureScreenshot")).data, "base64"));
   if (browser?.problems.length) console.error("console:", browser.problems.join("\n"));

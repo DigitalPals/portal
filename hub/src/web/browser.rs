@@ -450,7 +450,7 @@ fn user_agent(headers: &HeaderMap) -> String {
         .collect()
 }
 
-fn private(body: impl IntoResponse) -> Response {
+pub(super) fn private(body: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 

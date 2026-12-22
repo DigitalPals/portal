@@ -22,30 +22,38 @@ Hub still builds and says that the web client is missing.
 | UI | SolidJS 1.9, plain CSS | Fine-grained updates. The same small app is 7 KB compressed, against 23 KB on Solid 2.0. |
 | Terminal | xterm.js 6 with its WebGL renderer | Loaded after the first page is up. The visible terminal owns a GPU context, hidden ones do not. |
 | Data | One store, live updates over SSE | Edits show at once and are applied again after a conflict. |
-| Vault | Argon2id and XChaCha20-Poly1305 in a worker | The desktop's format. Keys are decrypted in the browser, never on the Hub's disk. |
+| Vault | Opened by the passkey (WebAuthn PRF); Argon2id and XChaCha20-Poly1305 in a worker | Signing in is all it takes. The entries have the desktop's format and are decrypted in the browser, never on the Hub's disk. |
 
 - `src/api` HTTP, sign-in and wire types. `src/data` synced data, tabs, sessions, preferences and connecting.
 - `src/ui` the component kit. `src/shell` frame, tabs, navigation, overlays. `src/pages` one file per page.
 - `src/terminal` everything xterm. Only `registry.ts` may be imported from outside; the rest loads lazily.
-- `src/vault` vault access and cryptography. `vault.ts` is in the first load; the rest, such as `manage.ts`, is not.
+- `src/vault` vault access and cryptography. `vault.ts` and `passkey.ts` are in the first load; the rest, such as
+  `manage.ts`, is not.
 
 ## Rules
 
 - **Never rebuild a synced object.** Payloads can hold fields this client does not know (port forwards, VNC settings).
   Edit in place through `edit()` in `src/data/sync.ts`, and leave optional fields out instead of writing `null`.
 - **The settings payload is read-only here.** Appearance is stored per browser.
-- **Secrets stay in memory.** No private key, vault secret or terminal text in storage, URLs, logs or errors. The one
-  exception is the session key in `localStorage`: it is only half of the sign-in, and opens nothing without the cookie
-  that scripts cannot read.
+- **Secrets stay in memory.** No private key, vault secret or terminal text in storage, URLs, logs or errors. Two things
+  are stored until the sign-in ends, and neither opens anything alone. The session key in `localStorage` is half of the sign-in;
+  scripts cannot read the other half, a cookie. The key made from the passkey is in IndexedDB, where scripts can use it
+  but not read it, and it needs what the Hub only gives to who is signed in.
 - **Every request goes through `src/api`.** Browsers send the Hub's cookie to all ports of its host, so the Hub also asks
   for the session key: a header on requests, `readEvents()` for event streams (`EventSource` cannot send headers) and
   `socketProtocols()` for WebSockets.
 - **Edits outlive the sign-in.** What is not saved when the sign-in ends waits in memory for the same user. Signing out
   by choice asks first.
-- **A vault secret has to prove itself.** Anyone signed in to the Hub can approve a request with a secret of their own,
-  so this browser tries it on every entry of the vault before it uses it. When only a part opens, the owner decides. An
-  empty vault proves nothing, so the first key is added in Portal desktop, never here. The code on the screen is of the
-  key this browser made itself.
+- **The passkey opens the vault, nothing else does.** Its PRF answer becomes a key, that key opens the vault secret that
+  the Hub keeps sealed, and that secret opens the entries. The answer and the secret never go to the Hub. The first
+  sign-in makes the secret, and nobody has to approve anything.
+- **Other clients have secrets of their own.** An entry from Portal desktop, or from before a passkey reset, does not open
+  with the passkey. That is normal, not an error: ask for the key file once and add an entry of our own. Never touch the
+  other entry, because the desktop still needs it. Entries with the same fingerprint are one key (`vault/entries.ts`);
+  hosts name the oldest.
+- **Check before encrypting.** A passkey reset in another browser leaves a dead secret in a page that stayed open, so
+  `confirmVault()` comes before anything is encrypted.
+- **Another device gets the secret only when the owner says so,** for the exact key behind the code on the screen.
 - **First load stays small:** JavaScript under 40 KB and CSS under 10 KB, compressed. Load anything big lazily.
 - No CDN, no inline script, no `eval`: the Hub sends a strict Content-Security-Policy.
 

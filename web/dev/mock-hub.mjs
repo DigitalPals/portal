@@ -5,16 +5,14 @@
 //   MOCK=many        long lists and long names; MOCK_HOSTS=500 for even more
 //   MOCK=signed-out  starts at the sign-in screen. Any passkey for localhost will do, for example
 //                    one of a virtual authenticator (DevTools, More tools, WebAuthn)
-// Vault: ask for access in the app, then approve every request like Portal desktop would:
-//   curl -X POST http://127.0.0.1:8787/mock/approve
-// With ?secret=anything the approval does not fit the vault, like one from a stranger.
-// Change the vault with /mock/vault: ?keys=0 empties it, ?keys=9 makes it hold nine keys, ?damaged adds a key
-// that never opens and ?password=secret a remote desktop password that opens with that vault secret only.
+// Vault: the first sign-in with a passkey opens it. The keys in it are locked by Portal desktop;
+// vault-key-desktop.json in hub/contracts/ belongs to "john@laptop". Change the vault with
+//   curl -X POST "http://127.0.0.1:8787/mock/vault?keys=0"
+// ?keys=0 empties it, ?keys=9 makes it hold nine keys and ?damaged adds a key that never opens.
 import { createServer } from "node:http";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { WebSocketServer } from "ws";
-import { wrapSecret } from "./wrap-secret.mjs";
 
 const PORT = Number(process.env.MOCK_PORT ?? 8787);
 const mode = process.env.MOCK ?? "";
@@ -84,11 +82,11 @@ const sessions = empty ? [] : [
   session(1, hosts[2], 95, demo[0]), session(2, hosts[3], 260, demo[1], { display_name: "portal build" }), session(3, hosts[1], 1500, demo[2]),
   session(4, hosts[0], 3000, demo[1], { ended_at: ago(2500), active: false }), session(5, hosts[7], 9000, demo[2], { ended_at: ago(8800), active: false }),
 ];
-// A real key, so an unlocked browser can approve these devices.
+// A real key, so the owner can approve these devices.
 const deviceKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "der" }).toString("base64");
 const enrollments = empty ? [] : [
   { id: uuid(501), device_name: "Pixel 9 Pro XL", public_key_algorithm: "RSA-OAEP-SHA256", public_key_der_base64: deviceKey, status: "approved", encrypted_secret_base64: "AAAA", created_at: ago(40000), updated_at: ago(39990), approved_at: ago(39990), revoked_at: null },
-  { id: uuid(502), device_name: "Firefox on Linux", public_key_algorithm: "RSA-OAEP-SHA256", public_key_der_base64: deviceKey, status: "pending", encrypted_secret_base64: null, created_at: ago(3), updated_at: ago(3), approved_at: null, revoked_at: null },
+  { id: uuid(502), device_name: "Galaxy Tab S10", public_key_algorithm: "RSA-OAEP-SHA256", public_key_der_base64: deviceKey, status: "pending", encrypted_secret_base64: null, created_at: ago(3), updated_at: ago(3), approved_at: null, revoked_at: null },
 ];
 
 if (mode === "many") {
@@ -108,13 +106,10 @@ let signedIn = mode !== "signed-out";
 let sessionKey;
 const allowed = (given) => signedIn && (!sessionKey || given === sessionKey);
 const streams = new Set();
-const waiting = new Map();
-const enrollmentEvent = (enrollment) => `event: vault_enrollment\ndata: ${JSON.stringify({ type: "vault_enrollment", enrollment })}\n\n`;
-const decide = (enrollment, change) => {
-  Object.assign(enrollment, change, { updated_at: ago(0) });
-  for (const [stream, id] of waiting) if (id === enrollment.id) stream.write(enrollmentEvent(enrollment));
-};
-setInterval(() => { for (const stream of [...streams, ...waiting.keys()]) stream.write(":\n\n"); }, 15_000);
+/** The vault secret, sealed for each passkey. */
+const passkeys = new Map();
+const decide = (enrollment, change) => Object.assign(enrollment, change, { updated_at: ago(0) });
+setInterval(() => { for (const stream of streams) stream.write(":\n\n"); }, 15_000);
 const revisions = () => Object.fromEntries(Object.entries(services).map(([name, item]) => [name, item.revision]));
 const syncEvent = () => `event: sync\ndata: ${JSON.stringify({ api_version: 2, generated_at: ago(0), services: revisions() })}\n\n`;
 
@@ -128,32 +123,27 @@ createServer(async (req, res) => {
   const id = /^\/api\/(?:sessions|vault\/enrollments)\/([0-9a-f-]{36})/.exec(url.pathname)?.[1];
 
   if (route === "GET /api/info") return send(200, { api_version: 2, version: "0.6.19", public_url: "http://127.0.0.1:" + PORT, capabilities: { web_client: true }, ssh_port: 2222, ssh_username: "portal-hub" });
-  if (route === "POST /api/web/session/start") return send(200, { flow_id: randomUUID(), public_key: { publicKey: { challenge: randomBytes(32).toString("base64url"), timeout: 60000, allowCredentials: [], userVerification: "preferred" } } });
+  if (route === "POST /api/web/session/start") return send(200, { flow_id: randomUUID(), public_key: { publicKey: { challenge: randomBytes(32).toString("base64url"), timeout: 60000, allowCredentials: [], userVerification: "required" } } });
   if (route === "POST /api/web/session/finish") {
     signedIn = true;
+    if (!passkeys.has(body.credential.id)) passkeys.set(body.credential.id, undefined);
     sessionKey = randomBytes(32).toString("base64url");
     return send(200, { id: uuid(1), username: "john", key: sessionKey });
   }
-  if (route === "POST /mock/approve") {
-    const pending = enrollments.filter((item) => item.status === "pending");
-    for (const item of pending) decide(item, { status: "approved", encrypted_secret_base64: wrapSecret(item.public_key_der_base64, Buffer.from(url.searchParams.get("secret") ?? vaultFixture.vault_secret)), approved_at: ago(0) });
-    return send(200, { approved: pending.map((item) => item.device_name) });
-  }
   if (route === "POST /mock/vault") {
-    let { keys, secrets = [] } = services.vault.payload;
-    const count = url.searchParams.get("keys"), secret = url.searchParams.get("password");
-    if (count !== null) [keys, secrets] = [Array.from({ length: Number(count) }, (_, n) => demoKeys[n] ?? key(200 + n, `key ${n + 1}`, "ssh-ed25519", `SHA256:${String(n).padStart(43, "k")}`)), []];
-    if (secret !== null) secrets.push({ id: randomUUID(), name: "Living room TV", kind: "vnc_password", created_at: ago(0), updated_at: ago(0), encryption: await seal("hunter2", secret) });
+    let { keys } = services.vault.payload;
+    const count = url.searchParams.get("keys");
+    if (count !== null) keys = Array.from({ length: Number(count) }, (_, n) => demoKeys[n] ?? key(200 + n, `key ${n + 1}`, "ssh-ed25519", `SHA256:${String(n).padStart(43, "k")}`));
     if (url.searchParams.has("damaged")) keys.push({ ...key(400 + keys.length, "old backup key", "ssh-rsa"), encryption: undefined });
-    services.vault = { ...services.vault, revision: randomUUID(), payload: { keys, secrets } };
+    services.vault = { ...services.vault, revision: randomUUID(), payload: { keys } };
     for (const stream of streams) stream.write(syncEvent());
-    return send(200, { keys: keys.length, passwords: secrets.length });
+    return send(200, { keys: keys.length });
   }
   if (!allowed(req.headers["x-portal-key"])) return send(401, { error: "sign in first" });
   if (route === "GET /api/web/session") return send(200, { id: uuid(1), username: "john" });
   if (route === "DELETE /api/web/session") {
     signedIn = false;
-    for (const stream of [...streams, ...waiting.keys()]) stream.end();
+    for (const stream of streams) stream.end();
     return send(204);
   }
   if (route === "GET /api/sync/v2") return send(200, { api_version: 2, services });
@@ -177,6 +167,14 @@ createServer(async (req, res) => {
     if (req.method === "DELETE") { found.active = false; found.ended_at = ago(0); return send(200, { api_version: 2, session_id: id, deleted: true, process_signaled: true }); }
     if (req.method === "PATCH") { found.display_name = body.display_name ?? undefined; return send(200, { api_version: 2, session_id: id, display_name: body.display_name, updated_at: ago(0) }); }
   }
+  if (route === "GET /api/vault/passkeys") return send(200, { passkeys: [...passkeys].map(([credential_id, copy]) => ({ credential_id, sealed_secret: copy?.sealed_secret ?? null })) });
+  if (url.pathname.startsWith("/api/vault/passkeys/")) {
+    const credential = url.pathname.split("/").at(-1);
+    if (!passkeys.has(credential)) return send(404, { error: "passkey was not found" });
+    if (passkeys.get(credential) || [...passkeys.values()].some((copy) => copy && copy.secret_id !== body.secret_id)) return send(409, { error: "the vault already has a secret" });
+    passkeys.set(credential, body);
+    return send(204);
+  }
   if (route === "GET /api/vault/enrollments") { const status = url.searchParams.get("status") ?? "pending"; return send(200, { enrollments: enrollments.filter((item) => status === "all" || item.status === status) }); }
   if (route === "POST /api/vault/enrollments") {
     const item = { ...body, id: randomUUID(), status: "pending", encrypted_secret_base64: null, created_at: ago(0), updated_at: ago(0), approved_at: null, revoked_at: null };
@@ -185,12 +183,6 @@ createServer(async (req, res) => {
   }
   const enrollment = id && enrollments.find((item) => item.id === id);
   if (enrollment) {
-    if (url.pathname.endsWith("/events")) {
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-      res.write(enrollmentEvent(enrollment));
-      waiting.set(res, enrollment.id);
-      return req.on("close", () => waiting.delete(res));
-    }
     if (url.pathname.endsWith("/approve")) {
       if (enrollment.status !== "pending") return send(400, { error: `vault enrollment is already ${enrollment.status}` });
       decide(enrollment, { status: "approved", encrypted_secret_base64: body.encrypted_secret_base64, approved_at: ago(0) });

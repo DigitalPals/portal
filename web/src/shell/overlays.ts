@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import type { Host, HostGroup, Snippet } from "../api/types";
+import type { Host, HostGroup, Snippet, VaultKey } from "../api/types";
 import type { Question } from "./Ask";
 
 // One overlay at a time, opened from anywhere, rendered by shell/Overlays.tsx.
@@ -23,10 +23,9 @@ export type Overlay =
   | { kind: "host"; host?: Host; focus?: "username"; draft?: Partial<Host>; left?: string }
   | { kind: "group"; group?: HostGroup }
   | { kind: "snippet"; snippet?: Snippet }
-  | { kind: "vault-key" }
-  | ({ kind: "ask" } & Question)
-  /** The host signs in with a vault key and the vault is not open in this browser. */
-  | { kind: "unlock"; hostName: string; withoutKey: () => void; retry: () => void };
+  /** `reopen`: a key that is in the vault but that the passkey does not open. */
+  | { kind: "vault-key"; reopen?: VaultKey; done?: () => void }
+  | ({ kind: "ask" } & Question);
 
 const [overlay, setOverlay] = createSignal<Overlay>();
 export { overlay };

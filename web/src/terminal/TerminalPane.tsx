@@ -14,7 +14,9 @@ import { Dialog } from "../ui/Dialog";
 import { createMenu } from "../ui/Menu";
 import { detectOs } from "../ui/os";
 import { toast } from "../ui/toast";
-import { privateKey } from "../vault/vault";
+import { ClosedKey } from "../vault/client";
+import { vaultKey } from "../vault/entries";
+import { privateKey, unlockVault } from "../vault/vault";
 import { cleanPaste, copyText, fromEvent, MAX_IMAGE, pasteName, readClipboard, toBase64, toPng, type Pasted } from "./clipboard";
 import { Connection, type ConnectionState } from "./connection";
 import { KeyBar } from "./KeyBar";
@@ -44,6 +46,7 @@ export function TerminalPane(props: { tab: Tab }): JSX.Element {
   const [content, setContent] = createSignal(false);
   /** Whether the server turned the sign-in down; known once the last output is read. */
   const [refused, setRefused] = createSignal<boolean>();
+  const [closedKey, setClosedKey] = createSignal(false);
   const [finding, setFinding] = createSignal(false);
   const [link, setLink] = createSignal<string>();
   const [question, setQuestion] = createSignal<{ text: string; run: boolean }>();
@@ -281,7 +284,10 @@ export function TerminalPane(props: { tab: Tab }): JSX.Element {
         if (error instanceof ApiError && error.status === 404) return new Uint8Array();
         throw error;
       }),
-      privateKey: tab.keyId ? () => privateKey(tab.keyId!) : undefined,
+      ...(tab.keyId && {
+        unlock: () => unlockVault().catch((error) => { throw new Error(errorText(error)); }),
+        privateKey: () => { setClosedKey(false); return privateKey(tab.keyId!).catch((error) => { setClosedKey(error instanceof ClosedKey); throw error; }); },
+      }),
       onState,
       onStarted: () => { if (tab.hostId) noteHost(tab.hostId, { connected: now() }); },
       onOs: (uname, osRelease) => { if (tab.hostId) noteHost(tab.hostId, { os: detectOs(uname, osRelease) }); },
@@ -349,7 +355,7 @@ export function TerminalPane(props: { tab: Tab }): JSX.Element {
           <progress value={upload()} max={1} />
         </div>
       </Show>
-      <StatePanel tab={tab} state={state()} slow={slow()} content={content()} refused={refused()} actions={{
+      <StatePanel tab={tab} state={state()} slow={slow()} content={content()} refused={refused()} closedKey={closedKey() ? vaultKey(tab.keyId) : undefined} actions={{
         retry: (withoutKey) => { connection?.retry(withoutKey); focusBack(); },
         reconnect: () => { connection?.reconnect(); focusBack(); },
         answer: (accepted) => connection?.answerHostKey(accepted),

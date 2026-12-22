@@ -1,10 +1,14 @@
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fromBase64, toBase64, utf8, type Bytes } from "../src/vault/bytes";
 import { decrypt, encrypt } from "../src/vault/cipher";
 import { cleanPrivateKey, keyDetails } from "../src/vault/openssh";
-import { createKey, openStored, unwrapSecret, wrapSecret } from "../src/vault/wrap";
+import { newSecret, seal, secretId, unseal } from "../src/vault/passkey";
+import { wrapSecret } from "../src/vault/wrap";
+import { FakePasskey } from "./passkey";
+// @ts-expect-error plain JavaScript, shared with the mock Hub
+import { openSecret } from "../dev/open-secret.mjs";
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../hub/contracts/portal-hub/v2/fixtures/${name}.json`, import.meta.url), "utf8"));
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
@@ -22,16 +26,13 @@ describe("the desktop's format", () => {
     });
   }
 
-  it("opens a secret wrapped by the desktop", async () => {
-    const { vault_secret, private_key_jwk, encrypted_secret_base64 } = fixture("vault-enrollment-secret-desktop");
-    expect(text(await unwrapSecret(private_key_jwk, encrypted_secret_base64))).toBe(vault_secret);
-  });
-
-  it("wraps a secret for the same key", async () => {
-    const { vault_secret, private_key_jwk, public_key_der_base64 } = fixture("vault-enrollment-secret-desktop");
+  it("wraps the secret for another device like the desktop does", async () => {
+    const { vault_secret, private_key_jwk, public_key_der_base64, encrypted_secret_base64 } = fixture("vault-enrollment-secret-desktop");
+    const device = createPrivateKey({ key: private_key_jwk, format: "jwk" });
+    expect(openSecret(device, encrypted_secret_base64)).toBe(vault_secret);
     const wrapped = await wrapSecret(public_key_der_base64, utf8(vault_secret));
     expect(fromBase64(wrapped)).toHaveLength(384);
-    expect(text(await unwrapSecret(private_key_jwk, wrapped))).toBe(vault_secret);
+    expect(openSecret(device, wrapped)).toBe(vault_secret);
   });
 
   it("writes the same fields and parameters", async () => {
@@ -46,18 +47,7 @@ describe("the desktop's format", () => {
 });
 
 describe("wrapping", () => {
-  it("works with a key made here", async () => {
-    const { publicKey, stored } = await createKey();
-    expect(stored.aes.extractable).toBe(false);
-    expect(text(await openStored(stored, await wrapSecret(publicKey, utf8("a secret"))))).toBe("a secret");
-  });
-
-  it("refuses a damaged secret, a wrong key and a weak key", async () => {
-    const { private_key_jwk, encrypted_secret_base64 } = fixture("vault-enrollment-secret-desktop");
-    const damaged = fromBase64(encrypted_secret_base64);
-    damaged[100]! ^= 1;
-    await expect(unwrapSecret(private_key_jwk, toBase64(damaged))).rejects.toThrow(/could not be opened/);
-    await expect(unwrapSecret(private_key_jwk, "AAAA")).rejects.toThrow(/could not be opened/);
+  it("refuses a damaged key and a weak key", async () => {
     await expect(wrapSecret("AAAA", utf8("x"))).rejects.toThrow(/cannot be used/);
     const small = await crypto.subtle.generateKey({ name: "RSA-OAEP", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
     const publicKey = toBase64(new Uint8Array(await crypto.subtle.exportKey("spki", small.publicKey)));
@@ -65,11 +55,34 @@ describe("wrapping", () => {
   });
 });
 
+describe("sealing with a passkey", () => {
+  const phone = new FakePasskey("cGhvbmU");
+  it("opens with the same passkey only", async () => {
+    const key = await phone.key(), again = await phone.key();
+    expect(key).toMatchObject({ credential: "cGhvbmU", key: { extractable: false } });
+    const sealed = await seal(key, utf8("a secret"));
+    expect(text(await unseal(again, sealed))).toBe("a secret");
+    expect(await seal(key, utf8("a secret"))).not.toBe(sealed);
+    await expect(unseal(await new FakePasskey("cGhvbmU").key(), sealed)).rejects.toThrow();
+    const damaged = fromBase64(sealed);
+    damaged[20]! ^= 1;
+    await expect(unseal(key, toBase64(damaged))).rejects.toThrow();
+  });
+  it("makes secrets like the desktop's, and an ID that tells them apart", async () => {
+    const [one, two] = [newSecret(), newSecret()];
+    expect(fromBase64(text(one))).toHaveLength(32);
+    expect(text(one)).not.toBe(text(two));
+    expect(await secretId(one)).toBe(await secretId(one.slice()));
+    expect(await secretId(one)).not.toBe(await secretId(two));
+    expect(fromBase64(await secretId(one))).toHaveLength(15);
+  });
+});
+
 describe("a vault entry that cannot be used", () => {
   const { key: { encryption }, vault_secret } = fixture("vault-key-desktop");
   const secret = utf8(vault_secret);
   it("says when the secret is wrong", async () => {
-    await expect(decrypt(encryption, utf8("other"))).rejects.toThrow("This key does not open with the vault access of this browser.");
+    await expect(decrypt(encryption, utf8("other"))).rejects.toThrow("Your passkey can't open this key");
   });
   it.each([
     [{ memory_kib: 4 * 1024 * 1024 }], [{ memory_kib: 1.5 }], [{ memory_kib: "65536" }], [{ iterations: 1000 }], [{ iterations: 0 }],

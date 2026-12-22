@@ -17,5 +17,10 @@ export function toBase64(bytes: Uint8Array): string {
   return btoa(raw);
 }
 
+/** The form of WebAuthn, without padding. */
+export const fromBase64Url = (text: string): Bytes => fromBase64(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="));
+export const toBase64Url = (buffer: ArrayBuffer): string =>
+  toBase64(new Uint8Array(buffer)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
 /** The desktop's limit for a private key file. */
 export const MAX_KEY_BYTES = 1024 * 1024;

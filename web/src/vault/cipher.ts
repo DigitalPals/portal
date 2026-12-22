@@ -12,7 +12,9 @@ const CIPHER = "XChaCha20Poly1305";
 
 /** The message is safe to show. */
 export class VaultError extends Error {}
-const wrongSecret = "This key does not open with the vault access of this browser. It may be damaged, or encrypted with another vault secret. Check in Portal desktop whether it still works.";
+/** Encrypted with another secret: by Portal desktop, or before a passkey reset. A damaged entry looks the same. */
+export class WrongSecret extends VaultError {}
+const wrongSecret = "Your passkey can't open this key. It was added in Portal desktop or before a passkey reset. Choose its key file once, and your passkey opens it in every browser.";
 const unknownFormat = "This key was encrypted in a way this version does not support. Update Portal Hub.";
 const damaged = "This key is damaged. Add it to the vault again.";
 
@@ -43,7 +45,7 @@ export async function decrypt(encryption: VaultEncryption, secret: Bytes): Promi
   try {
     return xchacha20poly1305(key, nonce).decrypt(ciphertext) as Bytes;
   } catch {
-    throw new VaultError(wrongSecret);
+    throw new WrongSecret(wrongSecret);
   } finally {
     key.fill(0);
   }
@@ -52,15 +54,21 @@ export async function decrypt(encryption: VaultEncryption, secret: Bytes): Promi
 /** A vault entry to try a secret on. Other clients wrote it, so anything can be missing. */
 export interface Proof { encryption?: VaultEncryption; fingerprint?: string }
 
+/** Decrypt a private key. What the entry says about its key can be wrong, and the wrong key must not go to a server. */
+export async function openEntry({ encryption, fingerprint }: Proof, secret: Bytes): Promise<Bytes> {
+  const bytes = await decrypt(encryption ?? {} as VaultEncryption, secret);
+  if (!fingerprint || await holds(new TextDecoder().decode(bytes), fingerprint)) return bytes;
+  bytes.fill(0);
+  throw new VaultError("This is not the key that the vault says it is. Delete it and add it again.");
+}
+
 /** For each entry whether `secret` opens it and it holds the key it names. */
 export async function tryEntries(entries: Proof[], secret: Bytes): Promise<boolean[]> {
   const opens: boolean[] = [];
-  for (const { encryption, fingerprint } of entries) {
+  for (const entry of entries) {
     try {
-      const bytes = await decrypt(encryption ?? {} as VaultEncryption, secret);
-      const text = new TextDecoder().decode(bytes);
-      bytes.fill(0);
-      opens.push(!fingerprint || await holds(text, fingerprint));
+      (await openEntry(entry, secret)).fill(0);
+      opens.push(true);
     } catch (error) {
       // Too little memory, for example, says nothing about the secret.
       if (!(error instanceof VaultError)) throw error;

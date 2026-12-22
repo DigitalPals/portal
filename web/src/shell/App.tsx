@@ -8,6 +8,8 @@ import { plural } from "../lib/text";
 import { Button } from "../ui/controls";
 import { Dialog } from "../ui/Dialog";
 import { Toasts } from "../ui/toast";
+import { startDevices } from "../vault/devices";
+import { clearKeys } from "../vault/store";
 import { startVault } from "../vault/vault";
 import { Login } from "./Login";
 import { Shell } from "./Shell";
@@ -24,6 +26,8 @@ export function App(): JSX.Element {
     return !unsaved() || new Promise((resolve) => { setLeaving(() => resolve); });
   });
   createEffect(() => { const now = session(); if (now.state === "signed-out" && now.chosen) dropUnsaved(); });
+  // Also when the sign-in ended while this page was closed.
+  createEffect(() => { if (session().state === "signed-out") clearKeys().catch(() => {}); });
   // The changes made it to the Hub while the question was open.
   createEffect(() => { if (leaving() && !unsaved()) answer(true); });
   onMount(check);
@@ -43,7 +47,7 @@ export function App(): JSX.Element {
 }
 
 function SignedIn(props: { user: string }): JSX.Element {
-  const stops = [startSync(props.user), startVault(), startSessions()];
+  const stops = [startSync(props.user), startVault(), startDevices(), startSessions()];
   onCleanup(() => stops.forEach((stop) => stop()));
   return <Shell />;
 }

@@ -3,7 +3,7 @@ import { prefs, setPref } from "../data/prefs";
 import { activeSessions } from "../data/sessions";
 import { currentPage, currentTab, go, hrefOf, titleOf, type Page } from "../lib/router";
 import { Icon, type IconName } from "../ui/Icon";
-import { waitingDevices } from "../vault/vault";
+import { waitingDevices } from "../vault/devices";
 
 /** `news` shows a dot, `count` a number. Both are read out with the name. */
 const NAV: { page: Page; icon: IconName; count?: () => number; news?: () => string | false }[] = [

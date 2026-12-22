@@ -7,6 +7,9 @@ import type { Reply, Request } from "./worker";
 // worker starts with the first request and stops after a quiet moment, which also
 // gives that memory back.
 
+/** The entry was encrypted with another secret. */
+export class ClosedKey extends Error {}
+
 const IDLE = 20_000;
 let worker: Worker | undefined;
 let last: Promise<unknown> = Promise.resolve();
@@ -18,7 +21,7 @@ function ask(request: Request): Promise<Reply> {
   const current = (worker ??= new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "vault" }));
   return new Promise<Reply>((resolve, reject) => {
     abort = reject;
-    current.onmessage = ({ data }: MessageEvent<Reply>) => (data.error ? reject(new Error(data.error)) : resolve(data));
+    current.onmessage = ({ data }: MessageEvent<Reply>) => (data.error ? reject(new (data.closed ? ClosedKey : Error)(data.error)) : resolve(data));
     current.onerror = () => {
       reject(new Error("The vault could not start in this browser. Reload the page and try again."));
       stopWorker();
@@ -38,8 +41,8 @@ function queued(request: () => Request): Promise<Reply> {
 }
 
 /** `secret` is read when the request's turn comes, so a sign-out in between stops it. */
-export const decryptInWorker = async (encryption: VaultEncryption, secret: () => Bytes): Promise<Bytes> =>
-  (await queued(() => ({ decrypt: encryption, secret: secret().slice() }))).bytes!;
+export const decryptInWorker = async (entry: Proof, secret: () => Bytes): Promise<Bytes> =>
+  (await queued(() => ({ decrypt: entry, secret: secret().slice() }))).bytes!;
 export const encryptInWorker = async (plaintext: Bytes, secret: () => Bytes): Promise<VaultEncryption> =>
   (await queued(() => ({ encrypt: plaintext, secret: secret().slice() }))).encryption!;
 export const checkInWorker = async (entries: Proof[], secret: () => Bytes): Promise<boolean[]> =>

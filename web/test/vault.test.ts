@@ -1,537 +1,522 @@
 import { readFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "./browser";
 import { FakeHub, FakeStream, host, json } from "./fake-hub";
-import type { Device } from "../src/vault/store";
-import { fromBase64, utf8 } from "../src/vault/bytes";
+import { FakePasskey, wallet } from "./passkey";
+import type { PasskeyKey } from "../src/vault/passkey";
+import type { StoredKey } from "../src/vault/store";
+import { utf8 } from "../src/vault/bytes";
+// @ts-expect-error plain JavaScript, shared with the mock Hub
+import { openSecret } from "../dev/open-secret.mjs";
 
-const stored = new Map<string, Device>();
-let storage: "works" | "missing" | "read-only" = "works";
+const stored = new Map<string, StoredKey>();
+let storage: "works" | "missing" = "works";
 vi.mock("../src/vault/store", () => ({
-  loadDevice: async (user: string) => { if (storage === "missing") throw new Error("no database"); return stored.get(user); },
-  saveDevice: async (device: Device) => { if (storage !== "works") throw new Error("DataCloneError"); stored.set(device.user, structuredClone(device)); },
-  removeDevice: async (user: string) => { stored.delete(user); },
+  loadKey: async (user: string) => { if (storage === "missing") throw new Error("no database"); return stored.get(user); },
+  saveKey: async (key: StoredKey) => { if (storage === "missing") throw new Error("no database"); stored.set(key.user, structuredClone(key)); },
+  clearKeys: async () => { stored.clear(); },
 }));
 const secrets: Uint8Array[] = [];
-/** How many entries a secret was tried on, per check. */
-let checks: number[] = [];
-let worker: "works" | "broken" | "slow" = "works";
-let hurry = (): void => {};
+let checks = 0;
+/** Holds the answers of the next check back. */
+let held: Promise<void> | undefined;
 vi.mock("../src/vault/client", async () => {
   const cipher = await import("../src/vault/cipher");
   const seen = (secret: () => never) => { const value = secret(); if (!secrets.includes(value)) secrets.push(value); return value; };
+  class ClosedKey extends Error {}
   return {
-    decryptInWorker: async (encryption: never, secret: () => never) => cipher.decrypt(encryption, seen(secret)),
+    ClosedKey,
+    decryptInWorker: (entry: never, secret: () => never) => cipher.openEntry(entry, seen(secret)).catch((error) => { throw error instanceof cipher.WrongSecret ? new ClosedKey(error.message) : error; }),
     encryptInWorker: async (bytes: never, secret: () => never) => cipher.encrypt(bytes, seen(secret)),
-    checkInWorker: async (entries: unknown[], secret: () => never) => {
-      checks.push(entries.length);
-      if (worker === "broken") throw new Error("no memory");
-      if (worker === "slow") await new Promise<void>((resolve) => { hurry = resolve; });
-      return cipher.tryEntries(entries as never, seen(secret));
-    },
+    checkInWorker: async (entries: unknown[], secret: () => never) => { checks += entries.length; const answers = await cipher.tryEntries(entries as never, seen(secret)); await held; return answers; },
     stopWorker: vi.fn(),
   };
 });
-const userId = "00000000-0000-4000-8000-0000000000aa";
-vi.mock("../src/api/session", () => ({ session: () => ({ state: "signed-in", user: { id: userId, username: "john" } }) }));
-vi.stubGlobal("indexedDB", {});
-vi.stubGlobal("Worker", class {});
+const user = "00000000-0000-4000-8000-0000000000aa";
+let fresh: PasskeyKey | undefined;
+vi.mock("../src/api/session", () => ({
+  session: () => ({ state: "signed-in", user: { id: user, username: "john" } }),
+  takePasskeyKey: () => { const key = fresh; fresh = undefined; return key; },
+}));
 
-const vault = { ...await import("../src/vault/vault"), ...await import("../src/vault/manage") };
-const { question } = await import("../src/vault/prove");
-const { encrypt } = await import("../src/vault/cipher");
+const vault = { ...await import("../src/vault/vault"), ...await import("../src/vault/manage"), ...await import("../src/vault/closed"), ...await import("../src/vault/devices"), ...await import("../src/vault/entries") };
+const { ClosedKey } = await import("../src/vault/client");
+const { decrypt, encrypt } = await import("../src/vault/cipher");
+const { secretId, seal } = await import("../src/vault/passkey");
 const { startSync, sync } = await import("../src/data/sync");
-const { wrapSecret } = await import("../src/vault/wrap");
-const fixture = JSON.parse(readFileSync(new URL("../../hub/contracts/portal-hub/v2/fixtures/vault-key-desktop.json", import.meta.url), "utf8"));
+const desktop = JSON.parse(readFileSync(new URL("../../hub/contracts/portal-hub/v2/fixtures/vault-key-desktop.json", import.meta.url), "utf8"));
+const keyFile = new TextDecoder().decode(await decrypt(desktop.key.encryption, utf8(desktop.vault_secret)));
+const pem = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----";
 
 let hub: FakeHub;
+/** What the Hub has for each passkey, with its rules. */
+let copies: Map<string, { sealed_secret: string; secret_id: string } | undefined>;
 let enrollments: any[];
+let phone: FakePasskey, laptop: FakePasskey;
 let stops: (() => void)[] = [];
-const at = "2026-12-21T12:00:00Z";
-const STRANGER = "made up by someone else";
-const pem = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----";
-const entry = async (name: string, secret: string, patch = {}) => ({ id: crypto.randomUUID(), name, created_at: at, updated_at: at, encryption: await encrypt(utf8(pem), utf8(secret)), ...patch });
-const damaged = (encryption?: unknown) => ({ ...structuredClone(fixture.key), id: crypto.randomUUID(), name: "damaged", encryption });
-const other = (id: string, patch = {}) => ({ id, device_name: "Pixel", public_key_algorithm: "RSA-OAEP-SHA256", public_key_der_base64: "AAAA", status: "pending", encrypted_secret_base64: null, created_at: at, updated_at: at, approved_at: null, revoked_at: null, ...patch });
-const until = (check: () => boolean) => vi.waitFor(() => { if (!check()) throw new Error(`still ${vault.vaultAccess()}`); }, { timeout: 5000, interval: 5 });
-const approve = async (enrollment: any, secret = fixture.vault_secret) => Object.assign(enrollment, { status: "approved", encrypted_secret_base64: await wrapSecret(enrollment.public_key_der_base64, utf8(secret)) });
-const tell = (enrollment: any) => FakeStream.open(`/api/vault/enrollments/${enrollment.id}/events`)[0]!.say("vault_enrollment", { type: "vault_enrollment", enrollment });
-const begin = () => { stops = [startSync(), vault.startVault()]; };
-const end = () => { stops.forEach((stop) => stop()); stops = []; };
+const at = "2026-12-22T12:00:00Z";
+const until = (check: () => boolean) => vi.waitFor(() => { if (!check()) throw new Error(`still ${vault.vaultAccess()}: ${vault.vaultProblem()}`); }, { timeout: 5000, interval: 5 });
+const put = (id: string, copy: { sealed_secret: string; secret_id: string }) => {
+  if (!copies.has(id)) return json({ error: "passkey was not found" }, 404);
+  if (copies.get(id) || [...copies.values()].some((item) => item && item.secret_id !== copy.secret_id)) return json({ error: "taken" }, 409);
+  copies.set(id, copy);
+  return new Response(null, { status: 204 });
+};
+const begin = async () => {
+  stops = [startSync(), vault.startVault(), vault.startDevices()];
+  await until(() => vault.vaultAccess() !== "loading" && Boolean(sync.ready));
+};
+const signIn = async (passkey: FakePasskey) => { fresh = passkey.opens ? await passkey.key() : undefined; await begin(); };
+const signOut = () => { stops.forEach((stop) => stop()); stops = []; };
+/** The page goes without its cleanup, so what is stored stays. */
+const reload = async () => { const kept = new Map(stored); signOut(); for (const [name, key] of kept) stored.set(name, key); await begin(); };
+const wiped = () => secrets.length > 0 && secrets.every((secret) => secret.every((byte) => byte === 0));
 
 beforeEach(() => {
   stored.clear();
   secrets.length = 0;
   storage = "works";
-  worker = "works";
-  checks = [];
+  checks = 0;
+  fresh = undefined;
   enrollments = [];
   FakeStream.all = [];
-  hub = new FakeHub([host(1, { auth: { type: "public_key", key_path: null, vault_key_id: fixture.key.id } }), host(2)]);
-  hub.services.vault.payload.keys.push(structuredClone(fixture.key));
-  hub.other = (method, path, body) => {
+  phone = new FakePasskey("cGhvbmU");
+  laptop = new FakePasskey("bGFwdG9w");
+  Object.assign(wallet, { passkeys: [phone], asked: [], wait: undefined });
+  copies = new Map([[phone.id, undefined]]);
+  hub = new FakeHub([host(1, { auth: { type: "public_key", key_path: null, vault_key_id: desktop.key.id } }), host(2)]);
+  hub.other = (_, path, body) => {
+    const passkey = /^\/api\/vault\/passkeys(?:\/(.+))?$/.exec(path);
+    if (passkey) return passkey[1] ? put(passkey[1], body) : json({ passkeys: [...copies].map(([credential_id, copy]) => ({ credential_id, sealed_secret: copy?.sealed_secret ?? null })) });
     const [, id, action] = /^\/api\/vault\/enrollments(?:\/([^/?]+))?(?:\/(\w+))?/.exec(path) ?? [];
-    if (!id) {
-      if (method === "GET") return json({ enrollments });
-      enrollments.unshift(other(crypto.randomUUID(), body));
-      return json(enrollments[0]);
-    }
+    if (!id) return json({ enrollments });
     const found = enrollments.find((item) => item.id === id);
-    if (!found) return json({ error: "vault enrollment was not found" }, 404);
     if (action === "approve") Object.assign(found, { status: "approved", ...body });
     if (action === "revoke") Object.assign(found, { status: "revoked", encrypted_secret_base64: null });
     return json(found);
   };
 });
-afterEach(end);
+afterEach(signOut);
 
-/** Ask for access and get it. */
-const enter = async (secret?: string) => {
-  begin();
-  await until(() => vault.vaultAccess() === "none" && sync.ready);
-  await vault.requestVaultAccess("Test browser");
-  await approve(enrollments[0], secret);
-  tell(enrollments[0]);
-};
-const unlock = async (secret?: string) => {
-  await enter(secret);
-  await until(() => vault.vaultAccess() === "unlocked");
-};
-const names = () => ({ opens: question()?.opens.map((item) => item.name), closed: question()?.closed.map((item) => item.name) });
+describe("the passkey opens the vault", () => {
+  it("at the first sign-in, which also makes the vault's secret", async () => {
+    await signIn(phone);
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(vault.vaultProblem()).toBeUndefined();
+    await vault.addVaultKey("work", pem);
+    const [key] = hub.services.vault.payload.keys;
+    expect(await vault.privateKey(key.id)).toBe(pem + "\n");
+    expect(wallet.asked).toHaveLength(0);
+    const secret = new TextDecoder().decode(secrets[0]);
+    expect(Buffer.from(secret, "base64")).toHaveLength(32);
+    // Nothing that opens the vault goes to the Hub.
+    const sent = JSON.stringify(hub.requests);
+    expect(sent).toContain(copies.get(phone.id)!.sealed_secret);
+    for (const value of [phone.answer(), secret, Buffer.from(secret).toString("base64"), Buffer.from(phone.answer(), "base64").toString("base64url")]) expect(sent).not.toContain(value);
+  });
 
-describe("getting access", () => {
-  it("asks, waits and unlocks when the approval arrives", async () => {
-    begin();
+  it("and again after a reload, without a question", async () => {
+    await signIn(phone);
+    await vault.addVaultKey("work", pem);
+    const { id } = hub.services.vault.payload.keys[0];
+    expect(stored.get(user)!.key.extractable).toBe(false);
+    await reload();
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(await vault.privateKey(id)).toBe(pem + "\n");
+    expect(wallet.asked).toHaveLength(0);
+  });
+
+  it("until sign-out, which leaves nothing behind", async () => {
+    await signIn(phone);
+    await vault.addVaultKey("work", pem);
+    const { id } = hub.services.vault.payload.keys[0];
+    signOut();
     expect(vault.vaultAccess()).toBe("loading");
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("  Firefox on Linux ");
-    expect(vault.vaultAccess()).toBe("pending");
-    expect(enrollments[0]).toMatchObject({ device_name: "Firefox on Linux", public_key_algorithm: "RSA-OAEP-SHA256" });
-    expect(fromBase64(enrollments[0].public_key_der_base64).length).toBeGreaterThan(400);
-    expect(vault.thisDevice()).toBe(enrollments[0].id);
-    await expect(vault.privateKey(fixture.key.id)).rejects.toThrow("The vault is locked.");
-    await approve(enrollments[0]);
-    tell(enrollments[0]);
-    await until(() => vault.vaultAccess() === "unlocked");
-    expect(FakeStream.open(`/api/vault/enrollments/${enrollments[0].id}/events`)).toHaveLength(0);
-    expect(await vault.privateKey(fixture.key.id)).toMatch(/^-----BEGIN OPENSSH PRIVATE KEY-----\n/);
-  });
-
-  it("finds the approval by itself when the stream is broken", async () => {
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("x");
-    await approve(enrollments[0]);
-    vi.useFakeTimers();
-    FakeStream.last.fail();
-    await vi.advanceTimersByTimeAsync(6000);
-    vi.useRealTimers();
-    await until(() => vault.vaultAccess() === "unlocked");
-  });
-
-  it("unlocks again after a reload, and wipes the secret at sign-out", async () => {
-    await unlock();
-    await vault.privateKey(fixture.key.id);
-    end();
-    expect(vault.vaultAccess()).toBe("loading");
-    expect(secrets[0]!.every((byte) => byte === 0)).toBe(true);
-    await expect(vault.privateKey(fixture.key.id)).rejects.toThrow("locked");
-    expect(stored.size).toBe(1);
-    begin();
-    await until(() => vault.vaultAccess() === "unlocked");
-  });
-
-  it("drops the key and the secret when access was revoked meanwhile", async () => {
-    await unlock();
-    end();
-    enrollments[0].status = "revoked";
-    begin();
-    await until(() => vault.vaultAccess() === "revoked");
+    expect(wiped()).toBe(true);
     expect(stored.size).toBe(0);
-    await expect(vault.privateKey(fixture.key.id)).rejects.toThrow("locked");
+    await begin();
+    expect(vault.vaultAccess()).toBe("locked");
+    signOut();
+    await signIn(phone);
+    expect(await vault.privateKey(id)).toBe(pem + "\n");
   });
 
-  it("starts over when the Hub does not know the request any more", async () => {
-    await unlock();
-    end();
-    enrollments = [];
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    expect(stored.size).toBe(0);
+  it("asks for it once when a key is needed", async () => {
+    await signIn(phone);
+    await vault.addVaultKey("work", pem);
+    const { id } = hub.services.vault.payload.keys[0];
+    signOut();
+    copies.set(laptop.id, undefined);
+    await begin();
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toBeUndefined();
+    expect(await Promise.all([vault.privateKey(id), vault.privateKey(id)])).toEqual([pem + "\n", pem + "\n"]);
+    expect(wallet.asked).toHaveLength(1);
+    // The laptop's passkey would not open it yet.
+    expect(wallet.asked[0]!.allowCredentials!.map((item) => Buffer.from(item.id as Uint8Array).toString("base64url"))).toEqual([phone.id]);
+    expect(wallet.asked[0]).toMatchObject({ userVerification: "required" });
+    expect(new TextDecoder().decode((wallet.asked[0]!.extensions as any).prf.eval.first)).toBe("Portal vault");
+    await reload();
+    expect(vault.vaultAccess()).toBe("unlocked");
   });
 
-  it("does not use the key of another account", async () => {
-    stored.set("someone else", { user: "someone else", enrollment: "x", key: {} as never, publicKey: "x" });
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    expect(vault.thisDevice()).toBeUndefined();
-  });
-
-  it("explains an approval that does not fit", async () => {
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("x");
-    Object.assign(enrollments[0], { status: "approved", encrypted_secret_base64: "AAAA" });
-    tell(enrollments[0]);
-    await until(() => vault.vaultAccess() === "none");
-    expect(vault.vaultProblem()).toMatch(/does not fit/);
-  });
-
-  it("reports a browser that cannot store keys, without leaving a request", async () => {
+  it("in a private window too, but not after a reload", async () => {
     storage = "missing";
-    begin();
-    await until(() => vault.vaultAccess() === "unsupported");
-    end();
-    storage = "read-only";
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await expect(vault.requestVaultAccess("x")).rejects.toThrow(/Private windows/);
-    expect(vault.vaultAccess()).toBe("unsupported");
-    expect(enrollments).toHaveLength(0);
+    await signIn(phone);
+    expect(vault.vaultAccess()).toBe("unlocked");
+    await reload();
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toBeUndefined();
   });
 
-  it("forgets", async () => {
-    await unlock();
-    await vault.forgetVaultAccess();
-    expect(vault.vaultAccess()).toBe("none");
-    expect(stored.size).toBe(0);
-    expect(enrollments[0].status).toBe("revoked");
+  it("with the first secret when two browsers sign in at the same time", async () => {
+    const theirs = utf8("made in the other browser");
+    const copy = { sealed_secret: await seal(await phone.key(), theirs), secret_id: await secretId(theirs) };
+    hub.before = (method, path) => { if (method === "PUT" && path.startsWith("/api/vault/passkeys/") && !copies.get(phone.id)) copies.set(phone.id, copy); return undefined; };
+    await signIn(phone);
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(copies.get(phone.id)).toBe(copy);
+    await vault.addVaultKey("work", pem);
+    expect(new TextDecoder().decode(await decrypt(hub.services.vault.payload.keys[0].encryption, utf8("made in the other browser")))).toBe(pem + "\n");
   });
 
-  it("notices a revocation when the tab comes back", async () => {
-    await unlock();
-    enrollments[0].status = "revoked";
-    vi.useFakeTimers({ now: Date.now() + 120_000, toFake: ["Date"] });
-    page.dispatchEvent(new Event("visibilitychange"));
-    vi.useRealTimers();
-    await until(() => vault.vaultAccess() === "revoked");
+  it("once the Hub is back, still without a question", async () => {
+    await signIn(phone);
+    hub.before = (_, path) => (path === "/api/vault/passkeys" ? json({ error: "The Hub is busy." }, 503) : undefined);
+    await reload();
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toMatch(/busy/);
+    await expect(vault.unlockVault()).rejects.toThrow(/busy/);
+    hub.before = () => undefined;
+    await vault.unlockVault();
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(vault.vaultProblem()).toBeUndefined();
+    expect(wallet.asked).toHaveLength(0);
+  });
+
+  it("also in the other tabs, when one tab asked for it", async () => {
+    await signIn(phone);
+    const kept = stored.get(user)!;
+    signOut();
+    await begin();
+    expect(vault.vaultAccess()).toBe("locked");
+    stored.set(user, kept);
+    const tab = new BroadcastChannel("portal-vault");
+    tab.postMessage("changed");
+    await until(() => vault.vaultAccess() === "unlocked");
+    tab.close();
   });
 });
 
-describe("a secret that is not the vault's", () => {
-  const ask = async () => {
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("x");
+describe("a second passkey", () => {
+  beforeEach(async () => {
+    await signIn(phone);
+    await vault.addVaultKey("work", pem);
+    signOut();
+    copies.set(laptop.id, undefined);
+  });
+
+  it("opens the vault after the first one did so once", async () => {
+    wallet.passkeys = [laptop, phone];
+    await signIn(laptop);
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toMatch(/new and can't open your vault yet/);
+    expect(copies.get(laptop.id)).toBeUndefined();
+    await vault.unlockVault();
+    expect(vault.unreadyPasskeys()).toBe(0);
+    expect(copies.get(laptop.id)!.secret_id).toBe(copies.get(phone.id)!.secret_id);
+    expect(copies.get(laptop.id)!.sealed_secret).not.toBe(copies.get(phone.id)!.sealed_secret);
+    expect(stored.get(user)!.credential).toBe(laptop.id);
+    wallet.asked = [];
+    await reload();
+    expect(await vault.privateKey(hub.services.vault.payload.keys[0].id)).toBe(pem + "\n");
+    expect(wallet.asked).toHaveLength(0);
+  });
+
+  it("is no spare until then, and the page can say so", async () => {
+    await signIn(phone);
+    expect(vault.unreadyPasskeys()).toBe(1);
+    copies.set("dGFibGV0", undefined);
+    await vault.checkVault();
+    expect(vault.unreadyPasskeys()).toBe(2);
+  });
+
+  it("helps when the first one was replaced and does not fit any more", async () => {
+    wallet.passkeys = [laptop, phone];
+    await signIn(laptop);
+    await vault.unlockVault();
+    signOut();
+    const replaced = new FakePasskey(phone.id);
+    wallet.passkeys = [laptop];
+    await signIn(replaced);
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toMatch(/no longer fits/);
+    const before = copies.get(phone.id);
+    await vault.unlockVault();
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(copies.get(phone.id)).toBe(before);
+    // From now on the one that works is remembered.
+    expect(stored.get(user)!.credential).toBe(laptop.id);
+    wallet.asked = [];
+    await reload();
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(wallet.asked).toHaveLength(0);
+  });
+});
+
+describe("a passkey reset in another browser", () => {
+  /** The Hub has a new passkey, and another browser made a new secret with it. */
+  const reset = async () => {
+    copies = new Map([[laptop.id, undefined]]);
+    const secret = utf8("the secret after the reset");
+    put(laptop.id, { sealed_secret: await seal(await laptop.key(), secret), secret_id: await secretId(secret) });
+    wallet.passkeys = [laptop];
   };
 
-  it("does not open the vault, and leaves no approved device behind", async () => {
-    await ask();
-    await approve(enrollments[0], STRANGER);
-    tell(enrollments[0]);
-    await until(() => vault.vaultAccess() === "none");
-    expect(vault.vaultProblem()).toMatch(/does not open your vault/);
-    await until(() => enrollments[0].status === "revoked");
+  it("does not let an open page encrypt with the old secret", async () => {
+    await signIn(phone);
+    await vault.addVaultKey("before", pem);
+    await reset();
+    // This page slept, so it did not hear about it.
+    await vault.addVaultKey("after", pem);
+    expect(wallet.asked).toHaveLength(1);
+    expect(new TextDecoder().decode(await decrypt(hub.services.vault.payload.keys[1].encryption, utf8("the secret after the reset")))).toBe(pem + "\n");
+    expect(secrets[0]!.every((byte) => byte === 0)).toBe(true);
+    expect(stored.get(user)!.credential).toBe(laptop.id);
+    await expect(vault.privateKey(hub.services.vault.payload.keys[0].id)).rejects.toBeInstanceOf(ClosedKey);
+  });
+
+  it("reaches the other tabs", async () => {
+    await signIn(phone);
+    await reset();
+    stored.set(user, { ...await laptop.key(), user });
+    const tab = new BroadcastChannel("portal-vault");
+    tab.postMessage("changed");
+    await until(() => vault.vaultAccess() === "unlocked" && new TextDecoder().decode(vault.currentSecret()) === "the secret after the reset");
+    tab.close();
+    await vault.addVaultKey("after", pem);
+    expect(wallet.asked).toHaveLength(0);
+  });
+
+  it("does not leave a stored key in the way", async () => {
+    await signIn(phone);
+    await reset();
+    await reload();
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.vaultProblem()).toBeUndefined();
     expect(stored.size).toBe(0);
-    expect(secrets.every((secret) => secret.every((byte) => byte === 0))).toBe(true);
-    await expect(vault.privateKey(fixture.key.id)).rejects.toThrow("locked");
-    await vault.requestVaultAccess("x");
-    expect(vault.vaultProblem()).toBeUndefined();
-  });
-
-  it("does not open an entry that holds another key than it names", async () => {
-    hub.services.vault.payload.keys[0].fingerprint = "SHA256:other";
-    await ask();
-    await approve(enrollments[0]);
-    tell(enrollments[0]);
-    await until(() => vault.vaultAccess() === "none");
-    expect(vault.vaultProblem()).toMatch(/does not open your vault/);
-  });
-
-  it("is refused as well when many entries are there", async () => {
-    hub.services.vault.payload = { keys: [fixture.key, await entry("second", "mine")], secrets: [await entry("tv", "mine", { kind: "vnc_password" })] };
-    await enter(STRANGER);
-    await until(() => enrollments[0]?.status === "revoked");
-    expect(vault.vaultAccess()).toBe("none");
-    expect(checks).toEqual([3]);
-  });
-
-  it("waits for the profile it is tried on", async () => {
-    hub.before = (_, path) => (path === "/api/sync/v2" ? json({ error: "busy" }, 500) : undefined);
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("x");
-    await approve(enrollments[0]);
-    tell(enrollments[0]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(vault.vaultAccess()).toBe("pending");
-    hub.before = () => undefined;
-    hub.tell();
-    await until(() => vault.vaultAccess() === "unlocked");
-  });
-
-  it("is not suspected when the check itself did not run", async () => {
-    worker = "broken";
-    await ask();
-    await approve(enrollments[0]);
-    tell(enrollments[0]);
-    await until(() => vault.vaultProblem() !== undefined);
-    expect(vault.vaultProblem()).toMatch(/could not start/);
-    expect(stored.size).toBe(1);
-    worker = "works";
-    await vault.refreshVaultDevices();
+    await vault.unlockVault();
     expect(vault.vaultAccess()).toBe("unlocked");
-    expect(vault.vaultProblem()).toBeUndefined();
+    expect(wallet.asked).toHaveLength(1);
   });
 });
 
-describe("trying an approval on the whole vault", () => {
-  const add = (...keys: unknown[]) => hub.services.vault.payload.keys.push(...keys);
+it("does not remember a check that a new secret overtook", async () => {
+  await signIn(phone);
+  await vault.addVaultKey("work", pem);
+  const key = hub.services.vault.payload.keys[0];
+  let answer = () => {};
+  held = new Promise((resolve) => { answer = resolve; });
+  const check = vault.opensKey(key);
+  await until(() => checks === 1);
+  const secret = utf8("the secret after the reset");
+  copies = new Map([[laptop.id, { sealed_secret: await seal(await laptop.key(), secret), secret_id: await secretId(secret) }]]);
+  stored.set(user, { ...await laptop.key(), user });
+  await vault.checkVault();
+  held = undefined;
+  answer();
+  expect(await check).toBe(false);
+  expect(vault.isClosed(key)).toBe(true);
+});
 
-  it("asks nothing when all entries open, and tries them once", async () => {
-    add(...await Promise.all(["b", "c", "d", "e", "f", "g"].map((name) => entry(name, fixture.vault_secret))));
-    hub.services.vault.payload.secrets = [await entry("tv", fixture.vault_secret, { kind: "vnc_password" })];
-    await unlock();
-    expect(checks).toEqual([8]);
-    end();
-    begin();
-    await until(() => vault.vaultAccess() === "unlocked");
-    expect(checks).toEqual([8]);
+describe("a passkey that does not open the vault", () => {
+  it("because it can only sign in", async () => {
+    const old = new FakePasskey(phone.id, false);
+    wallet.passkeys = [old];
+    await signIn(old);
+    expect(vault.vaultAccess()).toBe("locked");
+    await expect(vault.addVaultKey("work", pem)).rejects.toThrow(/can sign in, but it can't open your vault/);
+    expect(hub.services.vault.payload.keys).toHaveLength(0);
+    expect(copies.get(phone.id)).toBeUndefined();
   });
 
-  // The attack: a stolen sign-in adds one entry and approves with the secret of that entry.
-  it("does not unlock for a stranger who added one entry of their own", async () => {
-    hub.services.vault.payload.secrets = [await entry("tv", STRANGER, { kind: "vnc_password", created_at: "2030-01-01T00:00:00Z" })];
-    await enter(STRANGER);
-    await until(() => vault.vaultAccess() === "doubt");
-    expect(names()).toEqual({ opens: ["tv"], closed: [fixture.key.name] });
-    await expect(vault.privateKey(fixture.key.id)).rejects.toThrow("locked");
-    await expect(vault.addVaultKey("work", pem)).rejects.toThrow("locked");
-    const phone = other("phone");
-    await expect(vault.approveDevice(phone)).rejects.toThrow("locked");
-    expect(secrets.every((secret) => secret.every((byte) => byte === 0))).toBe(true);
-    expect(stored.get(userId)!.proven).toBeUndefined();
-    // Looking again changes nothing and takes no new check.
-    await vault.refreshVaultDevices();
-    expect(vault.vaultAccess()).toBe("doubt");
-    expect(checks).toEqual([2]);
-
-    await vault.refuseVaultAccess();
-    expect(vault.vaultAccess()).toBe("none");
-    expect(vault.vaultProblem()).toMatch(/You refused/);
-    expect(enrollments[0]).toMatchObject({ status: "revoked", encrypted_secret_base64: null });
-    expect(stored.size).toBe(0);
-    end();
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-  });
-
-  it.each([["missing", undefined], ["null", null], ["empty", {}], ["text", "x"], ["incomplete", { ...fixture.key.encryption, kdf: null }], ["changed", { ...fixture.key.encryption, ciphertext_base64: "AAAA" + fixture.key.encryption.ciphertext_base64.slice(4) }]])("asks about a damaged entry: %s", async (_, encryption) => {
-    const broken = damaged(encryption);
-    add(broken);
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    expect(names()).toEqual({ opens: [fixture.key.name], closed: ["damaged"] });
-    // Asked again after a reload, until the owner decides. That is remembered.
-    end();
-    begin();
-    await until(() => vault.vaultAccess() === "doubt");
-    await vault.acceptVaultAccess(question()!.approval);
+  it("because the question was closed, and can be asked again", async () => {
+    await begin();
+    wallet.passkeys = [];
+    await expect(vault.unlockVault()).rejects.toThrow(/not allowed/);
+    expect(vault.vaultAccess()).toBe("locked");
+    wallet.passkeys = [phone];
+    await vault.unlockVault();
     expect(vault.vaultAccess()).toBe("unlocked");
-    end();
-    begin();
-    await until(() => vault.vaultAccess() === "unlocked");
-    expect(await vault.privateKey(fixture.key.id)).toMatch(/^-----BEGIN OPENSSH/);
-    await expect(vault.privateKey(broken.id)).rejects.toThrow(/^This key (is damaged|does not open)/);
-    await vault.revokeDevice(vault.thisDevice()!);
-    expect(vault.vaultAccess()).toBe("revoked");
-    expect(stored.size).toBe(0);
   });
 
-  it("copes with entries that are no entries", async () => {
-    Object.assign(hub.services.vault.payload, { secrets: [null, 5] });
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    expect(question()!.closed).toHaveLength(2);
-  });
-
-  it("opens by itself once the damaged entry is gone, and tries only what changed", async () => {
-    add(damaged());
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    hub.change("vault", (draft) => { draft.keys.pop(); });
-    await until(() => vault.vaultAccess() === "unlocked");
-    expect(checks).toEqual([2]);
-  });
-
-  it("asks about each new approval", async () => {
-    add(damaged());
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    await vault.acceptVaultAccess(question()!.approval);
-    await vault.requestVaultAccess("again");
-    await approve(enrollments[0], STRANGER);
-    tell(enrollments[0]);
-    await until(() => enrollments[0].status === "revoked");
-    expect(vault.vaultAccess()).toBe("none");
-    expect(checks).toEqual([2, 2]);
-  });
-
-  it("does not accept another approval than the one it asked about", async () => {
-    add(await entry("theirs", STRANGER));
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    const { approval } = question()!;
-    await approve(enrollments[0], STRANGER);
-    await vault.refreshVaultDevices();
-    await vault.acceptVaultAccess(approval);
-    expect(vault.vaultAccess()).toBe("doubt");
-    expect(names()).toEqual({ opens: ["theirs"], closed: [fixture.key.name] });
-  });
-
-  it("stays unlocked when an entry that does not open appears later, and says so when it is used", async () => {
-    await unlock();
-    const late = await entry("late", STRANGER);
-    hub.change("vault", (draft) => { draft.keys.push(late, damaged()); });
-    await until(() => sync.services.vault.payload.keys.length === 3);
-    await vault.refreshVaultDevices();
-    expect(vault.vaultAccess()).toBe("unlocked");
-    await expect(vault.privateKey(late.id)).rejects.toThrow("This key does not open with the vault access of this browser.");
-    await expect(vault.privateKey(sync.services.vault.payload.keys[2]!.id)).rejects.toThrow("This key is damaged.");
-    expect(await vault.privateKey(fixture.key.id)).toMatch(/^-----BEGIN OPENSSH/);
-  });
-
-  it("says that it is checking when that takes long, and looks at what came in meanwhile", async () => {
-    worker = "slow";
-    await enter();
-    expect(vault.vaultAccess()).toBe("pending");
-    await until(() => vault.vaultAccess() === "checking");
-    const waiting = vi.fn(), shown = vi.fn();
-    void vault.vaultSettled().then(waiting);
-    await vault.vaultSettled(true).then(shown);
-    expect(shown).toHaveBeenCalled();
-    expect(waiting).not.toHaveBeenCalled();
-    hub.change("vault", (draft) => { draft.keys.push(damaged()); });
-    await until(() => sync.services.vault.payload.keys.length === 2);
-    worker = "works";
-    hurry();
-    await until(() => vault.vaultAccess() === "doubt");
-    expect(checks).toEqual([1, 1]);
-    expect(waiting).toHaveBeenCalled();
-  });
-
-  it("stops at sign-out", async () => {
-    worker = "slow";
-    await enter();
-    await until(() => checks.length === 1);
-    end();
-    hurry();
-    await new Promise((resolve) => setTimeout(resolve, 200));
+  it("because the owner signed out meanwhile", async () => {
+    await begin();
+    let answer = () => {};
+    wallet.wait = new Promise((resolve) => { answer = resolve; });
+    const opening = vault.unlockVault();
+    await until(() => wallet.asked.length === 1);
+    signOut();
+    answer();
+    await expect(opening).rejects.toThrow(/signed out/);
     expect(vault.vaultAccess()).toBe("loading");
-    expect(secrets.every((secret) => secret.every((byte) => byte === 0))).toBe(true);
+    expect(stored.size).toBe(0);
+    expect(copies.get(phone.id)).toBeUndefined();
   });
 });
 
-describe("a vault without keys", () => {
-  beforeEach(() => { hub.services.vault.payload = { keys: [], secrets: [] }; });
-  const fill = (...keys: unknown[]) => hub.change("vault", (draft) => { draft.keys.push(...keys); });
+describe("a key that Portal desktop locked", () => {
+  beforeEach(async () => {
+    hub.services.vault.payload.keys.push(structuredClone(desktop.key));
+    await signIn(phone);
+  });
 
-  it("gives a browser nothing to do, and opens when the first key fits", async () => {
-    await enter();
-    await until(() => vault.vaultAccess() === "empty");
-    expect(checks).toEqual([]);
-    await expect(vault.addVaultKey("work", pem)).rejects.toThrow("The first key is added in Portal");
-    await expect(vault.approveDevice(other("phone"))).rejects.toThrow("locked");
-    fill(structuredClone(fixture.key));
-    await until(() => vault.vaultAccess() === "unlocked");
-    expect(checks).toEqual([1]);
+  it("is found, and says what helps when it is used", async () => {
     await vault.addVaultKey("work", pem);
+    await vault.findClosedKeys();
+    expect(sync.services.vault.payload.keys.map(vault.isClosed)).toEqual([true, false]);
+    await vault.findClosedKeys();
+    expect(checks).toBe(2);
+    await expect(vault.privateKey(desktop.key.id)).rejects.toBeInstanceOf(ClosedKey);
+    await expect(vault.privateKey(desktop.key.id)).rejects.toThrow(/added in Portal desktop/);
+    // The next sign-in can have another secret.
+    signOut();
+    expect(vault.isClosed(desktop.key)).toBe(false);
+  });
+
+  it("opens with the passkey once its key file was chosen, and the desktop keeps its own entry", async () => {
+    await vault.findClosedKeys();
+    await vault.reopenVaultKey(desktop.key, keyFile);
+    const [first, second] = hub.services.vault.payload.keys;
+    expect(first).toEqual(desktop.key);
+    expect(second).toMatchObject({ name: `${desktop.key.name} (browser)`, fingerprint: desktop.key.fingerprint, public_key: desktop.key.public_key, algorithm: desktop.key.algorithm });
+    // Hosts name the first entry.
+    expect(await vault.privateKey(desktop.key.id)).toBe(keyFile);
+    expect(await vault.privateKey(second.id)).toBe(keyFile);
+    // People see one key.
+    expect(vault.vaultKeys().map((key) => key.id)).toEqual([desktop.key.id]);
+    expect(vault.isClosed(vault.vaultKeys()[0]!)).toBe(false);
+    expect(vault.isForeign(vault.vaultKeys()[0]!)).toBe(true);
+    for (const id of [first.id, second.id]) expect(vault.hostsUsingKey(id).map((item) => item.name)).toEqual(["host-1"]);
+    // Again changes nothing.
+    await vault.reopenVaultKey(desktop.key, keyFile);
+    expect(hub.services.vault.payload.keys).toHaveLength(2);
+    await vault.deleteVaultKey(first.id);
+    expect(hub.services.vault.payload.keys).toHaveLength(0);
+  });
+
+  it("does not take another key or a file that names no key", async () => {
+    await expect(vault.reopenVaultKey({ ...desktop.key, fingerprint: "SHA256:other" }, keyFile)).rejects.toThrow("This is another key.");
+    await expect(vault.reopenVaultKey(desktop.key, pem)).rejects.toThrow(/older format/);
+    expect(hub.services.vault.payload.keys).toEqual([desktop.key]);
+  });
+
+  it("gets the fingerprint that the desktop left out, and nothing else changes in its entry", async () => {
+    const { fingerprint, public_key, algorithm, ...bare } = desktop.key;
+    hub.change("vault", (draft) => { draft.keys = [bare]; });
+    await until(() => !sync.services.vault.payload.keys[0]!.fingerprint);
+    await vault.reopenVaultKey(bare, keyFile);
+    const [first] = hub.services.vault.payload.keys;
+    expect(first).toEqual({ ...desktop.key, updated_at: first.updated_at });
+    expect(vault.vaultKeys()).toHaveLength(1);
+    expect(await vault.privateKey(bare.id)).toBe(keyFile);
+  });
+
+  it("is not mixed up with another key in the vault that has no fingerprint", async () => {
+    const other = { ...desktop.key, id: "other", name: "office", fingerprint: undefined, public_key: undefined };
+    hub.change("vault", (draft) => { draft.keys.push(other); });
+    await until(() => sync.services.vault.payload.keys.length === 2);
+    await expect(vault.reopenVaultKey(other, keyFile)).rejects.toThrow(`This is the file of ${desktop.key.name}, which is in the vault too. Choose the file of office.`);
+    expect(hub.services.vault.payload.keys).toHaveLength(2);
+    expect(vault.vaultKeys()).toHaveLength(2);
+  });
+
+  it("opens by what the key is, not by what an entry says", async () => {
+    await vault.reopenVaultKey(desktop.key, keyFile);
+    // Someone with a stolen login gives another key of the owner the same fingerprint.
+    hub.change("vault", (draft) => { draft.keys = [{ ...draft.keys[1], id: "a", fingerprint: "SHA256:x" }, { ...draft.keys[0], id: "b", fingerprint: "SHA256:x" }]; });
+    await until(() => sync.services.vault.payload.keys[0]!.id === "a");
+    const error = await vault.privateKey("a").catch((error) => error);
+    expect(String(error)).toMatch(/not the key that the vault says|can't open this key/);
+  });
+
+  it("is not added a second time", async () => {
+    await vault.addVaultKey("the same key", keyFile);
+    expect(vault.vaultKeys().map((key) => key.name)).toEqual([desktop.key.name]);
+    expect(await vault.privateKey(desktop.key.id)).toBe(keyFile);
+    await expect(vault.addVaultKey("once more", keyFile)).rejects.toThrow(`already in the vault as ${desktop.key.name}`);
     expect(hub.services.vault.payload.keys).toHaveLength(2);
   });
 
-  it("turns a stranger's approval down when the first key arrives, also after a reload", async () => {
-    await enter(STRANGER);
-    await until(() => vault.vaultAccess() === "empty");
-    end();
-    begin();
-    await until(() => vault.vaultAccess() === "empty");
-    fill(structuredClone(fixture.key));
-    await until(() => enrollments[0].status === "revoked");
-    expect(vault.vaultAccess()).toBe("none");
-    expect(vault.vaultProblem()).toMatch(/does not open your vault/);
-  });
-
-  it("is not opened by a password that a stranger put there", async () => {
-    hub.services.vault.payload.secrets = [await entry("tv", STRANGER, { kind: "vnc_password" })];
-    await enter(STRANGER);
-    await until(() => vault.vaultAccess() === "empty");
-    fill(structuredClone(fixture.key));
-    await until(() => vault.vaultAccess() === "doubt");
-    expect(names()).toEqual({ opens: ["tv"], closed: [fixture.key.name] });
-  });
-
-  it("forgets the proof when the last key goes: the next one can come with a new secret", async () => {
-    fill(structuredClone(fixture.key));
-    await unlock();
-    await vault.deleteVaultKey(fixture.key.id);
-    await until(() => vault.vaultAccess() === "empty");
-    expect(secrets.every((secret) => secret.every((byte) => byte === 0))).toBe(true);
-    fill(await entry("new", "a new secret"));
-    await until(() => enrollments[0].status === "revoked");
-    expect(vault.vaultAccess()).toBe("none");
+  it("is not mixed up with a damaged one", async () => {
+    hub.change("vault", (draft) => { draft.keys.push({ ...structuredClone(desktop.key), id: "damaged", fingerprint: "SHA256:damaged", encryption: undefined }); });
+    await until(() => sync.services.vault.payload.keys.length === 2);
+    const error = await vault.privateKey("damaged").catch((error) => error);
+    expect(error).not.toBeInstanceOf(ClosedKey);
+    expect(error.message).toMatch(/is damaged/);
   });
 });
 
-describe("another tab", () => {
-  it("that gives up access makes connecting wait, not fail as locked", async () => {
-    await unlock();
-    const tab = new BroadcastChannel("portal-vault");
-    tab.postMessage("changed");
-    await until(() => vault.vaultAccess() === "loading");
-    expect(await vault.privateKey(fixture.key.id)).toMatch(/^-----BEGIN OPENSSH/);
-    stored.clear();
-    tab.postMessage("changed");
-    await until(() => vault.vaultAccess() === "none");
-    tab.close();
-  });
-
-  it("follows what was decided here", async () => {
-    hub.services.vault.payload.keys.push(damaged());
-    const tab = new BroadcastChannel("portal-vault");
-    await enter();
-    await until(() => vault.vaultAccess() === "doubt");
-    let decided: string | undefined;
-    tab.onmessage = () => { decided = stored.get(userId)?.proven ?? "nothing stored"; };
-    const { approval } = question()!;
-    await vault.acceptVaultAccess(approval);
-    await until(() => decided !== undefined);
-    expect(decided).toBe(approval);
-    tab.close();
+describe("keys", () => {
+  it("adds, renames and deletes", async () => {
+    hub.services.vault.payload.keys.push({ ...structuredClone(desktop.key), encryption: await encrypt(utf8(pem), utf8("x")) });
+    await signIn(phone);
+    await expect(vault.addVaultKey(" ", pem)).rejects.toThrow("Enter a name.");
+    await vault.addVaultKey(" work ", pem);
+    const added = hub.services.vault.payload.keys[1];
+    // The desktop leaves unknown details out; null would come back as a change.
+    expect(Object.keys(added)).toEqual(["id", "name", "created_at", "updated_at", "encryption"]);
+    expect(added.name).toBe("work");
+    const before = structuredClone(hub.services.vault.payload.keys[0]);
+    await vault.renameVaultKey(added.id, "office");
+    expect(hub.services.vault.payload.keys[1].name).toBe("office");
+    expect(hub.services.vault.payload.keys[0]).toEqual(before);
+    await vault.deleteVaultKey(added.id);
+    expect(hub.services.vault.payload.keys).toHaveLength(1);
+    await expect(vault.privateKey(added.id)).rejects.toThrow("no longer in the vault");
   });
 });
 
 describe("devices", () => {
-  it("knows the code of this browser itself and drops a request that was tampered with", async () => {
-    begin();
-    await until(() => vault.vaultAccess() === "none");
-    await vault.requestVaultAccess("x");
-    const mine = enrollments[0].public_key_der_base64;
-    expect(vault.thisDeviceKey()).toBe(mine);
-    enrollments[0].public_key_der_base64 = "AAAA";
-    await vault.refreshVaultDevices();
-    expect(vault.vaultAccess()).toBe("none");
-    expect(vault.vaultProblem()).toMatch(/another code/);
-    expect(enrollments[0].status).toBe("revoked");
+  const device = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const request = (id: string, patch = {}) => ({
+    id, device_name: "Pixel", public_key_algorithm: "RSA-OAEP-SHA256", public_key_der_base64: device.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    status: "pending", encrypted_secret_base64: null, created_at: at, updated_at: at, approved_at: null, revoked_at: null, ...patch,
   });
 
-  it("gives the secret only to the key that was reviewed", async () => {
-    await unlock();
-    enrollments.unshift(other("phone"));
-    await vault.refreshVaultDevices();
+  it("get the secret when the owner approves them, with the passkey", async () => {
+    enrollments = [request("phone")];
+    await begin();
+    await until(() => vault.vaultDevices().length === 1);
     const [reviewed] = vault.vaultDevices();
-    enrollments[0].public_key_der_base64 = enrollments[1].public_key_der_base64;
+    expect(vault.vaultAccess()).toBe("locked");
+    await vault.approveDevice(reviewed!);
+    expect(wallet.asked).toHaveLength(1);
+    expect(vault.vaultDevices()[0]!.status).toBe("approved");
+    await vault.addVaultKey("work", pem);
+    expect(openSecret(device.privateKey, enrollments[0].encrypted_secret_base64)).toBe(new TextDecoder().decode(secrets[0]));
+    await expect(vault.approveDevice(reviewed!)).rejects.toThrow("already approved");
+    await vault.revokeDevice("phone");
+    expect(vault.vaultDevices()[0]!.status).toBe("revoked");
+    expect(vault.vaultAccess()).toBe("unlocked");
+  });
+
+  it("get it only for the key that was reviewed", async () => {
+    enrollments = [request("phone")];
+    await signIn(phone);
+    await until(() => vault.vaultDevices().length === 1);
+    const [reviewed] = vault.vaultDevices();
+    enrollments[0].public_key_der_base64 = "AAAA";
     await expect(vault.approveDevice(reviewed!)).rejects.toThrow("changed while you looked");
     expect(enrollments[0].status).toBe("pending");
   });
 
-  it("counts the devices that wait, at the start and when the page comes back", async () => {
-    enrollments.push(other("phone"), other("old", { status: "revoked" }));
-    begin();
+  it("are counted while they wait, at the start and when the page comes back", async () => {
+    enrollments = [request("phone"), request("old", { status: "revoked" })];
+    await signIn(phone);
     await until(() => vault.waitingDevices() === 1);
-    await vault.requestVaultAccess("x");
-    await vault.refreshVaultDevices();
-    expect(vault.waitingDevices()).toBe(1);
-    enrollments.push(other("tablet"));
+    enrollments.push(request("tablet"));
     page.dispatchEvent(new Event("visibilitychange"));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(vault.waitingDevices()).toBe(1);
@@ -539,56 +524,7 @@ describe("devices", () => {
     page.dispatchEvent(new Event("visibilitychange"));
     vi.useRealTimers();
     await until(() => vault.waitingDevices() === 2);
+    signOut();
+    expect(vault.waitingDevices()).toBe(0);
   });
-
-  it("approves and revokes", async () => {
-    await unlock();
-    const phone = await import("../src/vault/wrap").then(({ createKey }) => createKey());
-    enrollments.unshift(other("phone", { public_key_der_base64: phone.publicKey }));
-    await vault.refreshVaultDevices();
-    expect(vault.vaultDevices().map((item) => item.id)).toEqual(["phone", vault.thisDevice()]);
-    const [reviewed] = vault.vaultDevices();
-    await vault.approveDevice(reviewed!);
-    expect(vault.vaultDevices()[0]!.status).toBe("approved");
-    const { openStored } = await import("../src/vault/wrap");
-    expect(new TextDecoder().decode(await openStored(phone.stored, enrollments[0].encrypted_secret_base64))).toBe(fixture.vault_secret);
-    await expect(vault.approveDevice(reviewed!)).rejects.toThrow("already approved");
-    await vault.revokeDevice("phone");
-    expect(vault.vaultDevices()[0]!.status).toBe("revoked");
-    expect(vault.vaultAccess()).toBe("unlocked");
-    await vault.revokeDevice(vault.thisDevice()!);
-    expect(vault.vaultAccess()).toBe("revoked");
-  });
-});
-
-describe("keys", () => {
-  it("adds, renames and deletes", async () => {
-    await unlock();
-    await expect(vault.addVaultKey(" ", pem)).rejects.toThrow("Enter a name.");
-    await expect(vault.addVaultKey("copy", await vault.privateKey(fixture.key.id))).rejects.toThrow(`already in the vault as ${fixture.key.name}`);
-    await vault.addVaultKey(" work ", pem);
-    const added = hub.services.vault.payload.keys[1];
-    // The desktop leaves unknown details out; null would come back as a change.
-    expect(Object.keys(added)).toEqual(["id", "name", "created_at", "updated_at", "encryption"]);
-    expect(added.name).toBe("work");
-    expect(await vault.privateKey(added.id)).toBe(pem + "\n");
-    await vault.renameVaultKey(added.id, "office");
-    expect(hub.services.vault.payload.keys[1].name).toBe("office");
-    expect(hub.services.vault.payload.keys[0]).toEqual(fixture.key);
-    await vault.deleteVaultKey(added.id);
-    expect(hub.services.vault.payload.keys).toHaveLength(1);
-    expect(vault.hostsUsingKey(fixture.key.id).map((item) => item.name)).toEqual(["host-1"]);
-  });
-});
-
-it("suggests a name for this browser", () => {
-  const name = (agent: string, touch = 0) => vault.defaultDeviceName(agent, touch);
-  expect(name("Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0")).toBe("Firefox on Linux");
-  expect(name("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0")).toBe("Edge on Windows");
-  const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-  expect(name(safari)).toBe("Safari on Mac");
-  expect(name(safari, 5)).toBe("Safari on iPad");
-  expect(name("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1")).toBe("Chrome on iPhone");
-  expect(name("Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36")).toBe("Chrome on Android");
-  expect(name("curl")).toBe("Browser");
 });

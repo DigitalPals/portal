@@ -163,6 +163,8 @@ PUT /api/sync
 GET /api/sync/v2
 PUT /api/sync/v2
 GET /api/sync/v2/events
+GET /api/vault/passkeys
+PUT /api/vault/passkeys/{credential_id}
 GET /api/vault/enrollments
 POST /api/vault/enrollments
 GET /api/vault/enrollments/{id}
@@ -216,13 +218,35 @@ events with the latest service revision map so Portal can run background sync
 after another device updates the Hub. The stream ends when the login that opened
 it ends, as described for terminals below.
 
+The web client opens the vault with the owner's passkey alone. It asks the
+passkey for a WebAuthn PRF output (`eval.first` is the UTF-8 text `Portal vault`),
+derives an AES-256-GCM key from it (HKDF-SHA256 without salt, info
+`Portal vault secret`) and seals the vault unlock key with that.
+`GET /api/vault/passkeys` returns
+`{"passkeys": [{"credential_id": "…", "sealed_secret": "…"}]}` with every passkey
+of the owner; `sealed_secret` is `null` for one that cannot open the vault yet.
+`PUT /api/vault/passkeys/{credential_id}` stores `sealed_secret` (base64 of the
+12-byte IV and the ciphertext) and `secret_id`, a hash that only tells whether two
+passkeys hold the same unlock key. The first copy stays: the answer is `204`, or
+`409` when this passkey has its copy or `secret_id` differs from the one in use,
+and `404` for an unknown passkey. A second passkey gets its copy when it is used to
+sign in and the vault is then unlocked with the first. Only a passkey reset removes the copies. Hub
+never receives the PRF output or the unlock key.
+
+Portal desktop makes an unlock key of its own, so the two can't open each other's
+entries. The web client then asks for the key file once and adds a second entry with
+the same `fingerprint`; it leaves the first as it is. Clients that find a key they
+can't open try the other entries with its fingerprint. Portal desktop then also looks
+for the matching key file on its computer. A desktop that has no unlock key yet does
+not make one while the vault holds entries, so it can't add any.
+
 Vault enrollment lets a new device obtain the existing vault unlock key without
 Hub seeing that key. Android creates an RSA public/private key pair and calls
 `POST /api/vault/enrollments` with `device_name`,
 `public_key_algorithm: "RSA-OAEP-SHA256"`, and `public_key_der_base64`.
-Portal desktop lists pending requests with `GET /api/vault/enrollments`, reads
-the vault unlock key from its OS keychain, encrypts it to the device public key,
-and calls `POST /api/vault/enrollments/{id}/approve` with
+Portal desktop or the web client lists pending requests with
+`GET /api/vault/enrollments`, encrypts its vault unlock key to the device public
+key when the owner approves, and calls `POST /api/vault/enrollments/{id}/approve` with
 `encrypted_secret_base64`. Android polls `GET /api/vault/enrollments/{id}`,
 decrypts the envelope locally, and stores the unlock key in Android Keystore.
 Hub stores only public keys, request status, and encrypted envelopes.

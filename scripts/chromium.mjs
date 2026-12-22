@@ -28,11 +28,14 @@ export async function openChromium(...flags) {
     const pending = new Map();
     /** What a user would find in the console: exceptions, errors, blocked by the CSP. */
     const problems = [];
+    /** Counts how often a passkey was used. */
+    const passkeys = { used: 0 };
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
       const call = pending.get(message.id);
       pending.delete(message.id);
       if (call) message.error ? call.reject(new Error(JSON.stringify(message.error))) : call.resolve(message.result);
+      else if (message.method === "WebAuthn.credentialAsserted") passkeys.used++;
       else if (message.method === "Runtime.exceptionThrown") problems.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
       else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") problems.push(message.params.args.map((arg) => arg.value ?? arg.description).join(" "));
       else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") problems.push(`${message.params.entry.text} ${message.params.entry.url ?? ""}`);
@@ -62,9 +65,9 @@ export async function openChromium(...flags) {
       await waitFor("document.readyState === 'complete'", url);
     };
     const addAuthenticator = async () => (await page("WebAuthn.addVirtualAuthenticator", { options: {
-      protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
+      protocol: "ctap2", ctap2Version: "ctap2_1", hasPrf: true, transport: "internal", hasResidentKey: true, hasUserVerification: true,
       isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
-    return { page, evaluate, waitFor, navigate, addAuthenticator, problems, close };
+    return { page, evaluate, waitFor, navigate, addAuthenticator, passkeys, problems, close };
   } catch (error) {
     await close();
     throw error;

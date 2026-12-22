@@ -332,8 +332,20 @@ fn is_local_passkey_host(host: &str) -> bool {
 }
 
 /// Ask passkey providers for a discoverable credential, which is what syncing
-/// password managers store, without excluding security keys that cannot.
-fn prefer_discoverable(public_key: &mut Value) {
+/// password managers store, without excluding security keys that cannot. Also ask
+/// for one that can make a secret of its own (PRF): that opens the vault in the web
+/// client, and some security keys only learn it now.
+fn prefer_capable(public_key: &mut Value) {
+    if let Some(options) = public_key
+        .get_mut("publicKey")
+        .and_then(Value::as_object_mut)
+        && let Some(extensions) = options
+            .entry("extensions")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        extensions.insert("prf".into(), json!({}));
+    }
     if let Some(selection) = public_key
         .get_mut("publicKey")
         .and_then(|options| options.get_mut("authenticatorSelection"))
@@ -396,7 +408,7 @@ pub(super) fn setup_start(state: &AppState, token: &str) -> Result<CeremonyStart
     // Only who holds the setup link gets here, so nobody else takes these places.
     let flow_id = begin_flow(&mut flows(state)?.registrations, "", FLOW_TTL, flow);
     let mut public_key = serde_json::to_value(challenge)?;
-    prefer_discoverable(&mut public_key);
+    prefer_capable(&mut public_key);
     Ok(CeremonyStart {
         flow_id,
         public_key,
@@ -452,6 +464,7 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
             tx.execute("DELETE FROM refresh_tokens WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM auth_codes WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM web_sessions WHERE user_id = ?1", [&user_id])?;
+            vault_passkeys::forget(&tx, &user_id)?;
             audit_db(&tx, "owner_passkeys_reset", Some(&user_id), json!({}))?;
         }
         (SetupMode::Setup | SetupMode::Add, Some(_)) => {}
@@ -677,7 +690,7 @@ fn insert_passkey(db: &Connection, user_id: &str, passkey: &Passkey) -> Result<(
     Ok(())
 }
 
-fn load_passkeys(db: &Connection, user_id: &str) -> Result<Vec<(String, Passkey)>> {
+pub(super) fn load_passkeys(db: &Connection, user_id: &str) -> Result<Vec<(String, Passkey)>> {
     let rows = db
         .prepare("SELECT id, passkey FROM passkeys WHERE user_id = ?1")?
         .query_map([user_id], |row| {

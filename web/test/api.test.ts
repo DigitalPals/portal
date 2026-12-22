@@ -3,7 +3,8 @@ import { windowEvents } from "./browser";
 import { FakeStream, json } from "./fake-hub";
 import { eventParser, readEvents } from "../src/api/events";
 import { api, sessionKey, setSessionKey, socketProtocols } from "../src/api/http";
-import { checkSession, guardSignOut, session, signOut, signOutEverywhere } from "../src/api/session";
+import { checkSession, guardSignOut, session, signIn, signOut, signOutEverywhere, takePasskeyKey } from "../src/api/session";
+import { FakePasskey, wallet } from "./passkey";
 
 const user = { id: "u", username: "john" };
 let answer: (path: string, init: RequestInit) => unknown;
@@ -134,5 +135,34 @@ describe("event streams", () => {
     await vi.advanceTimersByTimeAsync(46_000);
     expect(ended).toHaveBeenCalled();
     expect(FakeStream.last.closed).toBe(true);
+  });
+});
+
+describe("signing in", () => {
+  it("opens the vault with the same answer, which the Hub does not get", async () => {
+    const bodies: string[] = [];
+    answer = (path, init) => {
+      bodies.push(init.body as string);
+      return path.endsWith("start") ? json({ flow_id: "f", public_key: { publicKey: { challenge: "AAAA", userVerification: "required", allowCredentials: [], extensions: { uvm: true } } } }) : json({ ...user, key: "second" });
+    };
+    const passkey = new FakePasskey("cGhvbmU");
+    Object.assign(wallet, { passkeys: [passkey], asked: [] });
+    await signIn();
+    expect(session()).toEqual({ state: "signed-in", user });
+    expect(sessionKey()).toBe("second");
+    expect(wallet.asked).toHaveLength(1);
+    expect(wallet.asked[0]).toMatchObject({ userVerification: "required", extensions: { uvm: true, prf: { eval: {} } } });
+    expect(JSON.parse(bodies[1]!)).toMatchObject({ flow_id: "f", credential: { id: "cGhvbmU", extensions: {} } });
+    for (const encoding of ["base64", "base64url", "hex"] as const) expect(bodies.join()).not.toContain(Buffer.from(passkey.answer(), "base64").toString(encoding));
+    expect(takePasskeyKey()).toMatchObject({ credential: "cGhvbmU", key: { extractable: false } });
+    expect(takePasskeyKey()).toBeUndefined();
+  });
+
+  it("works with a passkey that can't open the vault", async () => {
+    answer = (path) => (path.endsWith("start") ? json({ flow_id: "f", public_key: { publicKey: { challenge: "AAAA" } } }) : json({ ...user, key: "second" }));
+    Object.assign(wallet, { passkeys: [new FakePasskey("b2xk", false)], asked: [] });
+    await signIn();
+    expect(session().state).toBe("signed-in");
+    expect(takePasskeyKey()).toBeUndefined();
   });
 });

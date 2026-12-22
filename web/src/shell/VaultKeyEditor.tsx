@@ -1,20 +1,20 @@
 import { createResource, createSignal, Show, type JSX } from "solid-js";
-import { sync } from "../data/sync";
+import type { VaultKey } from "../api/types";
 import { hasPassphrase, keyType } from "../lib/text";
 import { errorText } from "../lib/util";
 import { Button, Dialog, Field, Icon, toast } from "../ui";
 import { cleanPrivateKey, keyDetails } from "../vault/openssh";
-import { addVaultKey, FIRST_KEY } from "../vault/manage";
+import { addVaultKey, reopenVaultKey } from "../vault/manage";
 import "../styles/vault.css";
 
-interface Checked { problem?: string; type?: string; passphrase?: boolean }
+interface Checked { problem?: string; type?: string; print?: string; passphrase?: boolean }
 
 /** What the pasted text is, or what is wrong with it. */
 async function check(text: string): Promise<Checked> {
   try {
     const key = cleanPrivateKey(text);
     const details = await keyDetails(key);
-    return { type: details ? `${keyType(details.algorithm)} key` : "Private key", passphrase: hasPassphrase(key) };
+    return { type: details ? `${keyType(details.algorithm)} key` : "Private key", print: details?.fingerprint, passphrase: hasPassphrase(key) };
   } catch (error) {
     return { problem: errorText(error) };
   }
@@ -22,8 +22,8 @@ async function check(text: string): Promise<Checked> {
 
 // The private key stays in these signals only and goes away with the dialog.
 
-export function VaultKeyEditor(props: { onClose: () => void }): JSX.Element {
-  const [name, setName] = createSignal("");
+export function VaultKeyEditor(props: { reopen?: VaultKey; done?: () => void; onClose: () => void }): JSX.Element {
+  const [name, setName] = createSignal(props.reopen?.name ?? "");
   const [text, setText] = createSignal("");
   const [tried, setTried] = createSignal(false);
   const [failure, setFailure] = createSignal("");
@@ -32,9 +32,7 @@ export function VaultKeyEditor(props: { onClose: () => void }): JSX.Element {
   const [checked] = createResource<Checked, { text: string }>(() => ({ text: text() }), (source) => check(source.text), { initialValue: {} });
   // Someone who types slowly should not be told off at the first letter.
   const problem = () => (tried() || text().trim().length > 20 ? checked.latest.problem : undefined);
-  // Another device can delete the last key while this is open.
-  const empty = () => !sync.services.vault.payload.keys.length;
-  let nameInput!: HTMLInputElement;
+  let nameInput: HTMLInputElement | undefined;
   let keyInput!: HTMLTextAreaElement;
   let picker!: HTMLInputElement;
 
@@ -47,14 +45,17 @@ export function VaultKeyEditor(props: { onClose: () => void }): JSX.Element {
   };
   const save = async () => {
     setTried(true);
-    if (!name().trim()) return nameInput.focus();
+    if (!name().trim()) return nameInput?.focus();
     if ((await check(text())).problem) return keyInput.focus();
     setBusy(true);
     setFailure("");
     try {
-      await addVaultKey(name().trim(), text());
-      toast(`Added ${name().trim()}`, { kind: "ok" });
+      if (props.reopen) await reopenVaultKey(props.reopen, text());
+      else await addVaultKey(name().trim(), text());
+      toast(props.reopen ? `Your passkey opens ${name()} now` : `Added ${name().trim()}`, { kind: "ok" });
+      const { done } = props;
       props.onClose();
+      done?.();
     } catch (error) {
       setFailure(errorText(error));
       setBusy(false);
@@ -62,18 +63,23 @@ export function VaultKeyEditor(props: { onClose: () => void }): JSX.Element {
   };
 
   return (
-    <Dialog title="Add key" width={580} onClose={props.onClose} onSubmit={save}
-      description="The key is encrypted in this browser before it goes to the Hub. Only devices with vault access can read it."
+    <Dialog title={props.reopen ? `Unlock ${props.reopen.name} for your passkey` : "Add key"} width={580} onClose={props.onClose} onSubmit={save}
+      description={props.reopen
+        ? "This key was added in Portal desktop or before a passkey reset, so your passkey can't open it. Choose the same key file once. Portal desktop keeps its own copy."
+        : "The key is encrypted in this browser before it goes to the Hub. Only your passkey opens it, so keep the key file too: nobody can recover the key when you lose your passkey."}
       footer={<>
         <span class="start editor-failure" role="alert">{failure()}</span>
         <Button onClick={props.onClose}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={empty()} busy={busy()}>{busy() ? "Encrypting" : "Add key"}</Button>
+        <Button type="submit" variant="primary" busy={busy()}>{busy() ? "Encrypting" : props.reopen ? "Unlock key" : "Add key"}</Button>
       </>}>
       <div class="fields">
-        <Show when={empty()}><p class="callout" data-tone="warn" role="status"><Icon name="alert" /><span>Your vault has no keys any more. {FIRST_KEY}</span></p></Show>
-        <Field label="Name" error={tried() && !name().trim() ? "Give the key a name." : undefined}>
-          {(id) => <input id={id} ref={nameInput} class="input" autofocus autocomplete="off" maxlength={120} placeholder="john@laptop" value={name()} onInput={(event) => setName(event.currentTarget.value)} />}
-        </Field>
+        <Show when={!props.reopen} fallback={
+          <p class="callout"><Icon name="key" /><span>Look on the computer where you use this key, usually in the folder <span class="mono">.ssh</span>.<Show when={props.reopen!.fingerprint}>{(print) => <> The fingerprint is <span class="mono key-print">{print()}</span></>}</Show></span></p>
+        }>
+          <Field label="Name" error={tried() && !name().trim() ? "Give the key a name." : undefined}>
+            {(id) => <input id={id} ref={nameInput} class="input" autofocus autocomplete="off" maxlength={120} placeholder="john@laptop" value={name()} onInput={(event) => setName(event.currentTarget.value)} />}
+          </Field>
+        </Show>
         <Field label="Private key" error={problem()} hint={
           <Show when={checked.latest.type} fallback="An OpenSSH or PEM private key, such as ~/.ssh/id_ed25519.">
             {(type) => <span class="key-ok"><Icon name="check" size={13} />{type()} {checked.latest.passphrase ? "with a passphrase. The terminal asks for it when you connect." : "without a passphrase."}</span>}
@@ -89,9 +95,12 @@ export function VaultKeyEditor(props: { onClose: () => void }): JSX.Element {
             </div>
           )}
         </Field>
+        <Show when={props.reopen && !props.reopen.fingerprint && checked.latest.print}>
+          {(print) => <p class="callout" data-tone="warn"><Icon name="alert" /><span>The vault does not say which key {props.reopen!.name} is, so Portal can't compare it. This file is <span class="mono key-print">{print()}</span></span></p>}
+        </Show>
         <div class="key-foot">
           <span class="field-hint fine-only">Paste it above, or drop the file on it.</span>
-          <Button icon="folder" onClick={() => picker.click()}>Choose file</Button>
+          <Button icon="folder" autofocus={Boolean(props.reopen)} onClick={() => picker.click()}>Choose file</Button>
           <input ref={picker} type="file" hidden onChange={(event) => { void load(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }} />
         </div>
       </div>
