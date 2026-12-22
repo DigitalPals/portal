@@ -1,0 +1,933 @@
+//! Browser sign-in for the web client.
+//!
+//! A passkey sign-in ends in two halves that are worth nothing alone: an HttpOnly
+//! cookie, which page scripts cannot read, and a key, which the page keeps in its
+//! storage and sends itself. Browsers give a cookie to every port of a host name,
+//! so a service next to the Hub can collect it, but page storage belongs to one
+//! origin.
+//!
+//! Browsers also attach cookies to requests another site starts, so every request
+//! that relies on the cookie must prove that it comes from the Hub's own origin.
+//! That includes reads and the terminal WebSocket, which no same-origin policy
+//! protects.
+use super::*;
+use axum::extract::rejection::JsonRejection;
+use axum::http::{HeaderValue, header};
+use login::Credential;
+
+const SESSION_DAYS: i64 = 30;
+/// A session that is used every day still ends this long after signing in.
+const SESSION_LIMIT_DAYS: i64 = 90;
+const REFRESH_AFTER_HOURS: i64 = 24;
+const MAX_USER_AGENT_CHARS: usize = 200;
+const KEY_HEADER: &str = "x-portal-key";
+/// What the web client asks for first when it opens a WebSocket. The key follows.
+pub(super) const SUBPROTOCOL: &str = "portal";
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/web/session", get(current).delete(sign_out))
+        .route("/api/web/session/start", post(start))
+        .route("/api/web/session/finish", post(finish))
+}
+
+#[derive(Debug, Serialize)]
+struct SignedIn {
+    #[serde(flatten)]
+    user: MeResponse,
+    key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SignOutQuery {
+    /// End the sessions of all browsers, not only this one.
+    #[serde(default)]
+    everywhere: bool,
+}
+
+async fn start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_same_origin(&state, &headers) {
+        return response;
+    }
+    match owner::browser_login_start(&state, &client_address(&headers)) {
+        Ok(start) => private(Json(start)),
+        Err(error) => json_error(StatusCode::UNAUTHORIZED, error),
+    }
+}
+
+async fn finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: std::result::Result<Json<owner::LoginFinishRequest>, JsonRejection>,
+) -> Response {
+    // Without this check another site could sign this browser in.
+    if let Err(response) = require_same_origin(&state, &headers) {
+        return response;
+    }
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => return json_error(rejection.status(), anyhow!(rejection.body_text())),
+    };
+    let now = Utc::now();
+    let signed_in = owner::browser_login_finish(&state, request, |db, user_id| {
+        let username = db.query_row(
+            "SELECT username FROM users WHERE id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )?;
+        let user = MeResponse {
+            id: user_id.to_string(),
+            username,
+        };
+        Ok((user, create(db, user_id, user_agent(&headers), now)?))
+    });
+    match signed_in {
+        Ok((user, session)) => {
+            let cookie = session_cookie(&state, &session.token, session.expires_at - now);
+            let key = session.key;
+            with_cookie(private(Json(SignedIn { user, key })), &cookie)
+        }
+        Err(error) => json_error(StatusCode::UNAUTHORIZED, error),
+    }
+}
+
+/// Who is signed in. The client asks this when it starts, so this is also
+/// where a session in use gets its new expiry date.
+async fn current(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (id, username) = match authenticated_user(&state, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let response = private(Json(MeResponse { id, username }));
+    if headers.contains_key(header::AUTHORIZATION) {
+        return response;
+    }
+    match refreshed_cookie(&state, &headers) {
+        Ok(Some(cookie)) => with_cookie(response, &cookie),
+        Ok(None) => response,
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn sign_out(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SignOutQuery>,
+) -> Response {
+    if let Err(response) = require_same_origin(&state, &headers) {
+        return response;
+    }
+    let ended = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("database lock poisoned"))
+        .and_then(|db| match session_proof(&state, &headers) {
+            Some(proof) if query.everywhere => end_all(&db, &proof, Utc::now()),
+            Some(proof) => end(&db, &proof),
+            None => Ok(false),
+        });
+    let response = match ended {
+        Ok(true) => {
+            state.logins_ended.send_replace(());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        // This browser had no session, which is what it asked for.
+        Ok(false) if !query.everywhere => StatusCode::NO_CONTENT.into_response(),
+        // The other browsers are still signed in.
+        Ok(false) => signed_out(),
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let cookie = session_cookie(&state, "", ChronoDuration::zero());
+    with_cookie(response, &cookie)
+}
+
+/// The login behind the session cookie, or `None` when there is no cookie.
+#[allow(clippy::result_large_err)]
+pub(super) fn cookie_login(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<std::result::Result<Login, Response>> {
+    let proof = session_proof(state, headers)?;
+    Some(require_same_origin(state, headers).and_then(|()| {
+        let login = state
+            .db
+            .lock()
+            .map_err(|_| anyhow!("database lock failed"))
+            .and_then(|db| find(&db, &proof, Utc::now()));
+        match login {
+            Ok(Some(login)) => Ok(login),
+            // Unknown, expired and signed-out sessions and a wrong key all look the same.
+            Ok(None) => Err(signed_out()),
+            Err(_) => Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                anyhow!("session lookup failed"),
+            )),
+        }
+    }))
+}
+
+fn signed_out() -> Response {
+    json_error(
+        StatusCode::UNAUTHORIZED,
+        anyhow!("this browser is signed out"),
+    )
+}
+
+/// Both halves of a login, as hashes: the database holds nothing else, and
+/// comparing hashes tells nobody how close a guess was.
+struct SessionProof {
+    token_hash: String,
+    key_hash: String,
+}
+
+fn session_proof(state: &AppState, headers: &HeaderMap) -> Option<SessionProof> {
+    Some(SessionProof {
+        token_hash: token_hash(session_token(state, headers)?),
+        // No key is a wrong key like any other.
+        key_hash: token_hash(session_key(headers).unwrap_or_default()),
+    })
+}
+
+fn session_key(headers: &HeaderMap) -> Option<&str> {
+    if let Some(key) = headers.get(KEY_HEADER) {
+        return key.to_str().ok();
+    }
+    // Subprotocols are the only thing page scripts can add to a WebSocket request.
+    let protocols = headers.get(header::SEC_WEBSOCKET_PROTOCOL)?.to_str().ok()?;
+    let (protocol, key) = protocols.split_once(',')?;
+    (protocol.trim() == SUBPROTOCOL).then_some(key.trim())
+}
+
+struct NewSession {
+    token: String,
+    key: String,
+    expires_at: DateTime<Utc>,
+}
+
+fn create(
+    db: &Connection,
+    user_id: &str,
+    user_agent: String,
+    now: DateTime<Utc>,
+) -> Result<NewSession> {
+    db.execute(
+        "DELETE FROM web_sessions WHERE expires_at <= ?1",
+        [now.to_rfc3339()],
+    )?;
+    let session = NewSession {
+        token: random_token(),
+        key: random_token(),
+        expires_at: expiry(now, now),
+    };
+    db.execute(
+        "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+        params![
+            token_hash(&session.token),
+            token_hash(&session.key),
+            user_id,
+            now.to_rfc3339(),
+            session.expires_at.to_rfc3339(),
+            user_agent
+        ],
+    )?;
+    audit_db(
+        db,
+        "login_success",
+        Some(user_id),
+        json!({"client_id": "portal-web", "auth_method": "passkey"}),
+    )?;
+    Ok(session)
+}
+
+fn find(db: &Connection, proof: &SessionProof, now: DateTime<Utc>) -> Result<Option<Login>> {
+    let row = db
+        .query_row(
+            "SELECT users.id, users.username, web_sessions.expires_at
+             FROM web_sessions JOIN users ON users.id = web_sessions.user_id
+             WHERE web_sessions.token_hash = ?1 AND web_sessions.key_hash = ?2",
+            [&proof.token_hash, &proof.key_hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )
+        .optional()?;
+    let Some((user_id, username, expires_at)) = row else {
+        return Ok(None);
+    };
+    Ok(is_later(&expires_at, now)?.then(|| Login {
+        user_id,
+        username,
+        credential: Credential::Browser(proof.token_hash.clone()),
+    }))
+}
+
+/// Whether a session that was proven before is still there.
+pub(super) fn is_valid(db: &Connection, token_hash: &str, now: DateTime<Utc>) -> Result<bool> {
+    let expires_at: Option<String> = db
+        .query_row(
+            "SELECT expires_at FROM web_sessions WHERE token_hash = ?1",
+            [token_hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    expires_at.map_or(Ok(false), |expires_at| is_later(&expires_at, now))
+}
+
+fn is_later(expires_at: &str, now: DateTime<Utc>) -> Result<bool> {
+    Ok(DateTime::parse_from_rfc3339(expires_at)? > now)
+}
+
+fn refreshed_cookie(state: &AppState, headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(token) = session_token(state, headers) else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("database lock poisoned"))?;
+    let expires_at = refresh(&db, token, now)?;
+    Ok(expires_at.map(|expires_at| session_cookie(state, token, expires_at - now)))
+}
+
+/// Move the expiry date of a live session, at most once a day.
+fn refresh(db: &Connection, token: &str, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+    let hash = token_hash(token);
+    let row = db
+        .query_row(
+            "SELECT created_at, last_seen_at FROM web_sessions WHERE token_hash = ?1",
+            [&hash],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((created_at, last_seen_at)) = row else {
+        return Ok(None);
+    };
+    let last_seen_at = DateTime::parse_from_rfc3339(&last_seen_at)?.to_utc();
+    if now - last_seen_at < ChronoDuration::hours(REFRESH_AFTER_HOURS) {
+        return Ok(None);
+    }
+    let expires_at = expiry(DateTime::parse_from_rfc3339(&created_at)?.to_utc(), now);
+    db.execute(
+        "UPDATE web_sessions SET last_seen_at = ?1, expires_at = ?2 WHERE token_hash = ?3",
+        params![now.to_rfc3339(), expires_at.to_rfc3339(), hash],
+    )?;
+    Ok(Some(expires_at))
+}
+
+fn expiry(created_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    (now + ChronoDuration::days(SESSION_DAYS))
+        .min(created_at + ChronoDuration::days(SESSION_LIMIT_DAYS))
+}
+
+/// Whether there was such a session.
+fn end(db: &Connection, proof: &SessionProof) -> Result<bool> {
+    let user_id: Option<String> = db
+        .query_row(
+            "DELETE FROM web_sessions WHERE token_hash = ?1 AND key_hash = ?2 RETURNING user_id",
+            [&proof.token_hash, &proof.key_hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(user_id) = &user_id {
+        let detail = json!({"client_id": "portal-web", "everywhere": false});
+        audit_db(db, "logout", Some(user_id), detail)?;
+    }
+    Ok(user_id.is_some())
+}
+
+/// Sign every browser of this owner out. `false` when this one was not signed in.
+fn end_all(db: &Connection, proof: &SessionProof, now: DateTime<Utc>) -> Result<bool> {
+    let Some(login) = find(db, proof, now)? else {
+        return Ok(false);
+    };
+    db.execute(
+        "DELETE FROM web_sessions WHERE user_id = ?1",
+        [&login.user_id],
+    )?;
+    let detail = json!({"client_id": "portal-web", "everywhere": true});
+    audit_db(db, "logout", Some(&login.user_id), detail)?;
+    Ok(true)
+}
+
+#[allow(clippy::result_large_err)]
+fn require_same_origin(state: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
+    if is_same_origin(&state.public_url, headers) {
+        return Ok(());
+    }
+    Err(json_error(
+        StatusCode::FORBIDDEN,
+        anyhow!("open Portal at {} to use this Hub", state.public_url),
+    ))
+}
+
+/// Pages cannot set or remove these two headers. Browsers leave `Origin` out of
+/// same-origin reads and older ones do not send `Sec-Fetch-Site`, so either one
+/// is proof, but neither may contradict it.
+fn is_same_origin(public_url: &str, headers: &HeaderMap) -> bool {
+    let all_match = |name, expected: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .all(|value| value.as_bytes() == expected.as_bytes())
+    };
+    let proven = headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site");
+    proven
+        && all_match("origin", &origin_of(public_url))
+        && all_match("sec-fetch-site", "same-origin")
+}
+
+fn origin_of(public_url: &str) -> String {
+    Url::parse(public_url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+fn is_https(state: &AppState) -> bool {
+    state.public_url.starts_with("https://")
+}
+
+/// `__Host-` keeps the cookie from every other host name, also from a neighbouring
+/// subdomain. It does not separate ports: a service on another port of this name
+/// receives the cookie too and can replace it, which is why it only counts with the
+/// session key. The prefix needs HTTPS, which localhost development lacks.
+fn cookie_name(state: &AppState) -> &'static str {
+    if is_https(state) {
+        "__Host-portal_web"
+    } else {
+        "portal_web"
+    }
+}
+
+fn session_cookie(state: &AppState, token: &str, lifetime: ChronoDuration) -> String {
+    format!(
+        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        cookie_name(state),
+        lifetime.num_seconds(),
+        if is_https(state) { "; Secure" } else { "" }
+    )
+}
+
+fn session_token<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    let name = cookie_name(state).as_bytes();
+    // Split bytes: other cookies on this host may hold anything.
+    let mut tokens = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|pair| {
+            let pair = pair.trim_ascii();
+            let split = pair.iter().position(|byte| *byte == b'=')?;
+            (&pair[..split] == name).then_some(&pair[split + 1..])
+        });
+    let token = tokens.next()?;
+    // The Hub never sets two, so a second one was planted; trust neither.
+    if tokens.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(token).ok()
+}
+
+/// The device a request came from, as the proxy in front of the Hub saw it. Tailscale
+/// Serve writes this header itself. Only good for sharing out limited places: who
+/// reaches the Hub without a proxy can claim any address.
+pub(super) fn client_address(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|address| address.trim().parse::<std::net::IpAddr>().ok())
+        .map(|address| address.to_string())
+        .unwrap_or_default()
+}
+
+fn user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_USER_AGENT_CHARS)
+        .collect()
+}
+
+fn private(body: impl IntoResponse) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+fn with_cookie(mut response: Response, cookie: &str) -> Response {
+    let mut value = HeaderValue::from_str(cookie).expect("the cookie is plain ASCII");
+    value.set_sensitive(true);
+    response.headers_mut().append(header::SET_COOKIE, value);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::test_state;
+    use super::owner::SetupMode;
+    use super::owner::tests::{ORIGIN, answer, authenticator, count, hub, mint, register};
+    use super::*;
+
+    fn request(headers: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, HeaderValue::from_bytes(value.as_bytes()).unwrap());
+        }
+        map
+    }
+
+    fn status(user: std::result::Result<(String, String), Response>) -> StatusCode {
+        user.map_or_else(|response| response.status(), |_| StatusCode::OK)
+    }
+
+    /// The Hub, the owner's ID and the session of a signed-in browser.
+    fn signed_in() -> (AppState, String, NewSession) {
+        let state = hub();
+        let id = Uuid::new_v4().to_string();
+        insert_user(&state.db.lock().unwrap(), id.parse().unwrap(), "owner", "").unwrap();
+        let session = another_browser(&state, &id);
+        (state, id, session)
+    }
+
+    fn another_browser(state: &AppState, id: &str) -> NewSession {
+        create(&state.db.lock().unwrap(), id, "Firefox".into(), Utc::now()).unwrap()
+    }
+
+    /// The headers this browser sends with a request from the Hub's own page.
+    fn from_page(session: &NewSession) -> HeaderMap {
+        let cookie = format!("__Host-portal_web={}", session.token);
+        request(&[
+            ("cookie", &cookie),
+            ("x-portal-key", &session.key),
+            ("origin", ORIGIN),
+        ])
+    }
+
+    fn proof(session: &NewSession) -> SessionProof {
+        SessionProof {
+            token_hash: token_hash(&session.token),
+            key_hash: token_hash(&session.key),
+        }
+    }
+
+    async fn json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        serde_json::from_slice(&body.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_cookie_only_counts_with_proof_of_the_same_origin() {
+        let (state, id, session) = signed_in();
+        let check = |proof: &[(&'static str, &str)]| {
+            let mut headers = from_page(&session);
+            headers.remove("origin");
+            headers.extend(request(proof));
+            status(authenticated_user(&state, &headers))
+        };
+        for accepted in [
+            &[("origin", ORIGIN)][..],
+            &[("sec-fetch-site", "same-origin")],
+            &[("origin", ORIGIN), ("sec-fetch-site", "same-origin")],
+        ] {
+            assert_eq!(check(accepted), StatusCode::OK, "{accepted:?}");
+        }
+        for refused in [
+            &[][..],
+            &[("origin", "https://evil.example")],
+            &[("origin", "null")],
+            &[("origin", "")],
+            &[("origin", "http://portal-hub.example.ts.net")],
+            &[("origin", "https://portal-hub.example.ts.net:8443")],
+            &[("origin", "https://portal-hub.example.ts.net.evil.example")],
+            &[("origin", ORIGIN), ("origin", "https://evil.example")],
+            &[("sec-fetch-site", "same-site")],
+            &[("sec-fetch-site", "cross-site")],
+            &[("sec-fetch-site", "none")],
+            &[("origin", ORIGIN), ("sec-fetch-site", "cross-site")],
+            &[
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        ] {
+            assert_eq!(check(refused), StatusCode::FORBIDDEN, "{refused:?}");
+        }
+        let user = authenticated_user(&state, &from_page(&session)).unwrap();
+        assert_eq!(user, (id, "owner".to_string()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn a_cookie_without_its_key_is_like_an_unknown_cookie() {
+        let (state, id, session) = signed_in();
+        let other = another_browser(&state, &id);
+        let page = from_page(&session);
+        let ask = |changes: &[(&'static str, &str)]| {
+            let mut headers = page.clone();
+            headers.remove("x-portal-key");
+            for (name, value) in changes {
+                headers.insert(*name, value.parse().unwrap());
+            }
+            authenticated_user(&state, &headers)
+        };
+        let unknown_cookie = [
+            ("cookie", "__Host-portal_web=unknown"),
+            ("x-portal-key", &session.key),
+        ];
+        let unknown = ask(&unknown_cookie).unwrap_err();
+        assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+        let unknown = json(unknown).await;
+
+        let socket = |protocols: &str| ask(&[("sec-websocket-protocol", protocols)]);
+        assert!(ask(&[("x-portal-key", &session.key)]).is_ok());
+        assert!(socket(&format!("portal, {}", session.key)).is_ok());
+        assert!(socket(&format!("portal,{}", session.key)).is_ok());
+        for refused in [
+            ask(&[]),
+            ask(&[("x-portal-key", "")]),
+            ask(&[("x-portal-key", &session.token)]),
+            // Of another browser that is signed in as well.
+            ask(&[("x-portal-key", &other.key)]),
+            socket("portal"),
+            socket("portal, "),
+            socket(&session.key),
+            socket(&format!("{}, portal", session.key)),
+            socket(&format!("other, {}", session.key)),
+            socket(&format!("portal, {}, more", session.key)),
+            socket(&format!("portal, {}", other.key)),
+        ] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(json(refused).await, unknown);
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_one_browser_or_all_of_them() {
+        let (state, id, session) = signed_in();
+        let other = another_browser(&state, &id);
+        let sign_out = |headers: HeaderMap, everywhere| {
+            let query = Query(SignOutQuery { everywhere });
+            sign_out(State(state.clone()), headers, query)
+        };
+        let sessions = || count(&state, "SELECT COUNT(*) FROM web_sessions");
+        let cleared = |response: &Response| {
+            let cookie = response.headers()["set-cookie"].to_str().unwrap();
+            cookie.starts_with("__Host-portal_web=;") && cookie.contains("Max-Age=0")
+        };
+
+        // With half a login the cookie goes, but nobody is signed out.
+        let mut half = from_page(&session);
+        half.remove("x-portal-key");
+        let response = sign_out(half.clone(), false).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(cleared(&response));
+        let response = sign_out(half, true).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(cleared(&response));
+        assert_eq!(sessions(), 2);
+
+        // Terminals and event streams that were opened with these logins.
+        let open = |session| authenticated_login(&state, &from_page(session)).unwrap();
+        let (this, that) = (open(&session), open(&other));
+        let (this, that) = (this.over(&state), that.over(&state));
+        tokio::pin!(this, that);
+        let second = Duration::from_secs(1);
+        let response = sign_out(from_page(&session), false).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(sessions(), 1);
+        timeout(second, &mut this).await.unwrap();
+        assert!(timeout(second / 10, &mut that).await.is_err());
+
+        // An app stays signed in when all browsers go.
+        issue_tokens(&state.db.lock().unwrap(), &id, DESKTOP_CLIENT_ID).unwrap();
+        another_browser(&state, &id);
+        let response = sign_out(from_page(&other), true).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(cleared(&response));
+        assert_eq!(sessions(), 0);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM access_tokens"), 1);
+        timeout(second, &mut that).await.unwrap();
+    }
+
+    #[test]
+    fn the_client_address_is_what_the_nearest_proxy_saw() {
+        let address = |value: &str| client_address(&request(&[("x-forwarded-for", value)]));
+        assert_eq!(address("100.64.0.9"), "100.64.0.9");
+        assert_eq!(address("10.0.0.1, fd7a:115c:a1e0::1"), "fd7a:115c:a1e0::1");
+        assert_eq!(address("unknown"), "");
+        assert_eq!(client_address(&HeaderMap::new()), "");
+    }
+
+    #[test]
+    fn bearer_clients_need_no_origin_and_never_fall_back_to_the_cookie() {
+        let (state, id, session) = signed_in();
+        let NewSession { token, key, .. } = &session;
+        let bearer = issue_tokens(&state.db.lock().unwrap(), &id, DESKTOP_CLIENT_ID)
+            .unwrap()
+            .access_token;
+        let good = format!("Bearer {bearer}");
+        for headers in [
+            request(&[("authorization", &good)]),
+            request(&[("authorization", &good), ("origin", "https://evil.example")]),
+        ] {
+            assert_eq!(status(authenticated_user(&state, &headers)), StatusCode::OK);
+        }
+        for wrong in ["Bearer wrong", "Basic abc", ""] {
+            let mut headers = from_page(&session);
+            headers.insert("authorization", wrong.parse().unwrap());
+            assert_eq!(
+                status(authenticated_user(&state, &headers)),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // The two kinds of token do not work in each other's place.
+        for browser in [token, key] {
+            let headers = request(&[("authorization", &format!("Bearer {browser}"))]);
+            assert_eq!(
+                status(authenticated_user(&state, &headers)),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let swapped = format!("__Host-portal_web={bearer}");
+        let mut headers = from_page(&session);
+        headers.insert("cookie", swapped.parse().unwrap());
+        assert_eq!(
+            status(authenticated_user(&state, &headers)),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(authenticated_user(&state, &HeaderMap::new())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn the_cookie_is_found_between_others_and_never_guessed() {
+        let state = hub();
+        let token = |cookies: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for cookie in cookies {
+                headers.append(
+                    header::COOKIE,
+                    HeaderValue::from_bytes(cookie.as_bytes()).unwrap(),
+                );
+            }
+            session_token(&state, &headers).map(str::to_string)
+        };
+        let found = Some("abc".to_string());
+        assert_eq!(token(&["__Host-portal_web=abc"]), found);
+        assert_eq!(token(&["a=1; __Host-portal_web=abc;b=2"]), found);
+        assert_eq!(token(&["a=1", "__Host-portal_web=abc"]), found);
+        assert_eq!(
+            token(&["\u{e9}=\u{fc}; flag; __Host-portal_web=abc"]),
+            found
+        );
+        assert_eq!(token(&[]), None);
+        assert_eq!(token(&["portal_web=abc"]), None);
+        assert_eq!(token(&["x__Host-portal_web=abc"]), None);
+        assert_eq!(token(&["__host-portal_web=abc"]), None);
+        assert_eq!(
+            token(&["__Host-portal_web=abc; __Host-portal_web=def"]),
+            None
+        );
+        assert_eq!(
+            token(&["__Host-portal_web=abc", "__Host-portal_web=abc"]),
+            None
+        );
+    }
+
+    #[test]
+    fn cookies_are_locked_down_and_secure_on_https() {
+        let mut state = hub();
+        assert_eq!(
+            session_cookie(&state, "abc", ChronoDuration::days(30)),
+            "__Host-portal_web=abc; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000; Secure"
+        );
+        state.public_url = "http://portal-hub.localhost:8080".into();
+        assert_eq!(
+            session_cookie(&state, "", ChronoDuration::zero()),
+            "portal_web=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        );
+    }
+
+    #[test]
+    fn sessions_slide_at_most_daily_and_end_after_ninety_days() {
+        let state = test_state();
+        let db = state.db.lock().unwrap();
+        let id = Uuid::new_v4();
+        insert_user(&db, id, "owner", "").unwrap();
+        let start = Utc::now();
+        let day = |days: i64| start + ChronoDuration::days(days);
+        let sign_in = || create(&db, &id.to_string(), String::new(), start).unwrap();
+
+        // Unused: gone after 30 days.
+        let idle = sign_in();
+        assert_eq!(idle.expires_at, day(30));
+        let find = |session: &NewSession, now| find(&db, &proof(session), now).unwrap();
+        assert!(find(&idle, day(29)).is_some());
+        assert!(find(&idle, day(30)).is_none());
+
+        // Used: moves on, but not on every request, and not past the limit.
+        let used = sign_in();
+        let refresh = |now| refresh(&db, &used.token, now).unwrap();
+        let soon = start + ChronoDuration::hours(23);
+        assert_eq!(refresh(soon), None);
+        assert_eq!(refresh(day(25)), Some(day(55)));
+        assert_eq!(refresh(day(25)), None);
+        assert_eq!(refresh(day(50)), Some(day(80)));
+        assert_eq!(refresh(day(75)), Some(day(90)));
+        assert!(find(&used, day(89)).is_some());
+        assert!(find(&used, day(90)).is_none());
+
+        // The next sign-in removes what has expired.
+        create(&db, &id.to_string(), String::new(), day(91)).unwrap();
+        let rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM web_sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn only_hashes_and_short_user_agents_are_stored() {
+        let (state, _, session) = signed_in();
+        let stored: (String, String) = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT token_hash, key_hash FROM web_sessions", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((session.token.len(), session.key.len()), (43, 43));
+        let hashes = (token_hash(&session.token), token_hash(&session.key));
+        assert_eq!(stored, hashes);
+        let long = "x".repeat(5000);
+        assert_eq!(user_agent(&request(&[("user-agent", &long)])).len(), 200);
+        assert_eq!(user_agent(&request(&[("user-agent", "\u{e9}")])), "");
+    }
+
+    /// The whole visit through the handlers, with a real passkey ceremony.
+    #[tokio::test]
+    async fn a_browser_signs_in_is_recognized_and_signs_out() {
+        let state = hub();
+        let mut device = authenticator();
+        let setup = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
+        register(&state, &mut device, &setup, None).unwrap();
+        let ours = request(&[("origin", ORIGIN), ("user-agent", "Firefox")]);
+        let theirs = request(&[("origin", "https://evil.example")]);
+
+        // Another site can neither start nor finish a sign-in here.
+        let refused = start(State(state.clone()), theirs.clone()).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let begun = json(start(State(state.clone()), ours.clone()).await).await;
+        let begun = owner::CeremonyStart {
+            flow_id: begun["flow_id"].as_str().unwrap().into(),
+            public_key: begun["public_key"].clone(),
+        };
+        let answer = answer(begun, &mut device).unwrap();
+        let body = || Ok(Json(serde_json::from_value(answer.clone()).unwrap()));
+        let refused = finish(State(state.clone()), theirs.clone(), body()).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!refused.headers().contains_key("set-cookie"));
+
+        let done = finish(State(state.clone()), ours.clone(), body()).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(done.headers()["cache-control"], "no-store");
+        assert!(done.headers()["set-cookie"].is_sensitive());
+        let cookie = done.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(cookie.contains("; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000; Secure"));
+        let done = json(done).await;
+        assert_eq!(done["username"], "owner");
+        assert!(done["id"].is_string());
+        let again = finish(State(state.clone()), ours.clone(), body()).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+        assert!(json(again).await["error"].is_string());
+
+        let mut browser = ours.clone();
+        let pair = cookie.split(';').next().unwrap();
+        browser.insert("cookie", HeaderValue::from_str(pair).unwrap());
+        let half = current(State(state.clone()), browser.clone()).await;
+        assert_eq!(half.status(), StatusCode::UNAUTHORIZED);
+        let key = done["key"].as_str().unwrap();
+        browser.insert("x-portal-key", key.parse().unwrap());
+        let known = current(State(state.clone()), browser.clone()).await;
+        assert_eq!(known.status(), StatusCode::OK);
+        assert!(!known.headers().contains_key("set-cookie"));
+        // A day later the same question also moves the expiry date.
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE web_sessions SET last_seen_at = ?1",
+                [(Utc::now() - ChronoDuration::days(2)).to_rfc3339()],
+            )
+            .unwrap();
+        let known = current(State(state.clone()), browser.clone()).await;
+        assert!(
+            known.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .starts_with(pair)
+        );
+
+        let mut forged = browser.clone();
+        forged.insert("origin", HeaderValue::from_static("https://evil.example"));
+        let this_one = || Query(SignOutQuery::default());
+        let refused = sign_out(State(state.clone()), forged, this_one()).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 1);
+        let ended = sign_out(State(state.clone()), browser.clone(), this_one()).await;
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 0);
+        let unknown = current(State(state.clone()), browser).await;
+        assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+        // Signing out twice, or without a cookie, is fine.
+        let ended = sign_out(State(state), ours, this_one()).await;
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_passkey_reset_ends_every_login_and_what_it_opened() {
+        let state = hub();
+        let mut device = authenticator();
+        let setup = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
+        register(&state, &mut device, &setup, None).unwrap();
+        let begin = |device: &mut _| {
+            let begun = owner::browser_login_start(&state, "").unwrap();
+            serde_json::from_value(answer(begun, device).unwrap()).unwrap()
+        };
+        let finish = |request| {
+            owner::browser_login_finish(&state, request, |db, id| {
+                create(db, id, String::new(), Utc::now())
+            })
+        };
+        let session = finish(begin(&mut device)).unwrap();
+        finish(begin(&mut device)).unwrap();
+        let browser = authenticated_login(&state, &from_page(&session)).unwrap();
+        let bearer = issue_tokens(
+            &state.db.lock().unwrap(),
+            &browser.user_id,
+            DESKTOP_CLIENT_ID,
+        );
+        let bearer = format!("Bearer {}", bearer.unwrap().access_token);
+        let app = authenticated_login(&state, &request(&[("authorization", &bearer)])).unwrap();
+        let open = async { tokio::join!(browser.over(&state), app.over(&state)) };
+        tokio::pin!(open);
+        // Another passkey changes nothing for browsers that are signed in.
+        let add = mint(&state, SetupMode::Add, None).unwrap();
+        register(&state, &mut authenticator(), &add, None).unwrap();
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 2);
+        let second = Duration::from_secs(1);
+        assert!(timeout(second / 10, &mut open).await.is_err());
+
+        let halfway = begin(&mut device);
+        let reset = mint(&state, SetupMode::Reset, None).unwrap();
+        register(&state, &mut authenticator(), &reset, None).unwrap();
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 0);
+        timeout(second, &mut open).await.unwrap();
+        // A sign-in that began before the reset cannot finish after it.
+        assert!(finish(halfway).is_err());
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 0);
+    }
+}

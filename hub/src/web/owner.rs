@@ -7,6 +7,7 @@
 //! through its deployment connection and opens `/setup#token=…`; the token sits
 //! in the URL fragment, which browsers never send to the server or in Referer.
 use super::*;
+use std::cmp::Reverse;
 use std::time::Instant;
 use webauthn_rs::prelude::{
     CredentialID, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -15,7 +16,10 @@ use webauthn_rs::prelude::{
 
 pub(super) const SETUP_TOKEN_TTL_MINUTES: i64 = 30;
 const FLOW_TTL: Duration = Duration::from_secs(5 * 60);
+/// The page with the pairing code names this time.
+const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING_FLOWS: usize = 64;
+const MAX_FAILED_LOGIN_RECORDS: i64 = 1000;
 
 /// What a setup token allows: enrolling the first passkey (creating the owner
 /// when there is none), adding another passkey, or replacing all of them.
@@ -45,46 +49,76 @@ impl SetupMode {
     }
 }
 
-/// In-memory WebAuthn ceremony state, bounded in size and age.
+/// What was started and waits to be finished: WebAuthn ceremonies and Android
+/// pairings. In memory, bounded in size and age.
 #[derive(Default)]
 pub(super) struct Flows {
-    registrations: HashMap<String, PendingRegistration>,
-    authentications: HashMap<String, PendingAuthentication>,
+    registrations: HashMap<String, Pending<Registration>>,
+    // Two maps, so a ceremony only finishes as what it was started for and a
+    // flood of one kind cannot push out the other.
+    oauth_logins: HashMap<String, Pending<(PasskeyLogin, AuthorizeQuery)>>,
+    browser_logins: HashMap<String, Pending<PasskeyLogin>>,
+    pairings: HashMap<String, Pending<()>>,
 }
 
-struct PendingRegistration {
-    created: Instant,
+struct Pending<T> {
+    expires: Instant,
+    client: String,
+    flow: T,
+}
+
+struct Registration {
     token_hash: String,
     mode: SetupMode,
     user_id: Uuid,
     state: PasskeyRegistration,
 }
 
-struct PendingAuthentication {
-    created: Instant,
+struct PasskeyLogin {
     user_id: String,
-    query: AuthorizeQuery,
     state: PasskeyAuthentication,
 }
 
-fn insert_bounded<T>(
-    map: &mut HashMap<String, T>,
-    key: String,
-    value: T,
-    age: impl Fn(&T) -> Instant,
-) {
-    map.retain(|_, flow| age(flow).elapsed() < FLOW_TTL);
-    while map.len() >= MAX_PENDING_FLOWS {
-        let Some(oldest) = map
+/// Remember a ceremony and return its ID. Anybody who reaches the Hub can start
+/// sign-ins and pairings, so when all places are taken the client with the most of
+/// them loses its oldest: a device that floods the Hub pushes out its own, not the
+/// owner's.
+fn begin_flow<T>(
+    flows: &mut HashMap<String, Pending<T>>,
+    client: &str,
+    ttl: Duration,
+    flow: T,
+) -> String {
+    let now = Instant::now();
+    flows.retain(|_, flow| flow.expires > now);
+    while flows.len() >= MAX_PENDING_FLOWS {
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for flow in flows.values() {
+            *places.entry(&flow.client).or_default() += 1;
+        }
+        let evicted = flows
             .iter()
-            .min_by_key(|(_, flow)| age(flow))
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest);
+            .max_by_key(|(_, flow)| (places[flow.client.as_str()], Reverse(flow.expires)))
+            .map(|(id, _)| id.clone())
+            .expect("a full map has entries");
+        flows.remove(&evicted);
     }
-    map.insert(key, value);
+    let id = random_token();
+    let pending = Pending {
+        expires: now + ttl,
+        client: client.to_string(),
+        flow,
+    };
+    flows.insert(id.clone(), pending);
+    id
+}
+
+/// Each ceremony can be finished once, and not after its time.
+fn take_flow<T>(flows: &mut HashMap<String, Pending<T>>, id: &str) -> Option<T> {
+    flows
+        .remove(id)
+        .filter(|flow| flow.expires > Instant::now())
+        .map(|flow| flow.flow)
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,8 +147,8 @@ pub(super) struct LoginFinishRequest {
 
 #[derive(Debug, Serialize)]
 pub(super) struct CeremonyStart {
-    flow_id: String,
-    public_key: Value,
+    pub(super) flow_id: String,
+    pub(super) public_key: Value,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -285,9 +319,11 @@ pub(super) fn webauthn_for_public_url(public_url: &str) -> Result<Webauthn> {
     if origin.scheme() != "https" && !is_local_passkey_host(host) {
         bail!("passkeys need the Hub's HTTPS address; finish private HTTPS setup in Portal first");
     }
+    // A localhost Hub is often reached through a forwarded port. Anywhere else another
+    // port is another service, which could pass on a sign-in it asked the owner for.
     Ok(WebauthnBuilder::new(host, &origin)?
         .rp_name("Portal Hub")
-        .allow_any_port(true)
+        .allow_any_port(is_local_passkey_host(host))
         .build()?)
 }
 
@@ -351,19 +387,14 @@ pub(super) fn setup_start(state: &AppState, token: &str) -> Result<CeremonyStart
     };
     let (challenge, registration) =
         webauthn.start_passkey_registration(user_id, &info.username, &info.username, exclude)?;
-    let flow_id = random_token();
-    insert_bounded(
-        &mut flows(state)?.registrations,
-        flow_id.clone(),
-        PendingRegistration {
-            created: Instant::now(),
-            token_hash,
-            mode: info.mode,
-            user_id,
-            state: registration,
-        },
-        |flow| flow.created,
-    );
+    let flow = Registration {
+        token_hash,
+        mode: info.mode,
+        user_id,
+        state: registration,
+    };
+    // Only who holds the setup link gets here, so nobody else takes these places.
+    let flow_id = begin_flow(&mut flows(state)?.registrations, "", FLOW_TTL, flow);
     let mut public_key = serde_json::to_value(challenge)?;
     prefer_discoverable(&mut public_key);
     Ok(CeremonyStart {
@@ -376,10 +407,7 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
     if let Some(oauth) = &request.oauth {
         validate_authorize_query(oauth)?;
     }
-    let pending = flows(state)?
-        .registrations
-        .remove(&request.flow_id)
-        .filter(|flow| flow.created.elapsed() < FLOW_TTL)
+    let pending = take_flow(&mut flows(state)?.registrations, &request.flow_id)
         .ok_or_else(|| anyhow!("passkey setup timed out; select Create passkey again"))?;
     let passkey = webauthn(state)?
         .finish_passkey_registration(&request.credential, &pending.state)
@@ -423,6 +451,7 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
             tx.execute("DELETE FROM access_tokens WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM refresh_tokens WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM auth_codes WHERE user_id = ?1", [&user_id])?;
+            tx.execute("DELETE FROM web_sessions WHERE user_id = ?1", [&user_id])?;
             audit_db(&tx, "owner_passkeys_reset", Some(&user_id), json!({}))?;
         }
         (SetupMode::Setup | SetupMode::Add, Some(_)) => {}
@@ -450,14 +479,82 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
         None => None,
     };
     tx.commit()?;
+    if info.mode == SetupMode::Reset {
+        state.logins_ended.send_replace(());
+    }
     Ok(SetupFinished {
         ok: true,
         redirect_uri,
     })
 }
 
-pub(super) fn login_start(state: &AppState, request: LoginStartRequest) -> Result<CeremonyStart> {
+/// `client` is the address that asks, see [`begin_flow`].
+pub(super) fn login_start(
+    state: &AppState,
+    client: &str,
+    request: LoginStartRequest,
+) -> Result<CeremonyStart> {
     validate_authorize_query(&request.oauth)?;
+    let (login, public_key) = begin_login(state)?;
+    let flow = (login, request.oauth);
+    let flow_id = begin_flow(&mut flows(state)?.oauth_logins, client, FLOW_TTL, flow);
+    Ok(CeremonyStart {
+        flow_id,
+        public_key,
+    })
+}
+
+/// Like [`login_start`], for the web client: it signs in this browser, not an
+/// OAuth client.
+pub(super) fn browser_login_start(state: &AppState, client: &str) -> Result<CeremonyStart> {
+    let (login, public_key) = begin_login(state)?;
+    let flow_id = begin_flow(&mut flows(state)?.browser_logins, client, FLOW_TTL, login);
+    Ok(CeremonyStart {
+        flow_id,
+        public_key,
+    })
+}
+
+pub(super) fn login_finish(
+    state: &AppState,
+    request: LoginFinishRequest,
+) -> Result<LoginFinishResponse> {
+    let (login, query) =
+        take_flow(&mut flows(state)?.oauth_logins, &request.flow_id).ok_or_else(login_timed_out)?;
+    let redirect_uri = finish_login(state, login, &request.credential, |db, user_id| {
+        issue_authorization_code(db, user_id, &query, "passkey")
+    })?;
+    Ok(LoginFinishResponse { redirect_uri })
+}
+
+/// `grant` stores the browser session in the transaction that checks the passkey.
+pub(super) fn browser_login_finish<T>(
+    state: &AppState,
+    request: LoginFinishRequest,
+    grant: impl FnOnce(&Connection, &str) -> Result<T>,
+) -> Result<T> {
+    let login = take_flow(&mut flows(state)?.browser_logins, &request.flow_id)
+        .ok_or_else(login_timed_out)?;
+    finish_login(state, login, &request.credential, grant)
+}
+
+/// A code for the page that pairs Portal Android. It works once.
+pub(super) fn pairing_start(state: &AppState, client: &str) -> Result<String> {
+    let pairings = &mut flows(state)?.pairings;
+    Ok(begin_flow(pairings, client, PAIRING_TTL, ()))
+}
+
+pub(super) fn pairing_finish(state: &AppState, pairing_id: &str) -> Result<()> {
+    take_flow(&mut flows(state)?.pairings, pairing_id).ok_or_else(|| {
+        anyhow!("this pairing code was already used or has expired; load the pairing page again")
+    })
+}
+
+fn login_timed_out() -> anyhow::Error {
+    anyhow!("sign-in timed out; select Sign in with passkey again")
+}
+
+fn begin_login(state: &AppState) -> Result<(PasskeyLogin, Value)> {
     let webauthn = webauthn(state)?;
     let (owner, passkeys) = {
         let db = state
@@ -474,50 +571,30 @@ pub(super) fn login_start(state: &AppState, request: LoginStartRequest) -> Resul
         (owner, passkeys)
     };
     let (challenge, authentication) = webauthn.start_passkey_authentication(&passkeys)?;
-    let flow_id = random_token();
-    insert_bounded(
-        &mut flows(state)?.authentications,
-        flow_id.clone(),
-        PendingAuthentication {
-            created: Instant::now(),
-            user_id: owner.id,
-            query: request.oauth,
-            state: authentication,
-        },
-        |flow| flow.created,
-    );
-    Ok(CeremonyStart {
-        flow_id,
-        public_key: serde_json::to_value(challenge)?,
-    })
+    let login = PasskeyLogin {
+        user_id: owner.id,
+        state: authentication,
+    };
+    Ok((login, serde_json::to_value(challenge)?))
 }
 
-pub(super) fn login_finish(
+fn finish_login<T>(
     state: &AppState,
-    request: LoginFinishRequest,
-) -> Result<LoginFinishResponse> {
-    let pending = flows(state)?
-        .authentications
-        .remove(&request.flow_id)
-        .filter(|flow| flow.created.elapsed() < FLOW_TTL)
-        .ok_or_else(|| anyhow!("sign-in timed out; select Sign in with passkey again"))?;
+    pending: PasskeyLogin,
+    credential: &PublicKeyCredential,
+    grant: impl FnOnce(&Connection, &str) -> Result<T>,
+) -> Result<T> {
     let db = state
         .db
         .lock()
         .map_err(|_| anyhow!("database lock poisoned"))?;
-    let result =
-        match webauthn(state)?.finish_passkey_authentication(&request.credential, &pending.state) {
-            Ok(result) => result,
-            Err(error) => {
-                audit_db(
-                    &db,
-                    "login_failed",
-                    Some(&pending.user_id),
-                    json!({"reason": "passkey_rejected"}),
-                )?;
-                bail!("the passkey was not accepted: {error}");
-            }
-        };
+    let result = match webauthn(state)?.finish_passkey_authentication(credential, &pending.state) {
+        Ok(result) => result,
+        Err(error) => {
+            audit_failed_login(&db, &pending.user_id, "passkey_rejected")?;
+            bail!("the passkey was not accepted: {error}");
+        }
+    };
     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
     let mut matched = None;
     for (id, mut passkey) in load_passkeys(&tx, &pending.user_id)? {
@@ -534,12 +611,7 @@ pub(super) fn login_finish(
     }
     // A reset can remove the passkey between the two halves of the ceremony.
     let Some(passkey_id) = matched else {
-        audit_db(
-            &tx,
-            "login_failed",
-            Some(&pending.user_id),
-            json!({"reason": "unknown_passkey"}),
-        )?;
+        audit_failed_login(&tx, &pending.user_id, "unknown_passkey")?;
         tx.commit()?;
         bail!("this passkey is no longer registered to the Hub owner");
     };
@@ -547,9 +619,21 @@ pub(super) fn login_finish(
         "UPDATE passkeys SET last_used_at = ?1 WHERE id = ?2",
         params![Utc::now().to_rfc3339(), passkey_id],
     )?;
-    let redirect_uri = issue_authorization_code(&tx, &pending.user_id, &pending.query, "passkey")?;
+    let granted = grant(&tx, &pending.user_id)?;
     tx.commit()?;
-    Ok(LoginFinishResponse { redirect_uri })
+    Ok(granted)
+}
+
+/// Anybody who reaches the Hub can cause these, so only the latest are kept.
+fn audit_failed_login(db: &Connection, user_id: &str, reason: &str) -> Result<()> {
+    audit_db(db, "login_failed", Some(user_id), json!({"reason": reason}))?;
+    db.execute(
+        "DELETE FROM audit_events WHERE event = 'login_failed' AND id <= (
+           SELECT id FROM audit_events WHERE event = 'login_failed'
+           ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+        [MAX_FAILED_LOGIN_RECORDS],
+    )?;
+    Ok(())
 }
 
 /// One OAuth authorization code for a verified owner, returned as the
@@ -620,7 +704,7 @@ fn ensure_credential_is_unique(db: &Connection, passkey: &Passkey) -> Result<()>
 }
 
 pub(super) async fn setup_page() -> Response {
-    Html(page(
+    html(page(
         "Create Your Portal Hub Passkey",
         &format!(
             r#"<section class="panel setup-panel">
@@ -637,7 +721,6 @@ pub(super) async fn setup_page() -> Response {
             sync_callout()
         ),
     ))
-    .into_response()
 }
 
 pub(super) fn sign_in_page() -> String {
@@ -880,22 +963,22 @@ pub(super) fn passkey_script() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::test_state;
     use super::*;
     use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
     use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
-    const ORIGIN: &str = "https://portal-hub.example.ts.net";
+    pub(in crate::web) const ORIGIN: &str = "https://portal-hub.example.ts.net";
 
     /// A Hub on its Tailscale HTTPS name, like a managed deployment.
-    fn hub() -> AppState {
+    pub(in crate::web) fn hub() -> AppState {
         let mut state = test_state();
         state.public_url = ORIGIN.into();
         state
     }
 
-    fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
+    pub(in crate::web) fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
         WebauthnAuthenticator::new(SoftPasskey::new(true))
     }
 
@@ -910,13 +993,17 @@ mod tests {
         }
     }
 
-    fn mint(state: &AppState, mode: SetupMode, username: Option<&str>) -> Result<String> {
+    pub(in crate::web) fn mint(
+        state: &AppState,
+        mode: SetupMode,
+        username: Option<&str>,
+    ) -> Result<String> {
         let db = state.db.lock().unwrap();
         mint_setup_token(&db, mode, username).map(|(token, _, _)| token)
     }
 
     /// The browser half of a registration, through the same JSON as the page.
-    fn register(
+    pub(in crate::web) fn register(
         state: &AppState,
         device: &mut WebauthnAuthenticator<SoftPasskey>,
         token: &str,
@@ -941,21 +1028,23 @@ mod tests {
         state: &AppState,
         device: &mut WebauthnAuthenticator<SoftPasskey>,
     ) -> Result<LoginFinishResponse> {
-        let start = login_start(state, LoginStartRequest { oauth: oauth() })?;
+        let start = login_start(state, "", LoginStartRequest { oauth: oauth() })?;
+        login_finish(state, serde_json::from_value(answer(start, device)?)?)
+    }
+
+    /// The browser's answer to a sign-in challenge, as JSON.
+    pub(in crate::web) fn answer(
+        start: CeremonyStart,
+        device: &mut WebauthnAuthenticator<SoftPasskey>,
+    ) -> Result<Value> {
         let options: RequestChallengeResponse = serde_json::from_value(start.public_key)?;
         let credential = device
             .do_authentication(Url::parse(ORIGIN)?, options)
             .map_err(|error| anyhow!("{error:?}"))?;
-        login_finish(
-            state,
-            serde_json::from_value(json!({
-                "flow_id": start.flow_id,
-                "credential": serde_json::to_value(credential)?,
-            }))?,
-        )
+        Ok(json!({"flow_id": start.flow_id, "credential": serde_json::to_value(credential)?}))
     }
 
-    fn count(state: &AppState, sql: &str) -> i64 {
+    pub(in crate::web) fn count(state: &AppState, sql: &str) -> i64 {
         state
             .db
             .lock()
@@ -968,7 +1057,7 @@ mod tests {
     fn setup_link_creates_the_owner_and_signs_portal_in() {
         let state = hub();
         assert!(!owner_ready_state(&state));
-        assert!(login_start(&state, LoginStartRequest { oauth: oauth() }).is_err());
+        assert!(login_start(&state, "", LoginStartRequest { oauth: oauth() }).is_err());
         assert!(mint(&state, SetupMode::Setup, None).is_err());
         assert!(mint(&state, SetupMode::Add, Some("owner")).is_err());
         let token = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
@@ -1097,6 +1186,46 @@ mod tests {
     }
 
     #[test]
+    fn a_login_only_finishes_as_what_it_was_started_for() {
+        let state = hub();
+        let mut device = authenticator();
+        let token = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
+        register(&state, &mut device, &token, None).unwrap();
+
+        let browser = answer(browser_login_start(&state, "").unwrap(), &mut device).unwrap();
+        let request = || serde_json::from_value(browser.clone()).unwrap();
+        assert!(login_finish(&state, request()).is_err());
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM auth_codes"), 0);
+        // The refused attempt did not use up the browser's own flow.
+        let user = browser_login_finish(&state, request(), |_, user| Ok(user.to_string()));
+        assert!(user.is_ok());
+        // Each flow works once.
+        assert!(browser_login_finish(&state, request(), |_, _| Ok(())).is_err());
+
+        let start = login_start(&state, "", LoginStartRequest { oauth: oauth() }).unwrap();
+        let client = answer(start, &mut device).unwrap();
+        let request = || serde_json::from_value(client.clone()).unwrap();
+        assert!(browser_login_finish(&state, request(), |_, _| Ok(())).is_err());
+        assert!(login_finish(&state, request()).is_ok());
+    }
+
+    #[test]
+    fn a_failed_grant_leaves_nothing_behind() {
+        let state = hub();
+        let mut device = authenticator();
+        let token = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
+        register(&state, &mut device, &token, None).unwrap();
+        let start = browser_login_start(&state, "").unwrap();
+        let request = serde_json::from_value(answer(start, &mut device).unwrap()).unwrap();
+        let granted: Result<()> = browser_login_finish(&state, request, |db, _| {
+            db.execute("DELETE FROM users", [])?;
+            bail!("disk full")
+        });
+        assert!(granted.is_err());
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM users"), 1);
+    }
+
+    #[test]
     fn passkeys_need_https_except_for_localhost_development() {
         assert!(webauthn_for_public_url("https://hub.example.ts.net").is_ok());
         assert!(webauthn_for_public_url("http://portal-hub.localhost:8080").is_ok());
@@ -1105,13 +1234,87 @@ mod tests {
     }
 
     #[test]
-    fn pending_ceremonies_are_bounded() {
-        let mut map = HashMap::new();
-        for i in 0..(MAX_PENDING_FLOWS * 2) {
-            insert_bounded(&mut map, i.to_string(), Instant::now(), |at| *at);
+    fn only_the_hubs_own_port_can_ask_for_its_passkey() {
+        let sign_in_from = |public_url: &str, origin: &str| {
+            let mut state = hub();
+            state.public_url = public_url.into();
+            let mut device = authenticator();
+            let token = mint(&state, SetupMode::Setup, Some("owner")).unwrap();
+            let start = setup_start(&state, &token).unwrap();
+            let options = serde_json::from_value(start.public_key).unwrap();
+            let credential = device
+                .do_registration(Url::parse(public_url).unwrap(), options)
+                .unwrap();
+            let request = json!({"flow_id": start.flow_id, "credential": credential});
+            setup_finish(&state, serde_json::from_value(request).unwrap()).unwrap();
+            let start = browser_login_start(&state, "").unwrap();
+            let options = serde_json::from_value(start.public_key).unwrap();
+            let credential = device
+                .do_authentication(Url::parse(origin).unwrap(), options)
+                .unwrap();
+            let request = json!({"flow_id": start.flow_id, "credential": credential});
+            let request = serde_json::from_value(request).unwrap();
+            browser_login_finish(&state, request, |_, _| Ok(())).is_ok()
+        };
+        let with_port = format!("{ORIGIN}:8443");
+        assert!(sign_in_from(ORIGIN, ORIGIN));
+        assert!(!sign_in_from(ORIGIN, &with_port));
+        // The Hub itself may live on another port.
+        assert!(sign_in_from(&with_port, &with_port));
+        assert!(!sign_in_from(&with_port, ORIGIN));
+        assert!(sign_in_from(
+            "http://localhost:8080",
+            "http://localhost:18080"
+        ));
+    }
+
+    #[test]
+    fn a_flood_of_sign_ins_only_pushes_out_its_own() {
+        let mut flows = HashMap::new();
+        let owner = begin_flow(&mut flows, "100.64.0.1", FLOW_TTL, "owner");
+        let first = begin_flow(&mut flows, "100.64.0.9", FLOW_TTL, "flood");
+        for _ in 0..MAX_PENDING_FLOWS * 3 {
+            begin_flow(&mut flows, "100.64.0.9", FLOW_TTL, "flood");
         }
-        assert_eq!(map.len(), MAX_PENDING_FLOWS);
-        assert!(map.contains_key(&(MAX_PENDING_FLOWS * 2 - 1).to_string()));
+        assert_eq!(flows.len(), MAX_PENDING_FLOWS);
+        assert_eq!(take_flow(&mut flows, &first), None);
+        assert_eq!(take_flow(&mut flows, &owner), Some("owner"));
+        assert_eq!(take_flow(&mut flows, &owner), None);
+        // From one address the latest wins, or the owner could not sign in either.
+        begin_flow(&mut flows, "100.64.0.9", FLOW_TTL, "flood");
+        let latest = begin_flow(&mut flows, "100.64.0.9", FLOW_TTL, "latest");
+        assert_eq!(take_flow(&mut flows, &latest), Some("latest"));
+        let expired = begin_flow(&mut flows, "100.64.0.1", Duration::ZERO, "expired");
+        assert_eq!(take_flow(&mut flows, &expired), None);
+    }
+
+    #[test]
+    fn a_pairing_code_works_once_and_survives_a_flood_of_page_views() {
+        let state = hub();
+        let owner = pairing_start(&state, "100.64.0.1").unwrap();
+        for _ in 0..MAX_PENDING_FLOWS * 3 {
+            pairing_start(&state, "100.64.0.9").unwrap();
+        }
+        assert_eq!(flows(&state).unwrap().pairings.len(), MAX_PENDING_FLOWS);
+        pairing_finish(&state, &owner).unwrap();
+        let error = pairing_finish(&state, &owner).unwrap_err().to_string();
+        assert!(error.contains("already used or has expired"), "{error}");
+    }
+
+    #[test]
+    fn failed_logins_do_not_fill_the_audit_log() {
+        let state = hub();
+        let db = state.db.lock().unwrap();
+        audit_db(&db, "sync_put", None, json!({})).unwrap();
+        for _ in 0..MAX_FAILED_LOGIN_RECORDS + 5 {
+            audit_failed_login(&db, "owner-id", "passkey_rejected").unwrap();
+        }
+        let count = |event: &str| -> i64 {
+            let sql = "SELECT COUNT(*) FROM audit_events WHERE event = ?1";
+            db.query_row(sql, [event], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(count("login_failed"), MAX_FAILED_LOGIN_RECORDS);
+        assert_eq!(count("sync_put"), 1);
     }
 
     #[tokio::test]

@@ -6,14 +6,26 @@
   "required": ["session_id", "target_host", "target_port", "target_user", "cols", "rows"],
   "properties": {
     "session_id": { "type": "string", "format": "uuid" },
-    "target_host": { "type": "string", "minLength": 1 },
+    "target_host": {
+      "description": "A DNS name, an IPv4 address, or an IPv6 address without brackets, optionally with a zone.",
+      "type": "string",
+      "maxLength": 254,
+      "pattern": "^[A-Za-z0-9_:][A-Za-z0-9_.:%-]*$"
+    },
     "target_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-    "target_user": { "type": "string", "minLength": 1 },
+    "target_user": {
+      "description": "What ssh accepts: no leading '-', no '-' after a space, no '\\' at the end, no control characters and none of '`\";&<>|(){}.",
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^(?!-)(?:(?! -)[^\\u0000-\\u001f\\u007f-\\u009f'`\";&<>|(){}])*[^\\u0000-\\u001f\\u007f-\\u009f'`\";&<>|(){}\\\\]$"
+    },
     "cols": { "type": "integer", "minimum": 1, "maximum": 1000 },
     "rows": { "type": "integer", "minimum": 1, "maximum": 1000 },
     "replay_bytes": { "type": "integer", "minimum": 0, "maximum": 2097152 },
     "private_key": { "type": "string", "minLength": 1 },
-    "detect_os": { "type": "boolean" }
+    "detect_os": { "type": "boolean" },
+    "flow_control": { "type": "boolean" },
+    "attach_only": { "type": "boolean" }
   },
   "additionalProperties": false
 }

@@ -398,8 +398,10 @@ fn main() -> Result<()> {
                 allowed_targets,
                 identity_file,
                 batch_mode: !interactive_auth,
+                host_key_checked: false,
                 control_path: None,
                 replay_bytes,
+                attach_only: false,
             },
         ),
         CommandKind::Sync { command } => sync_command(&state, command),
@@ -475,8 +477,10 @@ fn run_forced_command(state: &State) -> Result<()> {
                 allowed_targets: configured_allowed_targets(),
                 identity_file,
                 batch_mode: !interactive_auth,
+                host_key_checked: false,
                 control_path: None,
                 replay_bytes,
+                attach_only: false,
             },
         ),
         Some(CommandKind::Sync { command }) => sync_command(state, command),
@@ -667,6 +671,9 @@ fn listed_sessions(
     Ok(sessions)
 }
 
+/// Starting a session again would replace its recorded output.
+const SESSION_ENDED: &str = "this session has ended";
+
 struct AttachRequest {
     session_id: Uuid,
     target_host: String,
@@ -679,8 +686,12 @@ struct AttachRequest {
     allowed_targets: Vec<String>,
     identity_file: Option<PathBuf>,
     batch_mode: bool,
+    /// The key of the target is in `known_hosts`, so SSH may accept no other.
+    host_key_checked: bool,
     control_path: Option<PathBuf>,
     replay_bytes: u64,
+    /// Open the session only when it is running; never start it (again).
+    attach_only: bool,
 }
 
 struct PreparedAttach {
@@ -750,6 +761,25 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
             && session.runtime_generation.as_deref() == Some(generation.as_str())
             && runtime::live_socket(&socket_path)
     });
+    if let Some(session) = &existing
+        && !should_replay
+    {
+        check_session_target(
+            (
+                &session.target_host,
+                session.target_port,
+                &session.target_user,
+            ),
+            (
+                &request.target_host,
+                request.target_port,
+                &request.target_user,
+            ),
+        )?;
+    }
+    if request.attach_only && !should_replay {
+        bail!(SESSION_ENDED);
+    }
     if !should_replay {
         remove_file_if_exists(&socket_path)?;
         remove_file_if_exists(state.control_socket_path(request.session_id))?;
@@ -794,6 +824,7 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
         &request.target_host,
         request.identity_file.as_deref(),
         request.batch_mode,
+        request.host_key_checked,
         request.control_path.as_deref(),
     );
     let argv = attach_command_argv(
@@ -820,6 +851,19 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
         replay_bytes: request.replay_bytes,
         argv,
     })
+}
+
+/// An ended session is not started again on another target: it would run under the
+/// name of the old one. Opening a running session goes by its id alone, because
+/// Portal desktop reconnects with the address that the host has by then.
+fn check_session_target(session: (&str, u16, &str), asked: (&str, u16, &str)) -> Result<()> {
+    let (host, port, user) = session;
+    if host.eq_ignore_ascii_case(asked.0) && (port, user) == (asked.1, asked.2) {
+        return Ok(());
+    }
+    bail!(
+        "this session belongs to {user} on {host}, port {port}; start a new session for another target"
+    )
 }
 
 fn attach_command_argv(
@@ -1047,6 +1091,7 @@ fn target_ssh_command(
     target_host: &str,
     identity_file: Option<&Path>,
     batch_mode: bool,
+    host_key_checked: bool,
     control_path: Option<&Path>,
 ) -> String {
     let mut args = vec![
@@ -1063,7 +1108,13 @@ fn target_ssh_command(
             "IdentitiesOnly=no".to_string()
         },
         "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
+        if host_key_checked {
+            "StrictHostKeyChecking=yes".to_string()
+        } else {
+            "StrictHostKeyChecking=accept-new".to_string()
+        },
+        "-o".to_string(),
+        host_key_alias(target_host, target_port),
         "-o".to_string(),
         format!("UserKnownHostsFile={}", known_hosts_path.display()),
         "-p".to_string(),
@@ -1085,11 +1136,18 @@ fn target_ssh_command(
         args.push("-i".to_string());
         args.push(identity_file.display().to_string());
     }
+    args.push("--".to_string());
     args.push(target_host.to_string());
 
     let ssh_invocation = shell_join(args);
 
     format!("stty rows {rows} cols {cols} 2>/dev/null || true; exec {ssh_invocation}")
+}
+
+/// Without this SSH looks up its own spelling of an address (`::1` for `0:0::1`),
+/// which is not the name the Hub stored the key under.
+fn host_key_alias(host: &str, port: u16) -> String {
+    format!("HostKeyAlias={}", host_marker(host, port))
 }
 
 fn configured_logging_mode() -> LoggingMode {
@@ -1362,17 +1420,68 @@ fn prune_sessions(
     Ok(())
 }
 
+/// The target ends up in SSH command lines and in `known_hosts`, where a leading
+/// dash is an option and commas and wildcards stand for other hosts.
 fn validate_target(host: &str, port: u16, user: &str) -> Result<()> {
-    if host.trim().is_empty() || host.contains('\0') || host.starts_with('-') {
+    if !is_ip_address(host) && !is_host_name(host) {
         bail!("invalid target host");
     }
-    if user.trim().is_empty() || user.contains('\0') || user.starts_with('-') {
+    if !is_user_name(user) {
         bail!("invalid target user");
     }
     if port == 0 {
         bail!("invalid target port");
     }
     Ok(())
+}
+
+fn is_ip_address(host: &str) -> bool {
+    match host.split_once('%') {
+        // A link-local address with its network interface, such as fe80::1%eth0.
+        Some((address, zone)) => {
+            address.parse::<Ipv6Addr>().is_ok()
+                && !zone.is_empty()
+                && zone
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        }
+        None => host.parse::<IpAddr>().is_ok(),
+    }
+}
+
+fn is_host_name(host: &str) -> bool {
+    let labels = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 254
+        && labels.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        })
+}
+
+/// Not every login is a Unix account: there are `John Smith`, `DOMAIN\user` and
+/// `user@domain`. So these are the rules of `ssh` itself, which refuses characters
+/// that shells act on. The contract for the start request has the same ones.
+fn is_user_name(user: &str) -> bool {
+    (1..=256).contains(&user.chars().count())
+        && !user.starts_with('-')
+        && !user.contains(" -")
+        && !user.ends_with('\\')
+        && !user
+            .chars()
+            .any(|char| char.is_control() || "'`\";&<>|(){}".contains(char))
+}
+
+/// How `known_hosts` names a target. OpenSSH looks it up in lower case.
+fn host_marker(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
+    if port == 22 {
+        host
+    } else {
+        format!("[{host}]:{port}")
+    }
 }
 
 fn validate_target_allowed(host: &str, allowed_targets: &[String]) -> Result<()> {
@@ -2016,12 +2125,17 @@ mod tests {
             "192.0.2.6",
             None,
             true,
+            false,
             None,
         );
 
         assert!(command.starts_with("stty rows 30 cols 100 2>/dev/null || true; exec ssh "));
         assert!(command.contains("BatchMode=yes"));
         assert!(command.contains("'UserKnownHostsFile=/tmp/portal known_hosts'"));
+        // Nobody was asked about the key: SSH stores the first one it sees.
+        assert!(command.contains("StrictHostKeyChecking=accept-new"));
+        assert!(command.contains("'HostKeyAlias=[192.0.2.6]:2222'"));
+        assert!(command.ends_with(" -- 192.0.2.6"));
     }
 
     #[test]
@@ -2035,12 +2149,14 @@ mod tests {
             "example.com",
             Some(Path::new("/tmp/portal hub/key")),
             false,
+            true,
             None,
         );
 
         assert!(!command.contains("BatchMode=yes"));
         assert!(command.contains("IdentitiesOnly=yes"));
         assert!(command.contains("-i '/tmp/portal hub/key'"));
+        assert!(command.contains("StrictHostKeyChecking=yes"));
     }
 
     #[test]
@@ -2054,6 +2170,7 @@ mod tests {
             "example.com",
             None,
             false,
+            true,
             Some(Path::new("/tmp/portal hub/ctl/session")),
         );
 
@@ -2276,6 +2393,127 @@ mod tests {
         assert!(validate_target("", 22, "john").is_err());
         assert!(validate_target("example.com", 0, "john").is_err());
         assert!(validate_target("example.com", 22, "").is_err());
+    }
+
+    #[test]
+    fn targets_are_plain_names_and_addresses() {
+        let longest_label = format!("{}.example", "a".repeat(63));
+        for host in [
+            "example.com",
+            "example.com.",
+            "nas",
+            "db_1.internal",
+            "xn--bcher-kva.example",
+            "1host",
+            longest_label.as_str(),
+            "192.0.2.6",
+            "::1",
+            "2001:DB8::1",
+            "::ffff:192.0.2.6",
+            "fe80::1%eth0",
+            "fe80::1%br-1a2b.20",
+        ] {
+            assert!(validate_target(host, 22, "john").is_ok(), "{host}");
+        }
+        for host in [
+            " ",
+            "-f/etc/passwd",
+            "-oProxyCommand=id",
+            "a.-b",
+            "example.com,*",
+            "*",
+            "host?",
+            "!host",
+            "two hosts",
+            "host\n",
+            "host\0",
+            "/etc/hosts",
+            "user@host",
+            "host:22",
+            "[::1]",
+            "$(id)",
+            "a..b",
+            ".",
+            "fe80::1%",
+            "fe80::1%-eth0,*",
+            "fe80::1%eth0%eth1",
+            "192.0.2.6%eth0",
+            "example.com%eth0",
+            &"a".repeat(64),
+            &"a.".repeat(200),
+        ] {
+            assert!(validate_target(host, 22, "john").is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn user_names_follow_the_rules_of_ssh() {
+        let refused_by_ssh = |user: &str| {
+            let output = Command::new("ssh")
+                .args(["-F", "/dev/null", "-G", "-l", user, "--", "host"])
+                .output()
+                .unwrap();
+            let accepted =
+                String::from_utf8_lossy(&output.stdout).contains(&format!("user {user}\n"));
+            !output.status.success() || !accepted
+        };
+        for user in [
+            "john",
+            "j.doe-2",
+            "_svc$",
+            "CORP\\john",
+            "john@corp.example",
+            "john%h",
+            "$HOME",
+            "root+token",
+            "John Smith",
+            "Jörg",
+            "山田",
+            "a,b*?/~!#:=[]^",
+        ] {
+            assert!(validate_target("host", 22, user).is_ok(), "{user}");
+            assert!(!refused_by_ssh(user), "{user}");
+        }
+        for user in [
+            "-oX", "a -b", "a\\", "a'b", "a\"b", "a`b", "a;b", "a&b", "a|b", "a<b", "a>b", "$(id)",
+            "${HOME}",
+        ] {
+            assert!(validate_target("host", 22, user).is_err(), "{user}");
+            assert!(refused_by_ssh(user), "{user}");
+        }
+        for user in ["", "a\nb", "a\tb", "a\0", "a\u{7f}", "a\u{85}"] {
+            assert!(validate_target("host", 22, user).is_err(), "{user:?}");
+        }
+        assert!(is_user_name(&"é".repeat(256)));
+        assert!(!is_user_name(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn a_session_keeps_its_target() {
+        let session = ("nas", 22, "john");
+        check_session_target(session, ("NAS", 22, "john")).unwrap();
+        for other in [
+            ("nas2", 22, "john"),
+            ("nas", 2222, "john"),
+            ("nas", 22, "John"),
+        ] {
+            let error = check_session_target(session, other).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("belongs to john on nas, port 22")
+            );
+        }
+    }
+
+    #[test]
+    fn host_marker_uses_openssh_port_format() {
+        assert_eq!(host_marker("Example.internal", 22), "example.internal");
+        assert_eq!(
+            host_marker("example.internal", 2222),
+            "[example.internal]:2222"
+        );
+        assert_eq!(host_marker("FE80::1%eth0", 22), "fe80::1%eth0");
     }
 
     #[test]

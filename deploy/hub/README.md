@@ -33,7 +33,8 @@ docker save -o portal-hub-$VERSION.tar ghcr.io/digitalpals/portal-hub:$VERSION
 
 Then select the tar under **Advanced options** in Portal's Hub setup.
 
-The Dockerfile supports native Linux amd64/arm64 builds. It builds the root
+The Dockerfile supports native Linux amd64/arm64 builds and needs BuildKit, the
+default in current Docker. It builds the web client with Node first and then the root
 workspace lockfile with `cargo build --locked --release -p portal-hub`; it does
 not build the desktop. The runtime includes OpenSSH client/key tools, dtach,
 tmux, `script` (bsdutils), curl, CA roots and the Hub executable. UID/GID are

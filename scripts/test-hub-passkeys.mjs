@@ -13,17 +13,15 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openChromium, sleep } from "./chromium.mjs";
 
 const HUB = process.argv[2] || "target/debug/portal-hub";
-const CHROME = process.env.CHROME || "chromium";
 const port = 18000 + Math.floor(Math.random() * 1000);
 const origin = `http://portal-hub.localhost:${port}`;
 const state = mkdtempSync(join(tmpdir(), "hub-e2e-state-"));
-const profile = mkdtempSync(join(tmpdir(), "hub-e2e-chrome-"));
 const env = { ...process.env, PORTAL_HUB_RUN_DIR: join(state, "run"), PORTAL_HUB_REQUIRE_BOOTSTRAP: "true", PORTAL_HUB_PUBLIC_URL: origin };
 delete env.SSH_ORIGINAL_COMMAND;
-const children = [];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let hub, browser;
 const check = (ok, message) => { if (!ok) throw new Error("FAILED: " + message); console.log("ok -", message); };
 const b64url = (buf) => buf.toString("base64url");
 
@@ -70,60 +68,14 @@ async function waitForCallback(count, ms = 15000) {
 }
 
 try {
-  const hub = spawn(HUB, ["--state-dir", join(state, "data"), "web", "--bind", `127.0.0.1:${port}`, "--public-url", origin], { env, stdio: ["ignore", "inherit", "inherit"] });
-  children.push(hub);
+  hub = spawn(HUB, ["--state-dir", join(state, "data"), "web", "--bind", `127.0.0.1:${port}`, "--public-url", origin], { env, stdio: ["ignore", "inherit", "inherit"] });
   for (let i = 0; i < 100; i++) {
     try { if ((await fetch(`http://127.0.0.1:${port}/api/info`)).ok) break; } catch {}
     await sleep(100);
   }
 
-  const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  children.push(chrome);
-  const wsUrl = await new Promise((resolve, reject) => {
-    let buffer = "";
-    chrome.stderr.on("data", (d) => { buffer += d; const m = buffer.match(/DevTools listening on (ws:\/\/\S+)/); if (m) resolve(m[1]); });
-    setTimeout(() => reject(new Error("chromium did not start")), 20000);
-  });
-  const ws = new WebSocket(wsUrl);
-  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
-  let nextId = 1;
-  const pending = new Map();
-  ws.addEventListener("message", (event) => {
-    const msg = JSON.parse(event.data);
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      msg.error ? reject(new Error(JSON.stringify(msg.error))) : resolve(msg.result);
-    }
-  });
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-  });
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  const page = (method, params) => send(method, params, sessionId);
-  await page("Page.enable");
-  await page("WebAuthn.enable", { enableUI: false });
-  const addAuthenticator = async () => (await page("WebAuthn.addVirtualAuthenticator", { options: {
-    protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
-    isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
-  const evaluate = async (expression) => (await page("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result.value;
-  const navigate = async (url) => {
-    await page("Page.navigate", { url });
-    for (let i = 0; i < 100; i++) {
-      await sleep(100);
-      try { if (await evaluate("document.readyState") === "complete") return; } catch {}
-    }
-  };
-  const waitFor = async (expression, label) => {
-    for (let i = 0; i < 100; i++) {
-      if (await evaluate(expression)) return;
-      await sleep(100);
-    }
-    throw new Error("timed out waiting for " + label + ": " + await evaluate("document.body.innerText"));
-  };
+  browser = await openChromium();
+  const { page, evaluate, navigate, waitFor, addAuthenticator } = browser;
 
   // 1. A new Hub sends visitors to Portal; sign-in is not offered yet.
   await navigate(`${origin}/oauth/authorize?${oauth().params}`);
@@ -168,11 +120,10 @@ try {
   callback = await waitForCallback(4);
   check((await exchange(callback.searchParams.get("code"), fourth.verifier)).username === "e2e-owner", "new passkey signs in after reset");
   console.log("PASS: passkey setup, sign-in and recovery in Chromium");
-  ws.close();
 } finally {
-  for (const child of children) child.kill("SIGTERM");
+  await browser?.close();
+  hub?.kill("SIGTERM");
   callbackServer.close();
   await sleep(500);
   rmSync(state, { recursive: true, force: true });
-  rmSync(profile, { recursive: true, force: true });
 }

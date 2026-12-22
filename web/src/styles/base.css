@@ -1,0 +1,57 @@
+/* Tokens. Colours are set from the theme in data/prefs.ts; these are the fallbacks. */
+:root {
+  --frame: #141729; --panel: #1d2033; --surface: #282b3d; --hover: #303548; --selected: #29364f; --border: #3a4055;
+  --accent: #589cff; --on-accent: #1e2030; --ring: #589cff;
+  --text: #e8e8e8; --text-2: #9aa0b0; --text-3: #9aa0b0;
+  --term: #1e1e2e; --term-fg: #e6e6e6;
+  --ok: #4ade80; --warn: #fbbf24; --danger: #ff7b84;
+  /* Derived: a softer hairline and tinted washes that work on every theme. */
+  --line: color-mix(in srgb, var(--border) 62%, transparent);
+  /* Around a field: strong enough to find it (3:1). */
+  --edge: color-mix(in srgb, var(--text-3) 72%, var(--border));
+  --accent-wash: color-mix(in srgb, var(--accent) 14%, transparent);
+  --danger-wash: color-mix(in srgb, var(--danger) 13%, transparent);
+  --shadow: 0 1px 2px rgb(0 0 0 / .16), 0 12px 32px -8px rgb(0 0 0 / .42);
+
+  --font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Portal Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --r-s: 6px; --r: 8px; --r-l: 12px;
+  --control: 34px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --fast: 120ms;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; }
+html, body, #root { height: 100%; }
+body {
+  background: var(--frame); color: var(--text);
+  font: 450 14px/1.45 var(--font);
+  font-synthesis: none; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  overflow: hidden; overscroll-behavior: none; -webkit-tap-highlight-color: transparent;
+}
+h1, h2, h3 { font-weight: 620; letter-spacing: -.012em; line-height: 1.25; text-wrap: balance; }
+p { text-wrap: pretty; }
+button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+button:disabled { cursor: default; }
+a { color: var(--accent); text-underline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+::selection { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+[hidden] { display: none !important; }
+.icon { flex: none; display: block; }
+.mono { font-family: var(--mono); font-size: .915em; letter-spacing: -.01em; }
+.muted { color: var(--text-2); }
+.row { display: flex; align-items: center; gap: 8px; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.grow { flex: 1; min-width: 0; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Thin scrollbars that follow the theme. */
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text-3) 38%, transparent) transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, ::backdrop { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}

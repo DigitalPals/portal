@@ -61,9 +61,11 @@ sudo install -d -o portal-hub -g portal-hub -m 0700 /home/portal-hub/.ssh
 ## Build And Install
 
 Build the Hub from the root of this repository (a plain `cargo build` there
-builds the desktop) and install the binary:
+builds the desktop) and install the binary. The first line builds the web client,
+which needs Node.js 22.12 or newer; without it the Hub works but has no web client:
 
 ```sh
+npm ci --prefix web && npm run build --prefix web
 cargo build --locked --release -p portal-hub
 sudo install -m 0755 target/release/portal-hub /usr/local/bin/portal-hub
 ```
@@ -92,6 +94,10 @@ PORTAL_HUB_PUBLIC_URL=https://portal-hub.example.ts.net \
   portal-hub web --bind 127.0.0.1:8080
 sudo tailscale serve --bg http://127.0.0.1:8080
 ```
+
+Use a host name that only the Hub uses, without other web services on its other
+ports or paths. Browsers send the Hub's cookie to every port of the name, and a page
+on another path of the Hub's own address can do whatever the web client can.
 
 ## Owner Passkey
 

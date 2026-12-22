@@ -1,0 +1,75 @@
+/* The terminal and what lies over it. Loaded together with xterm.js. */
+.term-deck { position: absolute; inset: 0; }
+.term { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term); color: var(--term-fg); }
+.term-screen { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; transition: opacity 160ms; }
+.term[data-paused] .term-screen { opacity: .6; }
+.term-screen .xterm { height: 100%; font-synthesis: style; }
+.term-screen .xterm-viewport { overflow: hidden; background: none !important; }
+.term-screen .xterm-helper-textarea { font-size: 16px !important; } /* stops iOS from zooming in on focus */
+.term-screen .composition-view { background: var(--term); color: var(--term-fg); text-decoration: underline; }
+.term[data-dropping]::after { content: "Drop the image to upload it"; position: absolute; inset: 8px; display: grid; place-items: center; z-index: 20; border-radius: var(--r-l); font-weight: 550; color: var(--text); background: color-mix(in srgb, var(--panel) 88%, transparent); outline: 2px dashed var(--accent); outline-offset: -2px; pointer-events: none; }
+
+/* States */
+.term-wait { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--text-2); font-size: 13px; pointer-events: none; animation: fade 160ms; }
+.term-pill { position: absolute; top: 10px; left: 50%; translate: -50%; z-index: 12; display: flex; align-items: center; gap: 9px; width: max-content; max-width: min(460px, 100% - 20px); min-height: 32px; padding: 0 13px; border-radius: 16px; font-size: 12.5px; font-weight: 550; color: var(--text); background: var(--surface); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: fade 160ms; }
+.term-pill .spinner { flex: none; width: 12px; height: 12px; color: var(--warn); }
+.term-pill .link { flex: none; }
+.term-pill[data-why] { align-items: baseline; padding: 9px 13px; border-radius: 10px; }
+.term-pill p span { display: block; margin-top: 2px; font-weight: 450; color: var(--text-2); }
+.term-cover { position: absolute; inset: 0; z-index: 14; display: grid; place-items: center; padding: 16px; overflow: auto; background: color-mix(in srgb, var(--term) 72%, transparent); animation: fade 140ms; }
+.term-card { width: min(580px, 100%); padding: 20px; border-radius: 14px; background: var(--panel); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); }
+.term-card:focus { outline: 0; }
+.term-card[data-tone="danger"] { box-shadow: var(--shadow), 0 0 0 1px color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.term-card h2 { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 16px; }
+.term-card h2 .icon { color: var(--accent); }
+.term-card[data-tone="danger"] h2 .icon { color: var(--danger); }
+.term-card p { color: var(--text-2); }
+.term-card .term-address { margin-top: 8px; overflow-wrap: anywhere; }
+.term-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 16px 0 0; padding: 12px 14px; border-radius: var(--r); background: color-mix(in srgb, var(--frame) 55%, var(--panel)); }
+.term-card dt { color: var(--text-2); font-size: 13px; }
+.term-card dd { overflow-wrap: anywhere; user-select: text; }
+.term-card footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 20px; }
+.term-card small { color: var(--text-3); font-size: 12px; }
+.term-ended { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; background: var(--panel); color: var(--text); border-top: 1px solid var(--line); }
+.term-ended p { flex: 1; display: flex; flex-wrap: wrap; gap: 0 10px; font-size: 13px; }
+.term-ended strong { font-weight: 600; }
+.term-ended span { color: var(--text-2); }
+.term-ended kbd { margin-left: 2px; color: inherit; background: color-mix(in srgb, currentColor 16%, transparent); }
+
+/* Find, links, uploads, paste */
+.term-find { position: absolute; top: 10px; right: 20px; z-index: 13; display: flex; align-items: center; gap: 2px; height: 38px; padding: 0 6px 0 4px; border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: rise 110ms var(--ease); }
+.term-find input { width: 210px; height: 30px; padding: 0 8px; border: 0; border-radius: 7px; background: none; font-size: 13px; outline: 0; }
+.term-find:focus-within { box-shadow: var(--shadow), 0 0 0 1px var(--ring); }
+.term-find-count { min-width: 74px; padding-right: 6px; text-align: right; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.term-find .icon-btn { width: 26px; height: 26px; font-size: 12px; font-weight: 600; }
+.term-find .icon-btn[aria-pressed="true"] { background: var(--accent-wash); color: var(--accent); }
+.term-find .icon-btn .icon { width: 15px; height: 15px; }
+.term-find .up .icon { rotate: 180deg; }
+.term-link { position: absolute; left: 0; bottom: 0; z-index: 11; display: flex; align-items: center; gap: 10px; max-width: min(720px, 100%); padding: 4px 10px; border-top-right-radius: var(--r); font-size: 12px; background: var(--surface); color: var(--text-2); box-shadow: 0 0 0 1px var(--line); pointer-events: none; }
+.term-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-upload { position: absolute; right: 20px; bottom: 14px; z-index: 12; display: grid; gap: 7px; width: 220px; padding: 10px 13px; border-radius: 10px; font-size: 12.5px; font-weight: 550; background: var(--surface); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: toast-in 200ms var(--ease); }
+.term-upload progress { appearance: none; width: 100%; height: 4px; border: 0; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, var(--text-3) 25%, transparent); }
+.term-upload progress::-webkit-progress-bar { background: none; }
+.term-upload progress::-webkit-progress-value { background: var(--accent); transition: width 100ms linear; }
+.term-upload progress::-moz-progress-bar { background: var(--accent); }
+.term-paste { max-height: 260px; overflow: auto; padding: 10px 12px; border-radius: var(--r); font: 450 12.5px/1.55 var(--mono); white-space: pre; background: color-mix(in srgb, var(--frame) 55%, var(--panel)); }
+
+/* Keys a phone keyboard lacks */
+@media (pointer: coarse) { .term-ended kbd { display: none; } }
+.term-keys { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; padding: 5px 6px max(5px, env(safe-area-inset-bottom)); background: var(--frame); touch-action: pan-x; }
+.term-keys button { flex: 1 0 auto; display: grid; place-items: center; min-width: 40px; height: 38px; padding: 0 6px; border-radius: 7px; font-size: 14px; font-weight: 550; color: var(--text); background: var(--surface); user-select: none; -webkit-user-select: none; }
+.term-keys button:active { background: var(--hover); }
+.term-keys [data-state="once"] { color: var(--accent); background: var(--accent-wash); }
+.term-keys [data-state="locked"] { color: var(--on-accent); background: var(--accent); }
+
+@media (max-width: 720px) {
+  .term-find { left: 8px; right: 8px; top: 8px; }
+  .term-find input { flex: 1; width: 0; font-size: 16px; }
+  .term-card footer .btn { flex: 1 1 auto; }
+  .term-card footer .grow { display: none; }
+  .term-card footer small { flex-basis: 100%; }
+  .term-card dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .term-card dd + dt { margin-top: 8px; }
+  .term-ended p { flex-basis: 100%; }
+  .term-ended .btn { flex: 1; }
+}

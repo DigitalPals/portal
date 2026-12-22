@@ -703,4 +703,24 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn decrypts_a_vault_key_encrypted_by_the_web_client() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../hub/contracts/portal-hub/v2/fixtures/vault-key-web.json"
+        ))
+        .unwrap();
+        let key: VaultKey = serde_json::from_value(fixture["key"].clone()).unwrap();
+        // The desktop uploads what it reads, so it must write the entry back unchanged.
+        assert_eq!(serde_json::to_value(&key).unwrap(), fixture["key"]);
+
+        let secret = SecretString::from(fixture["vault_secret"].as_str().unwrap());
+        let private_key = decrypt_private_key(&key, &secret).unwrap();
+        let metadata = private_key_metadata(private_key.expose_secret().as_bytes(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.public_key, Some(metadata.public_key));
+        assert_eq!(key.fingerprint, Some(metadata.fingerprint));
+        assert_eq!(key.algorithm, Some(metadata.algorithm));
+    }
 }

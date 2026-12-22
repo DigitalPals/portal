@@ -133,6 +133,26 @@ jobs:
         env:
           PORTAL_HUB_CONTRACT_DIR: ${{ github.workspace }}/hub/contracts/portal-hub/v2
 
+  web-client:
+    name: Web Client
+    runs-on: *linux-x64
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install packages
+        run: npm ci --prefix web
+
+      - name: Check types, run tests and build
+        run: npm run check --prefix web
+
+      - name: Audit packages that reach the browser
+        run: npm audit --omit=dev --prefix web
+
   hub-tests:
     name: Hub Runtime (${{ matrix.arch }})
     strategy:

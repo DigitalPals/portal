@@ -51,6 +51,23 @@
     },
     {
       "type": "object",
+      "required": ["type", "bytes"],
+      "properties": {
+        "type": { "const": "ack" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["ping", "pong"] }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
       "required": ["type", "host", "port", "fingerprint", "key_type"],
       "properties": {
         "type": { "const": "host_key_verification" },

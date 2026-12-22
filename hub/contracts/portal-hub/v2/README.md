@@ -14,11 +14,19 @@ Covered surfaces:
 - `GET /api/sessions`
 - `PATCH /api/sessions/{id}`
 - `DELETE /api/sessions/{id}`
-- `GET /api/sessions/terminal` WebSocket start and server control messages
+- `GET /api/sessions/terminal` WebSocket start and control messages, including
+  the optional flow control (`flow_control` in the start request, then `ack`) and
+  `ping`/`pong`
 - `GET /api/sync/v2`
 - `PUT /api/sync/v2`
 - `GET /api/sync/v2/events` SSE event payloads
 - Vault enrollment create/list/get/approve payloads
+
+Browser sign-in (`/api/web/session`), the raw session output
+(`GET /api/sessions/{id}/output`) and the web client's pages have no schema. Only
+the web client uses them, and it ships inside the same Hub. They are described in
+`hub/docs/api.md`. `capabilities.web_client` in `GET /api/info` tells whether a
+Hub contains the client.
 
 Compatibility rule of thumb:
 

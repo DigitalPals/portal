@@ -1,7 +1,8 @@
 # Contributing
 
 > Integrated checkout: this document preserves the standalone Hub guidance.
-> Build the integrated service from the Portal root with `cargo build -p portal-hub`.
+> Build the integrated service from the Portal root with `cargo build -p portal-hub`,
+> after `npm ci --prefix web && npm run build --prefix web` for the web client.
 > For managed Docker/Tailscale setup and current runtime behavior, see [the integrated runtime contract](docs/integrated-runtime.md).
 
 Portal Hub is pre-1.0. Keep changes conservative and operationally explicit.
