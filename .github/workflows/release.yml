@@ -73,6 +73,15 @@ jobs:
           build-args: PORTAL_VERSION=${{ needs.prepare.outputs.version }}
           provenance: mode=max
           sbom: true
+      # arm64 is compiled on amd64, so nothing has run it yet.
+      - name: Start both images
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            docker run --rm --pull always --platform "$platform" "$IMAGE" version | grep -x "portal $VERSION"
+          done
       - name: Attest published image
         uses: actions/attest-build-provenance@v4
         with:

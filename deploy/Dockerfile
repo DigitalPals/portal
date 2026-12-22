@@ -9,14 +9,24 @@ RUN npm ci --no-audit --no-fund
 COPY web ./
 RUN npm run build
 
-FROM rust:1.93.1-trixie AS build
+# Compiled on the machine's own platform for the other one: an emulated compiler takes hours.
+FROM --platform=$BUILDPLATFORM rust:1.93.1-trixie AS build
+ARG BUILDARCH TARGETARCH
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN case "$TARGETARCH" in \
+      amd64) cpu=x86_64; package=x86-64 ;; \
+      arm64) cpu=aarch64; package=aarch64 ;; \
+      *) echo "Portal has no image for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends "gcc-$package-linux-gnu" "libc6-dev-$TARGETARCH-cross" \
+      && rm -rf /var/lib/apt/lists/*; fi \
+    && rustup target add "$cpu-unknown-linux-gnu" \
+    && printf '[build]\ntarget = "%s-unknown-linux-gnu"\n[target.%s-unknown-linux-gnu]\nlinker = "%s-linux-gnu-gcc"\n' "$cpu" "$cpu" "$cpu" > "$CARGO_HOME/config.toml"
 COPY Cargo.toml Cargo.lock ./
 COPY server ./server
 COPY --from=web /build/web/dist ./web/dist
-RUN cargo build --locked --release -p portal
+RUN cargo build --locked --release -p portal && cp target/*-unknown-linux-gnu/release/portal /portal
 
 FROM debian:trixie-slim
 ARG PORTAL_VERSION=0.7.0
@@ -31,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd --gid 10001 portal \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/portal --no-create-home --shell /usr/sbin/nologin portal \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/portal /run/portal
-COPY --from=build /build/target/release/portal /usr/local/bin/portal
+COPY --from=build /portal /usr/local/bin/portal
 USER 10001:10001
 ENV PORTAL_STATE_DIR=/var/lib/portal \
     PORTAL_RUN_DIR=/run/portal \
