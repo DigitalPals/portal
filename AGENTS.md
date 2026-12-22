@@ -21,7 +21,7 @@ or compatibility decisions:
   recovery path (`portal-hub owner-setup --mode reset`).
 - The web client (`web/`) is Portal in a browser. The Hub serves it and it works only
   with Portal Hub. Read `web/README.md` before changing it.
-- Portal Android (`~/Code/portal-android`) is the Android Portal client and works
+- Portal Android (the repository `DigitalPals/portal-android`) is the Android Portal client and works
   only with Portal Hub.
 
 ## Development Environment
@@ -72,18 +72,15 @@ or compatibility decisions:
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
-  staged and unstaged edits, new files): quick tests here on The Dragon, heavy ones (VMs, Nix, databases, wide
-  changes) on The Beast by itself. `fast-test --dry-run` shows what it would run and why.
+  staged and unstaged edits, new files), and every step runs on this computer: Portal builds and tests locally, with
+  no remote builder. `fast-test --dry-run` shows what it would run and why.
 - Exit 0 passed, 1 failed, 2 couldn't run (say so; don't run the full suite here instead). When it fails, its output
   ends with the failing step's last lines; the whole log is in `.git/fast-test/`.
-- Don't run the full test suite and don't wait for GitHub CI. `fast-test --full` runs everything on The Beast, only
-  when someone asks for it.
+- Don't run the full test suite and don't wait for GitHub CI. There is no `fast-test --full` and no nightly run here.
 - A failing test runs once more before it counts as failing (fast-test does this itself). Never skip or weaken a test
   to make it pass.
-- Every night The Beast runs the full suite of `main`; failures are reported in the morning.
-- Here every step runs on this computer (Portal builds and tests locally, no remote builder) and there is no
-  `--full` or nightly run. The real-boundary and container scripts lease their own fixtures; `fast-test` runs one
-  only when that script or the Hub image changed, otherwise run them by hand.
+- The real-boundary and container scripts lease their own fixtures; `fast-test` runs one only when that script or the
+  Hub image changed, otherwise run them by hand.
 
 ## Human Testing Before Release
 
@@ -103,7 +100,7 @@ ecosystem, use this order to avoid long feedback loops:
   immediately and use Git over SSH plus public GitHub API polling where possible;
   note that private logs and workflow reruns may be unavailable until auth is
   fixed.
-- Inspect all relevant worktrees first: `~/Code/portal` and `~/Code/portal-android`.
+- Inspect all relevant worktrees first: `~/Code/portal` and, when it is checked out, `portal-android`.
   Commit only intentional files and leave generated
   state such as `.direnv/` alone.
 - Identify release triggers before pushing release changes:
@@ -116,7 +113,7 @@ ecosystem, use this order to avoid long feedback loops:
     with provenance in the same release. The workflow first runs the full Tests
     workflow on that commit and stops if it fails. There are no separate `hub-v*` releases.
   - Portal Android currently has CI but no GitHub release workflow in this repo.
-- Tests no longer run on every push. If a release is needed, bump versions
+- The full Tests don't run on a push. If a release is needed, bump versions
   first, run `fast-test`, push once, then tag: the release runs the full Tests.
 - For Portal release candidates, validate the release-only paths before pushing
   the release tag:

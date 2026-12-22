@@ -11,22 +11,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Portal is a Linux-first SSH and VNC client with GUI built in Rust using the Iced framework. It features terminal emulation (via alacritty_terminal) for remote and local shells, SFTP file browsing with dual-pane interface, VNC remote desktop with GPU-accelerated rendering, a built-in file viewer (code/images/PDF/markdown), host management with groups, an encrypted key vault, and optional Portal Hub integration (persistent proxied sessions + profile sync).
 
-The Portal ecosystem spans two repos: this one, which holds the desktop client, Portal Hub (`hub/`, the sync/proxy service, plus its deployment in `deploy/hub/`) and the web client that the Hub serves (`web/`, see `web/README.md`), and Portal Android (`~/Code/portal-android`). The former standalone Portal Hub repo is retired. Portal and Hub share one version and one release. See `AGENTS.md` for the cross-repo workflow, local builds, and the release preflight checklist.
+The Portal ecosystem spans two repos: this one, which holds the desktop client, Portal Hub (`hub/`, the sync/proxy service, plus its deployment in `deploy/hub/`) and the web client that the Hub serves (`web/`, see `web/README.md`), and Portal Android (the repository `DigitalPals/portal-android`). The former standalone Portal Hub repo is retired. Portal and Hub share one version and one release. See `AGENTS.md` for the cross-repo workflow, local builds, and the release preflight checklist.
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
-  staged and unstaged edits, new files): quick tests here on The Dragon, heavy ones (VMs, Nix, databases, wide
-  changes) on The Beast by itself. `fast-test --dry-run` shows what it would run and why.
+  staged and unstaged edits, new files), and every step runs on this computer: Portal builds and tests locally, with
+  no remote builder. `fast-test --dry-run` shows what it would run and why.
 - Exit 0 passed, 1 failed, 2 couldn't run (say so; don't run the full suite here instead). When it fails, its output
   ends with the failing step's last lines; the whole log is in `.git/fast-test/`.
-- Don't run the full test suite and don't wait for GitHub CI. `fast-test --full` runs everything on The Beast, only
-  when someone asks for it.
+- Don't run the full test suite and don't wait for GitHub CI. There is no `fast-test --full` and no nightly run here.
 - A failing test runs once more before it counts as failing (fast-test does this itself). Never skip or weaken a test
   to make it pass.
-- Every night The Beast runs the full suite of `main`; failures are reported in the morning.
-- Here every step runs on this computer (Portal builds and tests locally, no remote builder) and there is no
-  `--full` or nightly run. The real-boundary and container scripts lease their own fixtures; `fast-test` runs one
-  only when that script or the Hub image changed, otherwise run them by hand.
+- The real-boundary and container scripts lease their own fixtures; `fast-test` runs one only when that script or the
+  Hub image changed, otherwise run them by hand.
 
 ## Build Commands
 
@@ -223,7 +220,7 @@ The VNC widget uses a custom wgpu shader (`src/vnc/widget.rs`) with a `FrameBuff
 
 ## Release Process
 
-Releases are triggered by pushing a `v*` tag whose version matches `Cargo.toml` (there is no separate release branch). Follow the preflight checklist in `AGENTS.md` before tagging (fmt, audit, `./run.sh build` when deps changed, green CI on main). The Nix flake provides development tools only; NixOS distribution will use Flatpak in the future.
+Releases are triggered by pushing a `v*` tag whose version matches `Cargo.toml` (there is no separate release branch). Follow the preflight checklist in `AGENTS.md` before tagging (fmt, audit, `./run.sh build` when deps changed, `fast-test` passed). The Nix flake provides development tools only; NixOS distribution will use Flatpak in the future.
 
 1. **Update version** in `Cargo.toml` and `hub/Cargo.toml` (Portal and Hub share
    one version), `ARG HUB_VERSION` in `deploy/hub/Dockerfile` and `DEFAULT_IMAGE` in
@@ -239,7 +236,7 @@ Releases are triggered by pushing a `v*` tag whose version matches `Cargo.toml` 
    git push origin main
    ```
 
-3. **Create a release tag** (only after CI on main is green):
+3. **Create a release tag** (only after the preflight checklist; the release runs the full Tests on the tag before it builds):
    ```bash
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
