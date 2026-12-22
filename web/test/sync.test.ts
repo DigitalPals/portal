@@ -29,7 +29,7 @@ afterEach(() => { stop?.(); stop = undefined; dropUnsaved(); setSessionKey(""); 
 
 describe("saving", () => {
   it("shows an edit at once and sends the whole payload with unknown fields", async () => {
-    await start(new FakeServer([host(1, { vnc_port: 5901 } as never), host(2)]));
+    await start(new FakeServer([host(1, { color: "blue" } as never), host(2)]));
     const saved = outcome(rename(2, "new"));
     expect(hosts()[1]!.name).toBe("new");
     expect(unsaved()).toBe(1);
@@ -37,7 +37,7 @@ describe("saving", () => {
     expect(saved.value).toBe("saved");
     expect(unsaved()).toBe(0);
     expect(Object.keys(server.saves[0]!.body.services)).toEqual(["hosts"]);
-    expect(server.saves[0]!.body.services.hosts.payload).toEqual({ hosts: [{ ...host(1), vnc_port: 5901 }, { ...host(2), name: "new" }], groups: [] });
+    expect(server.saves[0]!.body.services.hosts.payload).toEqual({ hosts: [{ ...host(1), color: "blue" }, { ...host(2), name: "new" }], groups: [] });
     expect(server.reads).toHaveLength(0);
   });
 
@@ -60,12 +60,12 @@ describe("saving", () => {
   it("applies the edit again after a conflict", async () => {
     await start(new FakeServer([host(1), host(2)]));
     server.announce = false;
-    server.change("hosts", (draft) => { draft.hosts[0].name = "desktop"; });
+    server.change("hosts", (draft) => { draft.hosts[0].name = "elsewhere"; });
     const saved = outcome(rename(2, "web"));
     await settle(1000);
     expect(saved.value).toBe("saved");
-    expect(server.services.hosts.payload.hosts.map((item: any) => item.name)).toEqual(["desktop", "web"]);
-    expect(hosts().map((item) => item.name)).toEqual(["desktop", "web"]);
+    expect(server.services.hosts.payload.hosts.map((item: any) => item.name)).toEqual(["elsewhere", "web"]);
+    expect(hosts().map((item) => item.name)).toEqual(["elsewhere", "web"]);
   });
 
   it("gives up after a series of conflicts and shows the server's data again", async () => {
@@ -160,12 +160,12 @@ describe("losing the server", () => {
     server.announce = false;
     FakeStream.last.fail();
     expect(online()).toBe(true);
-    server.change("hosts", (draft) => { draft.hosts[0].name = "desktop"; });
+    server.change("hosts", (draft) => { draft.hosts[0].name = "elsewhere"; });
     await settle(2000);
     expect(FakeStream.open()).toHaveLength(1);
     server.tell();
     await settle();
-    expect(hosts()[0]!.name).toBe("desktop");
+    expect(hosts()[0]!.name).toBe("elsewhere");
   });
 
   it("asks the server why when the stream keeps failing", async () => {
@@ -271,12 +271,12 @@ describe("changes from other devices", () => {
     server.after = (method) => {
       if (method !== "PUT") return;
       server.after = () => undefined;
-      server.change("snippets", (draft) => { draft.snippets.push({ id: "s1", name: "from desktop" }); });
+      server.change("snippets", (draft) => { draft.snippets.push({ id: "s1", name: "from elsewhere" }); });
     };
     const saved = outcome(rename(1, "web"));
     await settle();
     expect(saved.value).toBe("saved");
-    expect(sync.services.snippets.payload.snippets[0]!.name).toBe("from desktop");
+    expect(sync.services.snippets.payload.snippets[0]!.name).toBe("from elsewhere");
   });
 
   it("does not miss one that is announced during a read, and does not loop", async () => {
@@ -317,12 +317,12 @@ describe("changes from other devices", () => {
   it("keeps the identity of hosts that did not change", async () => {
     await start(new FakeServer([host(1), host(2), host(3)]));
     const [, second, third] = hosts().map((item) => unwrap(item));
-    const forwards = unwrap(hosts()[2]!.port_forwards);
+    const tags = unwrap(hosts()[2]!.tags);
     server.change("hosts", (draft) => { draft.hosts.splice(0, 1); draft.hosts[0].name = "x"; });
     await settle();
     expect(unwrap(hosts()[0])).toBe(second);
     expect(unwrap(hosts()[1])).toBe(third);
-    expect(unwrap(hosts()[1]!.port_forwards)).toBe(forwards);
+    expect(unwrap(hosts()[1]!.tags)).toBe(tags);
   });
 });
 

@@ -5,8 +5,8 @@
 //   MOCK=many        long lists and long names; MOCK_HOSTS=500 for even more
 //   MOCK=signed-out  starts at the sign-in screen. Any passkey for localhost will do, for example
 //                    one of a virtual authenticator (DevTools, More tools, WebAuthn)
-// Vault: the first sign-in with a passkey opens it. The keys in it are locked by the old desktop app;
-// vault-key-desktop.json in server/contracts/ belongs to "john@laptop". Change the vault with
+// Vault: the first sign-in with a passkey opens it. The keys in it are locked, as after a passkey reset;
+// vault-key.json in server/contracts/ belongs to "john@laptop". Change the vault with
 //   curl -X POST "http://127.0.0.1:8787/mock/vault?keys=0"
 // ?keys=0 empties it, ?keys=9 makes it hold nine keys and ?damaged adds a key that never opens.
 import { createServer } from "node:http";
@@ -19,29 +19,30 @@ const mode = process.env.MOCK ?? "";
 const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
-const group = (n, name) => ({ id: uuid(100 + n), name, collapsed: false, created_at: ago(90000) });
-const host = (n, name, hostname, os, extra = {}) => ({
-  id: uuid(n), name, hostname, port: 22, username: "john", protocol: "ssh", auth: { type: "public_key", key_path: null, vault_key_id: uuid(301) },
-  agent_forwarding: false, port_forwards: [], tags: [], created_at: ago(90000), updated_at: ago(5000), ...(os ? { detected_os: os } : {}), ...extra,
-});
+const group = (n, name) => ({ id: uuid(100 + n), name, created_at: ago(90000) });
+/** What each host says it runs, once somebody connects. */
+const systems = new Map();
+const host = (n, name, hostname, os, extra = {}) => {
+  systems.set(hostname, os);
+  return { id: uuid(n), name, hostname, port: 22, username: "john", auth: { type: "public_key", vault_key_id: uuid(301) }, tags: [], created_at: ago(90000), updated_at: ago(5000), ...extra };
+};
 const empty = mode === "empty";
 const groups = [group(1, "Production"), group(2, "Homelab"), group(3, "Monitoring")];
 const hosts = empty ? [] : [
-  host(1, "web-1", "web-1.example.net", "debian", { group_id: uuid(101), tags: ["nginx"], last_connected: ago(12) }),
-  host(2, "web-2", "web-2.example.net", "debian", { group_id: uuid(101), tags: ["nginx"], last_connected: ago(300) }),
-  host(3, "postgres-primary", "db-1.example.net", "ubuntu", { group_id: uuid(101), username: "postgres", tags: ["database"], last_connected: ago(2000) }),
-  host(4, "build", "10.0.0.12", "nixos", { group_id: uuid(102), port: 2222, last_connected: ago(60) }),
+  host(1, "web-1", "web-1.example.net", "debian", { group_id: uuid(101), tags: ["nginx"] }),
+  host(2, "web-2", "web-2.example.net", "debian", { group_id: uuid(101), tags: ["nginx"] }),
+  host(3, "postgres-primary", "db-1.example.net", "ubuntu", { group_id: uuid(101), username: "postgres", tags: ["database"] }),
+  host(4, "build", "10.0.0.12", "nixos", { group_id: uuid(102), port: 2222 }),
   host(5, "nas", "nas.home.arpa", "freebsd", { group_id: uuid(102), username: "admin", auth: { type: "password" } }),
   host(6, "Home Assistant", "ha.home.arpa", "alpine", { group_id: uuid(102), username: "root" }),
-  host(7, "Living room Mac", "mac-mini.home.arpa", "macos", { group_id: uuid(102), protocol: "vnc", vnc_port: 5900 }),
   host(8, "ping-finland", "fi.ping.example.net", "fedora", { group_id: uuid(103) }),
-  host(9, "ping-germany", "de.ping.example.net", "arch", { group_id: uuid(103), jump_host_id: uuid(1) }),
+  host(9, "ping-germany", "de.ping.example.net", "arch", { group_id: uuid(103) }),
   host(10, "scratch vm", "192.168.1.77", undefined, { username: "", auth: { type: "agent" } }),
   host(11, "a-very-long-host-name-that-needs-truncation.internal", "a-very-long-host-name-that-needs-truncation.internal.example.net", "rocky"),
 ];
 const snippet = (n, name, command, extra = {}) => ({ id: uuid(200 + n), name, command, tags: [], host_ids: [], created_at: ago(9000), updated_at: ago(900), ...extra });
-// Encrypted by the old desktop app, so decrypting works here too.
-const vaultFixture = JSON.parse(readFileSync(new URL("../../server/contracts/v2/fixtures/vault-key-desktop.json", import.meta.url), "utf8"));
+// A real key, so decrypting works here too.
+const vaultFixture = JSON.parse(readFileSync(new URL("../../server/contracts/v2/fixtures/vault-key.json", import.meta.url), "utf8"));
 const encryption = vaultFixture.key.encryption;
 /** Encrypt, with any vault secret. */
 async function seal(text, secret) {
@@ -68,7 +69,6 @@ const services = {
     { ...key(1, "john@laptop", vaultFixture.key.algorithm, vaultFixture.key.fingerprint), encryption, created_at: ago(70000) },
     key(2, "deploy key", "ssh-rsa", "SHA256:Jq8r0vXk5sLqQeWcVbNmAs9dGhMTz3o2Yw1Zy7n2m6c"),
   ] }),
-  settings: service({ theme: "portal-default", terminal_font_size: 14, terminal_scroll_speed: 2, portal_hub: { default_vault_key_id: uuid(301) } }),
 };
 
 const PROMPT = "\x1b[1;32mjohn@demo\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
@@ -251,7 +251,7 @@ function fakeShell(ws) {
     ws.send(Buffer.from("\x1b[H\x1b[J")); // dtach clears the screen when a client attaches
     if (HOSTS[start.target_host]?.denied) { out(`${start.target_user}@${start.target_host}: Permission denied (publickey,password).\r\n`); return end(); }
     if (!known) { out(`Welcome to the mock server (${start.cols}x${start.rows}).\r\n\r\n`); prompt(); }
-    if (start.detect_os) setTimeout(() => say({ type: "os_detected", uname: "Linux", os_release: 'ID=ubuntu\nNAME="Ubuntu"' }), 300);
+    if (start.detect_os) setTimeout(() => say({ type: "os_detected", uname: "Linux", os_release: `ID=${systems.get(start.target_host) ?? "ubuntu"}` }), 300);
   };
   let pending;
   ws.on("message", (data, binary) => {

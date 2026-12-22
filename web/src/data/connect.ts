@@ -21,7 +21,7 @@ export function setDefaultKey(id: string | undefined): void {
 export function defaultKeyId(): string | undefined {
   const keys = vaultKeys();
   const has = (id: string | null | undefined) => vaultKey(id ?? undefined)?.id;
-  return has(chosenKey()) ?? has(sync.services.settings.payload.portal_hub?.default_vault_key_id) ?? (keys.length === 1 ? keys[0]!.id : undefined);
+  return has(chosenKey()) ?? (keys.length === 1 ? keys[0]!.id : undefined);
 }
 
 /**
@@ -33,7 +33,7 @@ export function defaultKeyId(): string | undefined {
  */
 export function keyFor(host?: Host): { id?: string; required: boolean } {
   const auth = host?.auth;
-  if (auth?.type === "password" || auth?.type === "keyboard_interactive") return { required: false };
+  if (auth?.type === "password") return { required: false };
   const own = auth?.type === "public_key" ? auth.vault_key_id : undefined;
   const id = vaultKey(own ?? undefined)?.id ?? defaultKeyId();
   return { id, required: auth?.type === "public_key" && id !== undefined };
@@ -55,10 +55,6 @@ async function open(name: string, target: Target, host: Host | undefined, run: s
 
 /** Start a new session on a saved host, optionally typing a command once it is up. */
 export function connect(host: Host, run?: string): void {
-  if (host.protocol === "vnc") {
-    toast("Portal can't open remote desktops.", { kind: "info" });
-    return;
-  }
   if (!host.username.trim()) {
     openOverlay({ kind: "host", host, focus: "username" });
     return;
@@ -69,7 +65,7 @@ export function connect(host: Host, run?: string): void {
 /** Run one command on several hosts, each in its own tab. */
 export function connectAll(all: Host[], run: string): void {
   if (all.length === 1) return connect(all[0]!, run);
-  const hosts = all.filter((host) => host.protocol === "ssh" && host.username.trim());
+  const hosts = all.filter((host) => host.username.trim());
   if (hosts.length < all.length) toast(`Skipped ${all.filter((host) => !hosts.includes(host)).map((host) => host.name).join(", ")}: no username.`, { kind: "error" });
   for (const host of hosts) void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run);
 }
@@ -141,8 +137,8 @@ export function splitAddress(input: string): Address | undefined {
 /** Connect without saving a host. Uses the saved host when the address matches one. */
 export function quickConnect({ hostname, port, username }: Target): void {
   const target = { hostname, port, username };
-  const saved = sync.services.hosts.payload.hosts.find((host) => host.protocol === "ssh"
-    && host.hostname.toLowerCase() === target.hostname.toLowerCase() && host.port === target.port && host.username === target.username);
+  const saved = sync.services.hosts.payload.hosts.find((host) =>
+    host.hostname.toLowerCase() === target.hostname.toLowerCase() && host.port === target.port && host.username === target.username);
   if (saved) connect(saved);
   else void open(address(target), target, undefined, undefined);
 }

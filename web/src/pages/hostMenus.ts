@@ -13,11 +13,10 @@ import { toast } from "../ui/toast";
 import { change, view } from "./Hosts";
 
 export function hostMenu(host: Host, running: Session[]): MenuItem[] {
-  const ssh = host.protocol === "ssh";
   return [
-    { label: "Connect", icon: "terminal", disabled: !ssh, onSelect: () => connect(host) },
+    { label: "Connect", icon: "terminal", onSelect: () => connect(host) },
     ...running.slice(0, 4).map((session): MenuItem => ({ label: `Go to ${session.display_name ?? `session from ${ago(session.created_at, clock())}`}`, icon: "stack", onSelect: () => openSession(session) })),
-    ...(ssh && sync.services.snippets.payload.snippets.length ? [{ label: "Connect and run…", icon: "code" as const, onSelect: () => openOverlay({ kind: "palette", scope: { ask: "snippet", host } }) }] : []),
+    ...(sync.services.snippets.payload.snippets.length ? [{ label: "Connect and run…", icon: "code" as const, onSelect: () => openOverlay({ kind: "palette", scope: { ask: "snippet", host } }) }] : []),
     "separator",
     { label: "Edit", icon: "pencil", onSelect: () => openOverlay({ kind: "host", host }) },
     { label: "Duplicate", icon: "copy", onSelect: () => report(duplicateHost(host.id).then((copy) => openOverlay({ kind: "host", host: copy }))) },

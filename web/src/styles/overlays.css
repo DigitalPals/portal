@@ -41,8 +41,6 @@
 .new-group { position: relative; }
 .new-group > .input { padding-right: 34px; }
 .new-group > .icon-btn { position: absolute; right: 6px; top: calc(50% - 11px); }
-.kept { display: flex; gap: 8px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
-.kept > .icon { margin-top: 2px; }
 
 .notes { min-height: 60px !important; }
 

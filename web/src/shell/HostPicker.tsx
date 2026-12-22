@@ -7,8 +7,7 @@ import { byName } from "../lib/text";
 import { address } from "../lib/util";
 import { Icon, OsTile, SearchField } from "../ui";
 
-/** Hosts a command can run on. */
-export const sshHosts = (): Host[] => sync.services.hosts.payload.hosts.filter((host) => host.protocol === "ssh").sort(byName);
+export const hostsByName = (): Host[] => sync.services.hosts.payload.hosts.toSorted(byName);
 
 /**
  * Choose any number of hosts. One tab stop, so it stays usable with a hundred of
@@ -21,7 +20,7 @@ export function HostPicker(props: { selected: string[]; onChange: (ids: string[]
   let list!: HTMLDivElement;
   // Hosts that were chosen at the start come first. Ticking one does not move it.
   const first = new Set(untrack(() => props.selected));
-  const hosts = createMemo(() => sshHosts().sort((a, b) => Number(first.has(b.id)) - Number(first.has(a.id))));
+  const hosts = createMemo(() => hostsByName().sort((a, b) => Number(first.has(b.id)) - Number(first.has(a.id))));
   const shown = createMemo(() => hosts().filter((host) => matches(query(), host.name, host.hostname, host.username, ...host.tags)));
   const chosen = createMemo(() => new Set(props.selected));
   const count = () => hosts().filter((host) => chosen().has(host.id)).length;

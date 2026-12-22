@@ -279,12 +279,13 @@ fn web_never_creates_an_owner_and_sees_cli_changes_without_restart() {
 }
 
 #[test]
-fn data_of_portal_hub_moves_along_without_the_logins_of_the_old_apps() {
+fn data_of_portal_hub_moves_along_without_what_only_the_old_apps_used() {
     let mut fixture = Fixture::new();
     fixture.seed_owner();
     let db = fixture.db();
     db.execute_batch(
         r#"
+        PRAGMA user_version = 0;
         CREATE TABLE access_tokens (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
         INSERT INTO access_tokens VALUES ('hash', 'owner-id', '2999-01-01T00:00:00Z', '');
         CREATE TABLE vault_enrollments (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_name TEXT NOT NULL);
@@ -317,6 +318,9 @@ fn data_of_portal_hub_moves_along_without_the_logins_of_the_old_apps() {
         )
         .unwrap();
     assert_eq!(tables, "");
+    let settings = "SELECT COUNT(*) FROM sync_services WHERE service = 'settings'";
+    let settings: i64 = db.query_row(settings, [], |row| row.get(0)).unwrap();
+    assert_eq!(settings, 0);
     for (service, revision, payload, tombstones) in [
         (
             "hosts",
@@ -324,7 +328,6 @@ fn data_of_portal_hub_moves_along_without_the_logins_of_the_old_apps() {
             r#"{"hosts": ["newer"], "groups": []}"#,
             r#"["gone"]"#,
         ),
-        ("settings", "old", r#"{"theme": "nord"}"#, "[]"),
         ("snippets", "old", r#"{"snippets": ["kept"]}"#, "[]"),
         ("vault", "old", r#"{"keys": ["key"]}"#, "[]"),
     ] {

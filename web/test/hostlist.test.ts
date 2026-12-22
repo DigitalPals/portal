@@ -3,11 +3,10 @@ import type { Host, HostGroup } from "../src/api/types";
 import { bestHost, filterHosts, indexHosts, sections, step, type Section } from "../src/lib/hostlist";
 
 const host = (name: string, extra: Partial<Host> = {}): Host => ({
-  id: name, name, hostname: `${name}.example.net`, port: 22, username: "john", protocol: "ssh", auth: { type: "agent" },
-  agent_forwarding: false, port_forwards: [], tags: [], created_at: "", updated_at: "", ...extra,
+  id: name, name, hostname: `${name}.example.net`, port: 22, username: "john", auth: { type: "agent" }, tags: [], created_at: "", updated_at: "", ...extra,
 });
-const group = (id: string, parent_id?: string): HostGroup => ({ id, name: id, collapsed: false, created_at: "", ...(parent_id ? { parent_id } : {}) });
-const used = (item: Host) => item.last_connected;
+const group = (id: string, parent_id?: string): HostGroup => ({ id, name: id, created_at: "", ...(parent_id ? { parent_id } : {}) });
+const used = (item: Host) => ({ "web-2": "2026-01-01T00:00:00Z", db: "2026-02-01T00:00:00Z" })[item.id];
 const outline = (list: Section[]) => list.map((item) => [[...item.parents.map((parent) => parent.id), item.id].join("/"), item.hosts.map((one) => one.id).join(), item.total]);
 
 describe("sections", () => {
@@ -25,7 +24,7 @@ describe("sections", () => {
   });
 
   it("sorts by name with numbers in order, or by last use", () => {
-    const hosts = [host("web-10"), host("web-2", { last_connected: "2026-01-01T00:00:00Z" }), host("Web-1"), host("db", { last_connected: "2026-02-01T00:00:00Z" })];
+    const hosts = [host("web-10"), host("web-2"), host("Web-1"), host("db")];
     expect(sections(hosts, [], "name", used)[0]!.hosts.map((item) => item.id)).toEqual(["db", "Web-1", "web-2", "web-10"]);
     expect(sections(hosts, [], "recent", used)[0]!.hosts.map((item) => item.id)).toEqual(["db", "web-2", "Web-1", "web-10"]);
   });
@@ -33,10 +32,10 @@ describe("sections", () => {
 
 describe("filterHosts", () => {
   const all = sections([
-    host("web-1", { group_id: "Production", tags: ["nginx"] }), host("web-2", { last_connected: "2026-01-01T00:00:00Z" }),
-    host("nas", { username: "admin", port: 2222, detected_os: "freebsd" }), host("cobweb"),
+    host("web-1", { group_id: "Production", tags: ["nginx"] }), host("web-2"),
+    host("nas", { username: "admin", port: 2222 }), host("cobweb"),
   ], [group("Production")], "name", used);
-  const index = indexHosts(all, (item) => item.detected_os && "FreeBSD");
+  const index = indexHosts(all, (item) => (item.id === "nas" ? "FreeBSD" : undefined));
   const find = (query: string) => [...(filterHosts(query, index) ?? []).keys()].sort();
 
   it("looks at name, address, user, port, tag, group and system", () => {

@@ -174,7 +174,6 @@ struct VersionResponse {
     version: &'static str,
     api_version: u16,
     metadata_schema_version: u16,
-    min_portal_api_version: u16,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -949,7 +948,6 @@ fn version(json: bool) -> Result<()> {
         version: env!("CARGO_PKG_VERSION"),
         api_version: API_VERSION,
         metadata_schema_version: METADATA_SCHEMA_VERSION,
-        min_portal_api_version: 1,
     };
 
     if json {

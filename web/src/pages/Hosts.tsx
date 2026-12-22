@@ -61,7 +61,7 @@ export function Hosts(): JSX.Element {
     }
     return found;
   });
-  const runningOn = (host: Host) => (host.protocol === "ssh" ? running().get(endpoint(host.hostname, host.port, host.username)) : undefined) ?? [];
+  const runningOn = (host: Host) => running().get(endpoint(host.hostname, host.port, host.username)) ?? [];
 
   // One tab stop for the whole grid: the card used last, or the first one.
   const lists = createMemo(() => all().filter(open).map((section) => section.ids.filter(shown)));
@@ -136,9 +136,8 @@ export function Hosts(): JSX.Element {
 
   const hostCard = (host: Host): JSX.Element => {
     const sessions = createMemo(() => runningOn(host).length);
-    const ssh = host.protocol === "ssh";
     return (
-      <div class="host-card" role="listitem" data-host={host.id} data-best={isBest(host.id) ? "" : undefined} data-closed={ssh ? undefined : ""} hidden={!shown(host.id)}
+      <div class="host-card" role="listitem" data-host={host.id} data-best={isBest(host.id) ? "" : undefined} hidden={!shown(host.id)}
         onContextMenu={(event) => openHostMenu(event, host)} onFocusIn={() => setCurrent(host.id)}>
         <button type="button" class="host-main" tabindex={isStop(host.id) ? 0 : -1} onClick={() => connect(host)}>
           <span class="host-tile"><OsTile os={hostOs(host)} /><Show when={sessions()}>{(count) => <span class="dot" data-tone="ok" role="img" aria-label={`${plural(count(), "session")} running`} title={`${plural(count(), "session")} running`} />}</Show></span>
@@ -149,9 +148,7 @@ export function Hosts(): JSX.Element {
             </Show>
           </span>
           <span class="host-line">
-            <span class="mono truncate">{ssh ? address(host) : host.hostname}</span>
-            <Show when={!ssh}><span class="badge" title="Portal can't open remote desktops.">Not supported</span></Show>
-            <Show when={ssh && host.jump_host_id}><span class="badge" data-tone="warn" title="Portal connects to this host directly, without its jump host.">Skips jump host</span></Show>
+            <span class="mono truncate">{address(host)}</span>
           </span>
           <Show when={isBest(host.id)}><Kbd keys="↵" /></Show>
         </button>

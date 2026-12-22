@@ -148,11 +148,6 @@ fn sync_v2_contracts_cover_get_put_and_events() {
                     "payload": { "hosts": [], "groups": [] },
                     "tombstones": []
                 },
-                "settings": {
-                    "revision": "rev-settings",
-                    "payload": {},
-                    "tombstones": []
-                },
                 "snippets": {
                     "revision": "rev-snippets",
                     "payload": { "snippets": [] },
@@ -160,7 +155,7 @@ fn sync_v2_contracts_cover_get_put_and_events() {
                 },
                 "vault": {
                     "revision": "rev-vault",
-                    "payload": { "keys": [], "secrets": [] },
+                    "payload": { "keys": [] },
                     "tombstones": []
                 }
             }

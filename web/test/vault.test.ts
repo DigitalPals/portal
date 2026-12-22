@@ -42,8 +42,8 @@ const { ClosedKey } = await import("../src/vault/client");
 const { decrypt, encrypt } = await import("../src/vault/cipher");
 const { secretId, seal } = await import("../src/vault/passkey");
 const { startSync, sync } = await import("../src/data/sync");
-const desktop = JSON.parse(readFileSync(new URL("../../server/contracts/v2/fixtures/vault-key-desktop.json", import.meta.url), "utf8"));
-const keyFile = new TextDecoder().decode(await decrypt(desktop.key.encryption, utf8(desktop.vault_secret)));
+const locked = JSON.parse(readFileSync(new URL("../../server/contracts/v2/fixtures/vault-key.json", import.meta.url), "utf8"));
+const keyFile = new TextDecoder().decode(await decrypt(locked.key.encryption, utf8(locked.vault_secret)));
 const pem = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----";
 
 let server: FakeServer;
@@ -79,12 +79,11 @@ beforeEach(() => {
   laptop = new FakePasskey("bGFwdG9w");
   Object.assign(wallet, { passkeys: [phone], asked: [], wait: undefined });
   copies = new Map([[phone.id, undefined]]);
-  server = new FakeServer([host(1, { auth: { type: "public_key", key_path: null, vault_key_id: desktop.key.id } }), host(2)]);
+  server = new FakeServer([host(1, { auth: { type: "public_key", vault_key_id: locked.key.id } }), host(2)]);
   server.other = (method, path, body) => {
     const passkey = /^\/api\/vault\/passkeys(?:\/(.+))?$/.exec(path);
     if (passkey && method === "DELETE") {
-      const { keys, secrets = [] } = server.services.vault.payload;
-      if (keys.length || secrets.length) return json({ error: "the vault is not empty" }, 409);
+      if (server.services.vault.payload.keys.length) return json({ error: "the vault is not empty" }, 409);
       for (const id of copies.keys()) copies.set(id, undefined);
       return new Response(null, { status: 204 });
     }
@@ -369,9 +368,10 @@ describe("a passkey that does not open the vault", () => {
   });
 });
 
-describe("a key that the old desktop app locked", () => {
+/** Encrypted with another secret, like every key that was there before a passkey reset. */
+describe("a key that the passkey does not open", () => {
   beforeEach(async () => {
-    server.services.vault.payload.keys.push(structuredClone(desktop.key));
+    server.services.vault.payload.keys.push(structuredClone(locked.key));
     await signIn(phone);
   });
 
@@ -381,78 +381,71 @@ describe("a key that the old desktop app locked", () => {
     expect(sync.services.vault.payload.keys.map(vault.isClosed)).toEqual([true, false]);
     await vault.findClosedKeys();
     expect(checks).toBe(2);
-    await expect(vault.privateKey(desktop.key.id)).rejects.toBeInstanceOf(ClosedKey);
-    await expect(vault.privateKey(desktop.key.id)).rejects.toThrow(/added in the old desktop app/);
+    await expect(vault.privateKey(locked.key.id)).rejects.toBeInstanceOf(ClosedKey);
+    await expect(vault.privateKey(locked.key.id)).rejects.toThrow(/added before a passkey reset/);
     // The next sign-in can have another secret.
     signOut();
-    expect(vault.isClosed(desktop.key)).toBe(false);
+    expect(vault.isClosed(locked.key)).toBe(false);
   });
 
-  it("opens with the passkey once its key file was chosen, and the old entry stays", async () => {
+  it("opens with the passkey once its key file was chosen, and hosts go on using it", async () => {
     await vault.findClosedKeys();
-    await vault.reopenVaultKey(desktop.key, keyFile);
-    const [first, second] = server.services.vault.payload.keys;
-    expect(first).toEqual(desktop.key);
-    expect(second).toMatchObject({ name: `${desktop.key.name} (browser)`, fingerprint: desktop.key.fingerprint, public_key: desktop.key.public_key, algorithm: desktop.key.algorithm });
-    // Hosts name the first entry.
-    expect(await vault.privateKey(desktop.key.id)).toBe(keyFile);
-    expect(await vault.privateKey(second.id)).toBe(keyFile);
-    // People see one key.
-    expect(vault.vaultKeys().map((key) => key.id)).toEqual([desktop.key.id]);
+    await vault.reopenVaultKey(locked.key, keyFile);
+    const [key, ...more] = server.services.vault.payload.keys;
+    expect(more).toEqual([]);
+    expect(key).toEqual({ ...locked.key, encryption: key.encryption, updated_at: key.updated_at });
+    expect(key.encryption).not.toEqual(locked.key.encryption);
+    expect(await vault.privateKey(locked.key.id)).toBe(keyFile);
     expect(vault.isClosed(vault.vaultKeys()[0]!)).toBe(false);
-    for (const id of [first.id, second.id]) expect(vault.hostsUsingKey(id).map((item) => item.name)).toEqual(["host-1"]);
+    expect(vault.hostsUsingKey(locked.key.id).map((item) => item.name)).toEqual(["host-1"]);
     // Again changes nothing.
-    await vault.reopenVaultKey(desktop.key, keyFile);
-    expect(server.services.vault.payload.keys).toHaveLength(2);
-    await vault.deleteVaultKey(first.id);
-    expect(server.services.vault.payload.keys).toHaveLength(0);
+    await vault.reopenVaultKey(locked.key, keyFile);
+    expect(server.services.vault.payload.keys).toEqual([key]);
   });
 
   it("does not take another key or a file that names no key", async () => {
-    await expect(vault.reopenVaultKey({ ...desktop.key, fingerprint: "SHA256:other" }, keyFile)).rejects.toThrow("This is another key.");
-    await expect(vault.reopenVaultKey(desktop.key, pem)).rejects.toThrow(/older format/);
-    expect(server.services.vault.payload.keys).toEqual([desktop.key]);
+    await expect(vault.reopenVaultKey({ ...locked.key, fingerprint: "SHA256:other" }, keyFile)).rejects.toThrow("This is another key.");
+    await expect(vault.reopenVaultKey(locked.key, pem)).rejects.toThrow(/older format/);
+    expect(server.services.vault.payload.keys).toEqual([locked.key]);
   });
 
-  it("gets the fingerprint that the old desktop app left out, and nothing else changes in its entry", async () => {
-    const { fingerprint, public_key, algorithm, ...bare } = desktop.key;
+  it("gets the fingerprint that was missing", async () => {
+    const { fingerprint, public_key, algorithm, ...bare } = locked.key;
     server.change("vault", (draft) => { draft.keys = [bare]; });
     await until(() => !sync.services.vault.payload.keys[0]!.fingerprint);
     await vault.reopenVaultKey(bare, keyFile);
     const [first] = server.services.vault.payload.keys;
-    expect(first).toEqual({ ...desktop.key, updated_at: first.updated_at });
-    expect(vault.vaultKeys()).toHaveLength(1);
+    expect(first).toMatchObject({ id: locked.key.id, fingerprint, public_key, algorithm });
     expect(await vault.privateKey(bare.id)).toBe(keyFile);
   });
 
   it("is not mixed up with another key in the vault that has no fingerprint", async () => {
-    const other = { ...desktop.key, id: "other", name: "office", fingerprint: undefined, public_key: undefined };
+    const other = { ...locked.key, id: "other", name: "office", fingerprint: undefined, public_key: undefined };
     server.change("vault", (draft) => { draft.keys.push(other); });
     await until(() => sync.services.vault.payload.keys.length === 2);
-    await expect(vault.reopenVaultKey(other, keyFile)).rejects.toThrow(`This is the file of ${desktop.key.name}, which is in the vault too. Choose the file of office.`);
+    await expect(vault.reopenVaultKey(other, keyFile)).rejects.toThrow(`This is the file of ${locked.key.name}, which is in the vault too. Choose the file of office.`);
     expect(server.services.vault.payload.keys).toHaveLength(2);
     expect(vault.vaultKeys()).toHaveLength(2);
   });
 
-  it("opens by what the key is, not by what an entry says", async () => {
-    await vault.reopenVaultKey(desktop.key, keyFile);
-    // Someone with a stolen login gives another key of the owner the same fingerprint.
-    server.change("vault", (draft) => { draft.keys = [{ ...draft.keys[1], id: "a", fingerprint: "SHA256:x" }, { ...draft.keys[0], id: "b", fingerprint: "SHA256:x" }]; });
-    await until(() => sync.services.vault.payload.keys[0]!.id === "a");
-    const error = await vault.privateKey("a").catch((error) => error);
-    expect(String(error)).toMatch(/not the key that the vault says|can't open this key/);
+  it("is used for what it is, not for what the vault says", async () => {
+    await vault.reopenVaultKey(locked.key, keyFile);
+    // Someone with a stolen login passes one key of the owner off as another.
+    server.change("vault", (draft) => { draft.keys[0].fingerprint = "SHA256:x"; });
+    await until(() => sync.services.vault.payload.keys[0]!.fingerprint === "SHA256:x");
+    await expect(vault.privateKey(locked.key.id)).rejects.toThrow(/not the key that the vault says/);
   });
 
   it("is not added a second time", async () => {
     await vault.addVaultKey("the same key", keyFile);
-    expect(vault.vaultKeys().map((key) => key.name)).toEqual([desktop.key.name]);
-    expect(await vault.privateKey(desktop.key.id)).toBe(keyFile);
-    await expect(vault.addVaultKey("once more", keyFile)).rejects.toThrow(`already in the vault as ${desktop.key.name}`);
-    expect(server.services.vault.payload.keys).toHaveLength(2);
+    expect(vault.vaultKeys().map((key) => key.name)).toEqual([locked.key.name]);
+    expect(await vault.privateKey(locked.key.id)).toBe(keyFile);
+    await expect(vault.addVaultKey("once more", keyFile)).rejects.toThrow(`already in the vault as ${locked.key.name}`);
+    expect(server.services.vault.payload.keys).toHaveLength(1);
   });
 
   it("is not mixed up with a damaged one", async () => {
-    server.change("vault", (draft) => { draft.keys.push({ ...structuredClone(desktop.key), id: "damaged", fingerprint: "SHA256:damaged", encryption: undefined }); });
+    server.change("vault", (draft) => { draft.keys.push({ ...structuredClone(locked.key), id: "damaged", fingerprint: "SHA256:damaged", encryption: undefined }); });
     await until(() => sync.services.vault.payload.keys.length === 2);
     const error = await vault.privateKey("damaged").catch((error) => error);
     expect(error).not.toBeInstanceOf(ClosedKey);
@@ -461,15 +454,14 @@ describe("a key that the old desktop app locked", () => {
 });
 
 describe("a new vault", () => {
-  const tv = { id: "tv", name: "tv", kind: "vnc_password" };
-  beforeEach(() => { server.services.vault.payload = { keys: [structuredClone(desktop.key)], secrets: [tv] }; });
+  beforeEach(() => { server.services.vault.payload = { keys: [structuredClone(locked.key)] }; });
 
   it("removes everything and gets a new secret, without a question", async () => {
     await signIn(phone);
     await vault.addVaultKey("work", pem);
     const before = copies.get(phone.id)!;
     await vault.startNewVault();
-    expect(server.services.vault.payload).toEqual({ keys: [], secrets: [] });
+    expect(server.services.vault.payload).toEqual({ keys: [] });
     expect(vault.vaultAccess()).toBe("unlocked");
     expect(copies.get(phone.id)!.secret_id).not.toBe(before.secret_id);
     expect(secrets[0]!.every((byte) => byte === 0)).toBe(true);
@@ -506,7 +498,7 @@ describe("a new vault", () => {
   it("does not take what another device adds at that moment", async () => {
     await signIn(phone);
     const before = copies.get(phone.id);
-    const late = { ...structuredClone(desktop.key), id: "late", name: "late", fingerprint: "SHA256:late" };
+    const late = { ...structuredClone(locked.key), id: "late", name: "late", fingerprint: "SHA256:late" };
     let added = false;
     server.before = (method, path) => { if (method === "PUT" && path === "/api/sync/v2" && !added) { added = true; server.change("vault", (draft) => { draft.keys.push(late); }); } return undefined; };
     await expect(vault.startNewVault()).rejects.toThrow(/not empty/);
@@ -527,7 +519,7 @@ describe("a new vault", () => {
 
 describe("keys", () => {
   it("adds, renames and deletes", async () => {
-    server.services.vault.payload.keys.push({ ...structuredClone(desktop.key), encryption: await encrypt(utf8(pem), utf8("x")) });
+    server.services.vault.payload.keys.push({ ...structuredClone(locked.key), encryption: await encrypt(utf8(pem), utf8("x")) });
     await signIn(phone);
     await expect(vault.addVaultKey(" ", pem)).rejects.toThrow("Enter a name.");
     await vault.addVaultKey(" work ", pem);

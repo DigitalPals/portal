@@ -75,7 +75,7 @@ export function openTab(tab: Omit<Tab, "status">): void {
 export const sessionTarget = (session: Session): Target => ({ hostname: session.target_host, port: session.target_port, username: session.target_user });
 /** The saved host with the same address as the session, when there is one. */
 export const sessionHost = (session: Session): Host | undefined => sync.services.hosts.payload.hosts.find((host) =>
-  host.protocol === "ssh" && host.hostname === session.target_host && host.port === session.target_port && host.username === session.target_user);
+  host.hostname === session.target_host && host.port === session.target_port && host.username === session.target_user);
 /** Close the tab and leave the session running on the server. */
 export function closeTab(id: string): void {
   const at = tabs.findIndex((tab) => tab.id === id);

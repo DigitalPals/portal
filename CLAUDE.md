@@ -55,6 +55,7 @@ server/
 │       ├── browser.rs   # The browser's sign-in: cookie and key, same-origin checks, expiry
 │       ├── login.rs     # Who sent a request, and when a terminal or event stream must stop
 │       ├── owner.rs     # Passkeys: setup links, sign-in ceremonies, reset
+│       ├── cut_over.rs  # Cleans the data of Portal Hub, once
 │       ├── vault_passkeys.rs  # The vault secret as each passkey sealed it
 │       ├── known_hosts.rs, output.rs, pacing.rs  # Host keys, recorded output, flow control
 │       └── client.rs    # Serves the web client
@@ -82,7 +83,8 @@ docs/                    # server.md, api.md, manual-install.md
 
 ## Key Patterns
 
-- **Old data keeps working.** Migrations run in `open_db()`. Never change the text that keys are derived from
+- **Migrations run in `open_db()`**, so the rest of the code only knows the current form. `cut_over.rs` moves the data of
+  Portal Hub once. Never change the text that keys are derived from
   (`Portal vault`, `Portal vault secret`), the cookie name or the storage names of the web client: that locks people out.
 - **Never rebuild a synced object** in the web client; edit it in place. It can hold fields that this version doesn't know.
 - **Secrets** never go to logs, errors, URLs or the database. Terminal output is sensitive too.

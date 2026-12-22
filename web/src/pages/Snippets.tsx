@@ -12,13 +12,13 @@ import { focusBeside, moveBetweenCards } from "../lib/arrows";
 import { go } from "../lib/router";
 import { byName, plural } from "../lib/text";
 import { report } from "../shell/actions";
-import { HostPicker, sshHosts } from "../shell/HostPicker";
+import { HostPicker, hostsByName } from "../shell/HostPicker";
 import { openOverlay } from "../shell/overlays";
 import { terminal } from "../terminal/registry";
 import { Button, createMenu, Dialog, EmptyState, Icon, IconButton, PageHeader, SearchField, toast, type MenuItem } from "../ui";
 import "../styles/snippets.css";
 
-const targets = (snippet: Snippet): Host[] => snippet.host_ids.map(findHost).filter((host): host is Host => host?.protocol === "ssh");
+const targets = (snippet: Snippet): Host[] => snippet.host_ids.map(findHost).filter((host) => host !== undefined);
 const create = () => openOverlay({ kind: "snippet" });
 
 export default function Snippets(): JSX.Element {
@@ -140,7 +140,7 @@ function SnippetCard(props: { snippet: Snippet; onChoose: () => void; onTag: (ta
 
 function RunDialog(props: { snippet: Snippet; onClose: () => void }): JSX.Element {
   const [ids, setIds] = createSignal(targets(props.snippet).map((host) => host.id));
-  const chosen = () => sshHosts().filter((host) => ids().includes(host.id));
+  const chosen = () => hostsByName().filter((host) => ids().includes(host.id));
   const run = () => { const hosts = chosen(), command = props.snippet.command; if (!hosts.length) return; props.onClose(); connectAll(hosts, command); };
   return (
     <Dialog title={`Run ${props.snippet.name}`} width={520} onClose={props.onClose} onSubmit={run}

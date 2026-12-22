@@ -1,6 +1,6 @@
-// Wire types. Schemas: server/contracts/v2. Synced payloads still have the form that
-// the old desktop app gave them, and can carry fields this client does not know:
-// always edit them in place and never rebuild them, or data gets lost.
+// Wire types. Schemas: server/contracts/v2. Synced payloads can carry
+// fields that this version does not know, from a newer one in another browser: always
+// edit them in place and never rebuild them, or data gets lost.
 
 export interface ServerInfo {
   api_version: number;
@@ -10,10 +10,10 @@ export interface ServerInfo {
 }
 
 export type AuthMethod =
+  /** The default key, when there is one. */
   | { type: "agent" }
   | { type: "password" }
-  | { type: "keyboard_interactive" }
-  | { type: "public_key"; key_path?: string | null; vault_key_id?: string };
+  | { type: "public_key"; vault_key_id: string };
 
 export interface Host {
   id: string;
@@ -21,25 +21,18 @@ export interface Host {
   hostname: string;
   port: number;
   username: string;
-  protocol: "ssh" | "vnc";
   auth: AuthMethod;
-  agent_forwarding: boolean;
-  port_forwards: unknown[];
-  jump_host_id?: string;
   group_id?: string;
   notes?: string;
   tags: string[];
   created_at: string;
   updated_at: string;
-  detected_os?: string;
-  last_connected?: string;
 }
 
 export interface HostGroup {
   id: string;
   name: string;
   parent_id?: string;
-  collapsed: boolean;
   created_at: string;
 }
 
@@ -73,19 +66,10 @@ export interface VaultKey {
   encryption: VaultEncryption;
 }
 
-/** What the old desktop app synced and this client still reads. Nothing writes it any more. */
-export interface SyncedSettings {
-  theme?: string;
-  terminal_font_size?: number;
-  terminal_scroll_speed?: number;
-  portal_hub?: { default_vault_key_id?: string };
-}
-
 export interface Payloads {
   hosts: { hosts: Host[]; groups: HostGroup[] };
   snippets: { snippets: Snippet[] };
-  vault: { keys: VaultKey[]; secrets?: unknown[] };
-  settings: SyncedSettings;
+  vault: { keys: VaultKey[] };
 }
 export type ServiceName = keyof Payloads;
 

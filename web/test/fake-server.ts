@@ -5,8 +5,7 @@ import "./browser";
 const at = "2026-04-25T00:00:00.123456789Z";
 export const host = (n: number, patch: Partial<Host> = {}): Host => ({
   id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, name: `host-${n}`, hostname: `h${n}.example.net`, port: 22, username: "john",
-  protocol: "ssh", auth: { type: "public_key", key_path: null }, agent_forwarding: false,
-  port_forwards: [{ id: "f1", kind: "local", bind_host: "localhost", bind_port: 80, target_host: "x", target_port: 80, enabled: true }],
+  auth: { type: "agent" },
   tags: ["a", "b"], created_at: at, updated_at: at, ...patch,
 });
 
@@ -55,7 +54,7 @@ export class FakeServer {
   constructor(hosts: Host[] = [], extra: Record<string, unknown> = {}) {
     const state = (payload: unknown) => ({ revision: this.next(), payload, tombstones: [] });
     this.services = {
-      hosts: state({ hosts, groups: [] }), snippets: state({ snippets: [] }), vault: state({ keys: [] }), settings: state({}), ...extra,
+      hosts: state({ hosts, groups: [] }), snippets: state({ snippets: [] }), vault: state({ keys: [] }), ...extra,
     };
     vi.stubGlobal("fetch", (path: string, init: RequestInit) =>
       path.endsWith("/events") ? this.stream(path, init) : this.fetch(init.method!, path, init.body && JSON.parse(init.body as string)));

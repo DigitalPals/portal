@@ -18,9 +18,10 @@ Tailscale network.
 The Linux app, the Android app (`DigitalPals/portal-android`) and the name "Portal Hub" (`DigitalPals/portal-hub`) are
 retired since December 2026. Everything is called Portal and lives in this repository. Don't bring them back, and don't
 write "Hub" in code, texts or docs. It only stays where old data or old installations are meant: `hub.db`, `PORTAL_HUB_`,
-`/var/lib/portal-hub`, `/opt/portal-hub` and `portal_hub` in synced settings.
+`/var/lib/portal-hub` and `/opt/portal-hub`.
 
-Old data must keep working. Vaults hold keys that the desktop app encrypted, and hosts hold fields that only it used.
+There is no support for the desktop or Android app, also not for what they stored. `server/src/web/cut_over.rs` cleans the
+data of Portal Hub once, at the first start. Everything after that can rely on it, so nothing else handles old data.
 
 ## Development Environment
 

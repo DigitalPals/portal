@@ -29,7 +29,6 @@ const refocus = (...selectors: string[]) => setTimeout(() => {
 
 export default function Vault(): JSX.Element {
   const keys = createMemo(() => vaultKeys().toSorted(byName));
-  const passwords = () => sync.services.vault.payload.secrets?.length ?? 0;
 
   const [restarting, setRestarting] = createSignal(false);
 
@@ -55,18 +54,17 @@ export default function Vault(): JSX.Element {
             <section class="section">
               <h2 class="section-title">Keys<span class="muted">{keys().length}</span></h2>
               <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
-              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added in the old desktop app or before a passkey reset. Choose their key file once.</p></Show>
+              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added before a passkey reset. Choose their key file once.</p></Show>
               <p class="vault-note">{vaultAccess() === "locked" ? "" : keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} Portal can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
               <Show when={unreadyPasskeys() > 0}>
                 <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. Sign in with it once, and choose Unlock here with the passkey you use now.</span></p>
               </Show>
             </section>
           </Show>
-          <Show when={passwords()}><p class="vault-note">The vault also holds {plural(passwords(), "remote desktop password")} from the old desktop app. Portal doesn't use them.</p></Show>
-          <Show when={vaultAccess() === "unlocked" && keys().length + passwords() > 0}>
+          <Show when={vaultAccess() === "unlocked" && keys().length > 0}>
             <p class="vault-note vault-restart"><button type="button" class="link" onClick={() => setRestarting(true)}>Remove this vault and start a new one</button></p>
           </Show>
-          <Show when={restarting()}><Restart keys={keys()} passwords={passwords()} onClose={() => setRestarting(false)} /></Show>
+          <Show when={restarting()}><Restart keys={keys()} onClose={() => setRestarting(false)} /></Show>
         </Show>
       </div>
     </div>
@@ -169,12 +167,10 @@ function DeleteKey(props: { key: VaultKey; hosts: Host[]; onDelete: () => () => 
   );
 }
 
-function Restart(props: { keys: VaultKey[]; passwords: number; onClose: () => void }): JSX.Element {
+function Restart(props: { keys: VaultKey[]; onClose: () => void }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const hosts = createMemo(() => props.keys.flatMap((key) => hostsUsingKey(key.id)));
-  const what = () => [
-    ...(props.keys.length ? [plural(props.keys.length, "key")] : []), ...(props.passwords ? [plural(props.passwords, "remote desktop password")] : []),
-  ].join(" and ");
+  const what = () => (props.keys.length ? plural(props.keys.length, "key") : "");
   const restart = async () => {
     setBusy(true);
     try {

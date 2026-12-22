@@ -13,28 +13,19 @@ export const findGroup = (id: string | undefined): HostGroup | undefined =>
 export function newHost(init: Partial<Host> = {}): Host {
   const at = now();
   return {
-    id: crypto.randomUUID(), name: "", hostname: "", port: 22, username: "", protocol: "ssh", auth: { type: "agent" },
-    agent_forwarding: false, port_forwards: [], tags: [], created_at: at, updated_at: at, ...plain(init),
+    id: crypto.randomUUID(), name: "", hostname: "", port: 22, username: "", auth: { type: "agent" },
+    tags: [], created_at: at, updated_at: at, ...plain(init),
   };
 }
 
-// The form in which hosts are synced since the old desktop app: without connection
-// details, and `updated_at` equals `created_at`. So only real changes are saved.
 function tidy(host: Host): Host {
   host.name = host.name.trim();
   host.hostname = host.hostname.trim();
   host.username = host.username.trim();
   host.port = Number(host.port);
   host.tags = host.tags.map((tag) => tag.trim()).filter(Boolean);
-  host.updated_at = host.created_at;
-  delete host.last_connected;
-  delete host.detected_os;
   host.notes = host.notes?.trim();
-  if (host.jump_host_id === host.id) delete host.jump_host_id;
-  for (const key of ["notes", "group_id", "jump_host_id"] as const) if (!host[key]) delete host[key];
-  const auth = host.auth;
-  host.auth = auth.type !== "public_key" ? { type: auth.type }
-    : { ...auth, key_path: auth.key_path?.trim() || null, vault_key_id: auth.vault_key_id || undefined };
+  for (const key of ["notes", "group_id"] as const) if (!host[key]) delete host[key];
   return plain(host);
 }
 
@@ -46,7 +37,8 @@ function tidy(host: Host): Host {
 export function saveHost(draft: Host, base: Host | undefined = findHost(draft.id)): Promise<void> {
   const next = tidy(plain(draft));
   const before = base && plain(base);
-  if (before && same(tidy(plain(before)), next)) return Promise.resolve();
+  if (before && same({ ...before, updated_at: "" }, { ...next, updated_at: "" })) return Promise.resolve();
+  next.updated_at = before ? now() : next.created_at;
   return edit("hosts", ({ hosts }) => {
     const found = hosts.find((host) => host.id === next.id);
     if (found) applyChanges(found, before ?? {}, next);
@@ -58,7 +50,6 @@ export function saveHost(draft: Host, base: Host | undefined = findHost(draft.id
 /** Where deleted items stood, so undo puts them back in place. */
 const places = new Map<string, number>();
 
-/** Hosts that jump through this one keep their setting. */
 export function deleteHost(id: string): Promise<void> {
   return edit("hosts", ({ hosts }) => {
     const at = hosts.findIndex((host) => host.id === id);
@@ -85,13 +76,12 @@ export async function duplicateHost(id: string): Promise<Host> {
   for (let n = 2; names.has(name); n++) name = `${host.name} copy ${n}`;
   const at = now();
   const copy: Host = { ...plain(host), id: crypto.randomUUID(), name, created_at: at, updated_at: at };
-  copy.port_forwards = copy.port_forwards.map((forward) => ({ ...(forward as object), id: crypto.randomUUID() }));
   await saveHost(copy);
   return copy;
 }
 
 export const newGroup = (name = "", parentId?: string): HostGroup =>
-  ({ id: crypto.randomUUID(), name, ...(parentId ? { parent_id: parentId } : {}), collapsed: false, created_at: now() });
+  ({ id: crypto.randomUUID(), name, ...(parentId ? { parent_id: parentId } : {}), created_at: now() });
 
 /** Add or change a group. `base` works like in `saveHost`. */
 export function saveGroup(draft: HostGroup, base: HostGroup | undefined = findGroup(draft.id)): Promise<void> {
@@ -131,11 +121,8 @@ export function noteHost(id: string, patch: HostFacts): void {
   setFacts(id, { ...facts[id], ...patch });
   writeStorage(localStorage, FACTS, facts);
 }
-export const hostOs = (host: Host | undefined): string | undefined => host && (facts[host.id]?.os ?? host.detected_os);
-export function lastConnected(host: Host): string | undefined {
-  const times = [facts[host.id]?.connected, host.last_connected].filter((time) => time !== undefined);
-  return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
-}
+export const hostOs = (host: Host | undefined): string | undefined => host && facts[host.id]?.os;
+export const lastConnected = (host: Host): string | undefined => facts[host.id]?.connected;
 
 export type HostField = "name" | "hostname" | "port" | "username";
 export type HostErrors = Partial<Record<HostField, string>>;

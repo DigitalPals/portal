@@ -34,8 +34,6 @@
 .host-name { font-weight: 550; line-height: 21px; }
 .host-line { grid-column: 2 / -1; display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-2); font-size: 13px; }
 .host-line > .badge { flex: none; }
-.host-card[data-closed] .os-tile { opacity: .55; }
-.host-card[data-closed] .host-name { color: var(--text-2); }
 /* Tags that do not fit wrap onto a second line, out of sight. */
 .host-side { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 5px; min-width: 0; height: 20px; overflow: hidden; }
 .host-side::before { content: ""; width: 1px; height: 20px; margin-right: -6px; }

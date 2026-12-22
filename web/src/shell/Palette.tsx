@@ -75,10 +75,10 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
   // A snapshot of the plain objects. It is open for seconds, and following every
   // field of 500 hosts would double the time it takes to open.
   const { hosts: allHosts, groups: allGroups } = unwrap(sync.services.hosts.payload);
-  const sshHosts = createMemo(() => untrack(() => sortHosts(allHosts.filter((host) => host.protocol === "ssh"), "recent", lastConnected)));
+  const recentHosts = createMemo(() => untrack(() => sortHosts(allHosts, "recent", lastConnected)));
   const groupNames = new Map(allGroups.map((group) => [group.id, group.name]));
-  const sshById = createMemo(() => new Map(sshHosts().map((host) => [host.id, host])));
-  const homes = (snippet: Snippet) => snippet.host_ids.map((id) => sshById().get(id)).filter((host) => host !== undefined);
+  const byId = createMemo(() => new Map(recentHosts().map((host) => [host.id, host])));
+  const homes = (snippet: Snippet) => snippet.host_ids.map((id) => byId().get(id)).filter((host) => host !== undefined);
 
   const hostItem = (host: Host, group: string, verb: string, run: () => void): Item => ({
     id: host.id, group, title: host.name, detail: address(host), host, verb, run,
@@ -108,7 +108,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
   const everything = (): Item[] => {
     const tab = activeTab(), own = tab && hostOf(tab);
     const open = new Set(tabs.map((item) => item.id));
-    const hosts = sshHosts();
+    const hosts = recentHosts();
     const known = hosts.some(lastConnected);
     const inShell = shell() !== undefined;
     return [
@@ -152,8 +152,8 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
 
   const items = createMemo((): Item[] => {
     const at = scope();
-    if (at?.ask === "connect") return sshHosts().map((host) => connectItem(host, "Hosts"));
-    if (at?.ask === "edit") return sshHosts().map((host) => hostItem(host, "Hosts", "Edit", () => editHost(host)));
+    if (at?.ask === "connect") return recentHosts().map((host) => connectItem(host, "Hosts"));
+    if (at?.ask === "edit") return recentHosts().map((host) => hostItem(host, "Hosts", "Edit", () => editHost(host)));
     if (at?.ask === "insert") return snippets().map((snippet) => snippetItem(snippet, shell() ? insert(snippet) : elsewhere(snippet)));
     if (at?.ask === "snippet") return snippets().map((snippet) => snippetItem(snippet, { verb: `Run on ${at.host.name}`, run: () => connect(at.host, snippet.command) }));
     if (at?.ask === "host") {
@@ -162,7 +162,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       return [
         ...(own.length > 1 ? [{ id: "all", group: "Target hosts", title: `All ${plural(own.length, "target host")}`, detail: own.map((host) => host.name).join(", "), icon: "server" as const, verb: "Run on all", run: () => connectAll(own, command) }] : []),
         ...own.map((host) => hostItem(host, "Target hosts", "Run", () => connect(host, command))),
-        ...sshHosts().filter((host) => !own.includes(host)).map((host) => hostItem(host, own.length ? "Other hosts" : "Hosts", "Run", () => connect(host, command))),
+        ...recentHosts().filter((host) => !own.includes(host)).map((host) => hostItem(host, own.length ? "Other hosts" : "Hosts", "Run", () => connect(host, command))),
       ];
     }
     return everything();
@@ -173,7 +173,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
     // "edit web-1" in one go.
     const edits = scope() ? null : /^edit\s+(?!a(?:\s|$))(\S.*)/i.exec(query());
     const parts = words(edits ? edits[1]! : query());
-    const list = edits ? sshHosts().map((host) => hostItem(host, "Edit host", "Edit", () => editHost(host))) : items();
+    const list = edits ? recentHosts().map((host) => hostItem(host, "Edit host", "Edit", () => editHost(host))) : items();
     const found = new Map<string, { best: number; rows: { row: Row; score: number }[] }>();
     const add = (row: Row, score: number) => {
       const group = found.get(row.group) ?? found.set(row.group, { best: score, rows: [] }).get(row.group)!;
@@ -198,7 +198,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
     if (unknown) add(plain({ id: "add", group: "Hosts", title: `New host ${unknown.hostname}`, icon: "plus", verb: "Open", run: () => { const { left, ...draft } = unknown; openOverlay({ kind: "host", draft, left }); } }), 0);
     let at = 0;
     return [...found].sort((a, b) => b[1].best - a[1].best).map(([name, group]) => ({
-      name: name === "Hosts" && !parts.length && !scope() && sshHosts().some(lastConnected) ? "Recent hosts" : name,
+      name: name === "Hosts" && !parts.length && !scope() && recentHosts().some(lastConnected) ? "Recent hosts" : name,
       rows: group.rows.sort((a, b) => b.score - a.score).slice(0, parts.length ? LIMIT : 60).map(({ row }) => ({ row, at: at++ })),
     }));
   });
