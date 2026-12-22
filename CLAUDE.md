@@ -15,8 +15,8 @@ The Portal ecosystem spans two repos: this one, which holds the desktop client, 
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
-  staged and unstaged edits, new files), and every step runs on this computer: Portal builds and tests locally, with
-  no remote builder. `fast-test --dry-run` shows what it would run and why.
+  staged and unstaged edits, new files), and Portal builds and tests on this computer. Only the
+  container smoke test goes to The Beast (`scripts/on-beast.sh`): containers here have no internet. `fast-test --dry-run` shows what it would run and why.
 - Exit 0 passed, 1 failed, 2 couldn't run (say so; don't run the full suite here instead). When it fails, its output
   ends with the failing step's last lines; the whole log is in `.git/fast-test/`.
 - Don't run the full test suite and don't wait for GitHub CI. There is no `fast-test --full` and no nightly run here.

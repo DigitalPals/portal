@@ -46,8 +46,9 @@ or compatibility decisions:
   these are provided by the project dev shell. If Nix experimental features are
   disabled, use `nix --extra-experimental-features 'nix-command flakes' develop`.
 - Deployment tests: `python3 -m unittest discover -s deploy/hub/tests -v`.
-  Container smoke tests: `python3 scripts/test-hub-container.py portal-hub:dev --build`.
-  The smoke runner automatically uses agent-resource on thebeast and cleans up
+  Container smoke tests: `scripts/on-beast.sh "Portal Hub container test" python3
+  scripts/test-hub-container.py portal-hub:dev --build` (The Dragon's containers have no
+  internet to build the image with). The smoke runner automatically uses agent-resource on thebeast and cleans up
   its temporary resources. It never enrolls a real tailnet.
 - Additional real-boundary tests: `python3 scripts/test-hub-ssh.py`,
   `python3 scripts/test-hub-sidecar.py portal-hub:dev`, and
@@ -72,8 +73,8 @@ or compatibility decisions:
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
-  staged and unstaged edits, new files), and every step runs on this computer: Portal builds and tests locally, with
-  no remote builder. `fast-test --dry-run` shows what it would run and why.
+  staged and unstaged edits, new files), and Portal builds and tests on this computer. Only the
+  container smoke test goes to The Beast (`scripts/on-beast.sh`): containers here have no internet. `fast-test --dry-run` shows what it would run and why.
 - Exit 0 passed, 1 failed, 2 couldn't run (say so; don't run the full suite here instead). When it fails, its output
   ends with the failing step's last lines; the whole log is in `.git/fast-test/`.
 - Don't run the full test suite and don't wait for GitHub CI. There is no `fast-test --full` and no nightly run here.
