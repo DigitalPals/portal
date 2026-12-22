@@ -686,12 +686,21 @@ impl WebServer {
         for (name, value) in headers {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
-        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let (socket, _) = tungstenite::client(request, stream).expect("open terminal socket");
-        WebTerminal { socket }
+        use tungstenite::{Error, HandshakeError};
+        for _ in 0..5 {
+            let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            match tungstenite::client(request.clone(), stream) {
+                Ok((socket, _)) => return WebTerminal { socket },
+                // A signal arrived while it waited for the answer.
+                Err(HandshakeError::Failure(Error::Io(error)))
+                    if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("open terminal socket: {error}"),
+            }
+        }
+        panic!("signals kept interrupting the terminal socket");
     }
 
     fn open_terminal(&self, fixture: &SshFixture, flow_control: bool) -> WebTerminal {

@@ -429,7 +429,15 @@ mod tests {
         // A connectable socket owned by this test process must never authorize a signal.
         assert!(terminate_socket(&socket).is_err());
         drop(listener);
-        assert!(!session_live(&fixture.0, id, Some(&generation)).unwrap());
+        // A process that another test starts shares the listener until its exec closes it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session_live(&fixture.0, id, Some(&generation)).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the socket stays live"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

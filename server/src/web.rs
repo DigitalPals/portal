@@ -2657,7 +2657,8 @@ mod tests {
         assert_eq!(output, b"firstsecondthird");
     }
 
-    #[tokio::test]
+    // Paused time, so a busy computer can't make the second chunk late.
+    #[tokio::test(start_paused = true)]
     async fn terminal_output_waits_briefly_for_followup_chunk() {
         let (tx, mut rx) = mpsc::channel(4);
         tokio::spawn(async move {
