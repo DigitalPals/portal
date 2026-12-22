@@ -24,7 +24,7 @@ export function cleanPrivateKey(input: string): string {
 
 /**
  * Public details of an openssh-key-v1 file. That part is readable without the
- * passphrase. Other formats return undefined; only the desktop can read those.
+ * passphrase. Other formats return undefined.
  */
 export async function keyDetails(privateKey: string): Promise<KeyDetails | undefined> {
   const body = /^-----BEGIN OPENSSH PRIVATE KEY-----\n([\s\S]+?)\n-----END/.exec(privateKey)?.[1];

@@ -2,7 +2,7 @@ import type { ILink, Terminal } from "@xterm/xterm";
 import { isMac } from "../lib/util";
 
 // Web and mail addresses open on Ctrl+click (⌘ on a Mac). File paths are not links
-// here: the Hub cannot read files on the host.
+// here: the server cannot read files on the host.
 
 const ADDRESS = /\b(?:https?:\/\/|mailto:)[^\s<>"'`\x00-\x1f\x7f]+/gi;
 /** Rows looked at above and below the pointer for an address that wraps. */

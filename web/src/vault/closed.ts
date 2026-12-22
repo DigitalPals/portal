@@ -6,8 +6,8 @@ import { checkInWorker } from "./client";
 import { entriesOf } from "./entries";
 import { currentSecret, vaultAccess } from "./vault";
 
-// Portal desktop encrypts with a secret of its own, so the vault can hold keys that
-// the passkey does not open. Only trying tells which, and a try takes a tenth of a
+// The old desktop app encrypted with a secret of its own, so the vault can hold keys
+// that the passkey does not open. Only trying tells which, and a try takes a tenth of a
 // second, so the results are kept until the vault closes.
 
 const [tried, setTried] = createSignal<ReadonlyMap<string, boolean>>(new Map());
@@ -23,8 +23,6 @@ export function isClosed(key: VaultKey): boolean {
   const entries = entriesOf(key.id);
   return entries.length > 0 && entries.every(isClosedEntry);
 }
-/** Other devices only know the entry that hosts name, and that one is not ours. */
-export const isForeign = isClosedEntry;
 
 async function tryEntry(entry: VaultKey): Promise<boolean> {
   const name = id(entry);

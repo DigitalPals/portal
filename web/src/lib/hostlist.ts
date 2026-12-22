@@ -44,7 +44,7 @@ export function sortHosts(hosts: Host[], sort: Sort, used: LastUsed): Host[] {
     .map(({ host }) => host);
 }
 
-/** Groups in the desktop's order with child groups after their parent, then hosts without a group. */
+/** Groups in order with child groups after their parent, then hosts without a group. */
 export function sections(hosts: Host[], groups: HostGroup[], sort: Sort, used: LastUsed): Section[] {
   const known = new Set(groups.map((group) => group.id));
   const members = new Map<string, Host[]>();

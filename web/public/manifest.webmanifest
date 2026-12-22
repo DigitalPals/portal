@@ -1,7 +1,7 @@
 {
   "name": "Portal",
   "short_name": "Portal",
-  "description": "SSH sessions through your own Portal Hub.",
+  "description": "SSH terminals, hosts and keys, from your own server.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

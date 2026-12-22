@@ -1,10 +1,10 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
-import type { HubSession } from "../api/types";
+import type { Session } from "../api/types";
 import { quickConnect } from "../data/connect";
 import { hostOs } from "../data/hosts";
 import { openSession, sessionName } from "../data/names";
 import { theme } from "../data/prefs";
-import { activeSessions, clock, hubSessions, refreshSessions, renameSession, sessionOutput } from "../data/sessions";
+import { activeSessions, clock, allSessions, refreshSessions, renameSession, sessionOutput } from "../data/sessions";
 import { sync } from "../data/sync";
 import { sessionHost, sessionTarget, tabs, updateTab } from "../data/tabs";
 import { focusBeside, moveBetweenCards } from "../lib/arrows";
@@ -17,27 +17,27 @@ import { Button, createMenu, EmptyState, IconButton, OsTile, PageHeader, RenameI
 import { OutputDialog } from "./SessionOutput";
 import "../styles/sessions.css";
 
-const newest = (key: "created_at" | "ended_at") => (a: HubSession, b: HubSession) => Date.parse(b[key] ?? "") - Date.parse(a[key] ?? "");
+const newest = (key: "created_at" | "ended_at") => (a: Session, b: Session) => Date.parse(b[key] ?? "") - Date.parse(a[key] ?? "");
 const FEW = 8;
 
 export default function Sessions(): JSX.Element {
   const [query, setQuery] = createSignal("");
   // Sorted by start time, so a card never moves while its session prints output.
   const running = createMemo(() => activeSessions().toSorted(newest("created_at")));
-  const ended = createMemo(() => hubSessions.list.filter((session) => !session.active).toSorted(newest("ended_at")));
-  const found = (list: HubSession[]) => (query().trim() ? list.filter((session) => matches(query(), sessionName(session), address(sessionTarget(session)))) : list);
+  const ended = createMemo(() => allSessions.list.filter((session) => !session.active).toSorted(newest("ended_at")));
+  const found = (list: Session[]) => (query().trim() ? list.filter((session) => matches(query(), sessionName(session), address(sessionTarget(session)))) : list);
   const [all, setAll] = createSignal(false);
-  const [reading, setReading] = createSignal<HubSession>();
+  const [reading, setReading] = createSignal<Session>();
   const newSession = () => openOverlay({ kind: "palette", scope: { ask: "connect" } });
   let search: HTMLInputElement | undefined;
   let grid: HTMLDivElement | undefined;
   // Host names come with the profile; without them every card would change its name once.
-  const ready = () => hubSessions.ready && (sync.ready || sync.error !== undefined);
+  const ready = () => allSessions.ready && (sync.ready || sync.error !== undefined);
 
   return (
     <div class="page">
       <div class="page-inner">
-        <PageHeader title="Sessions" search={<Show when={!ready() || hubSessions.list.length > 0}>
+        <PageHeader title="Sessions" search={<Show when={!ready() || allSessions.list.length > 0}>
           <SearchField value={query()} onInput={setQuery} placeholder="Search sessions" slash ref={(node) => { search = node; }}
             onKeyDown={(event) => {
               if (event.key === "ArrowDown") grid?.querySelector<HTMLElement>(".session-open")?.focus();
@@ -46,20 +46,20 @@ export default function Sessions(): JSX.Element {
               event.preventDefault();
             }} />
         </Show>}>
-          <Show when={hubSessions.ready && hubSessions.error}>
-            <span class="badge" data-tone="warn" role="status" title={hubSessions.error}>Not up to date</span>
+          <Show when={allSessions.ready && allSessions.error}>
+            <span class="badge" data-tone="warn" role="status" title={allSessions.error}>Not up to date</span>
           </Show>
           <Show when={running().length > 0}><Button variant="primary" icon="plus" aria-label="New session" onClick={newSession}><span class="wide">New session</span></Button></Show>
         </PageHeader>
         <Show when={ready()} fallback={
-          <Show when={hubSessions.error} fallback={<div class="session-grid loading" aria-busy="true"><For each={[0, 1, 2]}>{() => <div class="skeleton session-skeleton" />}</For></div>}>
-            <EmptyState icon="alert" title="Can't load your sessions" actions={<Button icon="refresh" onClick={() => void refreshSessions()}>Try again</Button>}>{hubSessions.error}</EmptyState>
+          <Show when={allSessions.error} fallback={<div class="session-grid loading" aria-busy="true"><For each={[0, 1, 2]}>{() => <div class="skeleton session-skeleton" />}</For></div>}>
+            <EmptyState icon="alert" title="Can't load your sessions" actions={<Button icon="refresh" onClick={() => void refreshSessions()}>Try again</Button>}>{allSessions.error}</EmptyState>
           </Show>
         }>
           <Show when={running().length > 0} fallback={
             <Show when={!query().trim()}>
               <EmptyState icon="stack" title="No running sessions" actions={<Button variant="primary" icon="server" onClick={() => go({ page: "hosts" })}>Choose a host</Button>}>
-                Close the tab or the laptop, the shell keeps running on your Hub. You pick it up here, from any device.
+                Close the tab or the laptop, the shell keeps running. You pick it up here, from any device.
               </EmptyState>
             </Show>
           }>
@@ -86,11 +86,11 @@ export default function Sessions(): JSX.Element {
   );
 }
 
-const sameHost = (session: HubSession) => quickConnect(sessionTarget(session));
+const sameHost = (session: Session) => quickConnect(sessionTarget(session));
 
-function SessionCard(props: { session: HubSession }): JSX.Element {
+function SessionCard(props: { session: Session }): JSX.Element {
   const [renaming, setRenaming] = createSignal(false);
-  // Shown until the Hub has answered.
+  // Shown until the server has answered.
   const [newName, setNewName] = createSignal<string>();
   const menu = createMenu();
   let card!: HTMLElement;
@@ -150,7 +150,7 @@ function SessionCard(props: { session: HubSession }): JSX.Element {
   );
 }
 
-function EndedRow(props: { session: HubSession; onRead: () => void }): JSX.Element {
+function EndedRow(props: { session: Session; onRead: () => void }): JSX.Element {
   return (
     <li class="ended">
       <OsTile os={hostOs(sessionHost(props.session))} size={28} />
@@ -170,7 +170,7 @@ function EndedRow(props: { session: HubSession; onRead: () => void }): JSX.Eleme
 }
 
 /** The last screen of a session. Loads only in view, and again only after new output. */
-function Thumbnail(props: { session: HubSession }): JSX.Element {
+function Thumbnail(props: { session: Session }): JSX.Element {
   let box!: HTMLDivElement;
   let canvas!: HTMLCanvasElement;
   let output: Uint8Array | undefined;

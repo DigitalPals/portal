@@ -1,7 +1,7 @@
 import { createResource, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { api } from "../api/http";
 import { session, signOut, signOutEverywhere } from "../api/session";
-import type { HubInfo } from "../api/types";
+import type { ServerInfo } from "../api/types";
 import { FONT_SIZE, fontSize, prefs, scrollSpeed, setPref, theme, type Prefs } from "../data/prefs";
 import { canInstall, install, isInstalled } from "../lib/install";
 import { THEMES, type PortalTheme } from "../lib/themes";
@@ -12,8 +12,8 @@ import { Button, Icon, PageHeader, Switch } from "../ui";
 import "../styles/settings.css";
 
 export default function Settings(): JSX.Element {
-  const [info] = createResource(() => api<HubInfo>("GET", "/api/info"));
-  const hub = () => (info.error ? undefined : info());
+  const [info] = createResource(() => api<ServerInfo>("GET", "/api/info"));
+  const server = () => (info.error ? undefined : info());
   const user = () => { const now = session(); return now.state === "signed-in" ? now.user.username : ""; };
   return (
     <div class="page">
@@ -33,10 +33,9 @@ export default function Settings(): JSX.Element {
           <div class="fine-only setting"><FullScreen /></div>
         </Group>
 
-        <Group title="Portal Hub">
-          <Row label="Address"><span class="setting-value mono">{hub()?.public_url ?? (info.error ? "Can't reach your Hub" : "\u00a0")}</span></Row>
-          <Row label="Version"><span class="setting-value">{hub()?.version ?? "\u00a0"}</span></Row>
-          <Row label="Android phone" note="Shows a code to scan with Portal on your phone."><a class="btn" href="/pair/android" target="_blank" rel="noopener">Pair a phone</a></Row>
+        <Group title="Server">
+          <Row label="Address"><span class="setting-value mono">{server()?.public_url ?? (info.error ? "Can't reach Portal" : "\u00a0")}</span></Row>
+          <Row label="Version"><span class="setting-value">{server()?.version ?? "\u00a0"}</span></Row>
         </Group>
 
         <section class="section fine-only">
@@ -45,8 +44,7 @@ export default function Settings(): JSX.Element {
         </section>
 
         <Group title="About">
-          <Row label={`Portal ${hub()?.version ?? ""}`} note="Made by Digital Pals. Free software under the MIT licence."><a class="btn" href="https://github.com/digitalpals/portal" target="_blank" rel="noopener noreferrer">Source code</a></Row>
-          <Row label="Only in the desktop app" note="File transfer, remote desktops, port forwarding, jump hosts and shells on your own computer." />
+          <Row label={`Portal ${server()?.version ?? ""}`} note="Made by Digital Pals. Free software under the MIT licence."><a class="btn" href="https://github.com/digitalpals/portal" target="_blank" rel="noopener noreferrer">Source code</a></Row>
         </Group>
       </div>
     </div>
@@ -54,7 +52,7 @@ export default function Settings(): JSX.Element {
 }
 
 const askSignOut = () => openOverlay({
-  kind: "ask", title: "Sign out all browsers?", text: "Every browser, this one too, then needs your passkey again. Your sessions keep running, and the desktop and Android apps stay signed in.",
+  kind: "ask", title: "Sign out all browsers?", text: "Every browser, this one too, then needs your passkey again. Your sessions keep running.",
   no: "Stay signed in", yes: "Sign out all browsers", icon: "log-out", run: signOutEverywhere,
 });
 
@@ -73,8 +71,8 @@ const Row = (props: { label: string; for?: string; note?: JSX.Element; children?
 /** Says where a value comes from, and lets go of the one set here. */
 function Source(props: { of: "theme" | "fontSize" | "scrollSpeed" }): JSX.Element {
   return (
-    <Show when={prefs[props.of] !== undefined} fallback="Follows Portal desktop.">
-      Set for this browser. <button type="button" class="link" onClick={() => setPref(props.of as keyof Prefs, undefined as never)}>Follow Portal desktop</button>
+    <Show when={prefs[props.of] !== undefined} fallback="The default.">
+      Set for this browser. <button type="button" class="link" onClick={() => setPref(props.of as keyof Prefs, undefined as never)}>Use the default</button>
     </Show>
   );
 }

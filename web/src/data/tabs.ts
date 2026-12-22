@@ -1,19 +1,19 @@
 import { batch, createMemo, createRoot } from "solid-js";
 import { createStore, produce } from "solid-js/store";
-import type { Host, HubSession } from "../api/types";
+import type { Host, Session } from "../api/types";
 import { currentTab, go } from "../lib/router";
 import { readStorage, writeStorage } from "../lib/util";
 import { sync } from "./sync";
 
-// One tab is one Hub session. Closing a tab only detaches: the shell keeps running
-// on the Hub. Tabs survive a reload of this browser tab.
+// One tab is one session. Closing a tab only detaches: the shell keeps running
+// on the server. Tabs survive a reload of this browser tab.
 
 export type TabStatus = "connecting" | "verify" | "connected" | "reconnecting" | "ended" | "failed";
 
 export interface Target { hostname: string; port: number; username: string }
 
 export interface Tab {
-  /** The Hub session id. */
+  /** The server session id. */
   id: string;
   hostId?: string;
   name: string;
@@ -24,9 +24,9 @@ export interface Tab {
   target: Target;
   /** Vault key to sign in with when the session starts. */
   keyId?: string;
-  /** The session exists on the Hub: load its output, then attach. */
+  /** The session exists on the server: load its output, then attach. */
   attach: boolean;
-  /** A start request may have reached the Hub, so it is asked before another one goes out. */
+  /** A start request may have reached the server, so it is asked before another one goes out. */
   begun?: boolean;
   /** Typed once, after the shell is up. Never stored. */
   run?: string;
@@ -59,7 +59,7 @@ export const recentTab = (): Tab | undefined => tabsByUse()[0];
 export const hostOf = (tab: Tab): Host | undefined => sync.services.hosts.payload.hosts.find((host) => host.id === tab.hostId);
 
 export function updateTab(id: string, patch: Partial<Tab>): void {
-  // Once connected the Hub has the session. Starting it again would wipe its output or run a second shell.
+  // Once connected the server has the session. Starting it again would wipe its output or run a second shell.
   setTabs((tab) => tab.id === id, patch.status === "connected" ? { ...patch, attach: true } : patch);
   if ("status" in patch || "name" in patch || "attach" in patch) save();
 }
@@ -72,11 +72,11 @@ export function openTab(tab: Omit<Tab, "status">): void {
   go({ tab: tab.id });
 }
 
-export const sessionTarget = (session: HubSession): Target => ({ hostname: session.target_host, port: session.target_port, username: session.target_user });
+export const sessionTarget = (session: Session): Target => ({ hostname: session.target_host, port: session.target_port, username: session.target_user });
 /** The saved host with the same address as the session, when there is one. */
-export const sessionHost = (session: HubSession): Host | undefined => sync.services.hosts.payload.hosts.find((host) =>
+export const sessionHost = (session: Session): Host | undefined => sync.services.hosts.payload.hosts.find((host) =>
   host.protocol === "ssh" && host.hostname === session.target_host && host.port === session.target_port && host.username === session.target_user);
-/** Close the tab and leave the session running on the Hub. */
+/** Close the tab and leave the session running on the server. */
 export function closeTab(id: string): void {
   const at = tabs.findIndex((tab) => tab.id === id);
   if (at < 0) return;

@@ -16,126 +16,9 @@ env:
 # Fork pull requests, ARM, and everything while the BEAST_RUNNERS variable is "off"
 # use GitHub-hosted runners. The Beast runners' job hook rejects any other event too.
 jobs:
-  unit-tests-linux:
-    name: Unit Tests (Linux)
-    runs-on: &linux-x64 ${{ vars.BEAST_RUNNERS != 'off' && (contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","beast-portal"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libvulkan-dev libglib2.0-dev
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-
-      - name: Run unit tests
-        run: cargo test --lib
-
-  ssh-integration-linux:
-    name: SSH Integration Tests (Linux)
-    runs-on: *linux-x64
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libvulkan-dev libglib2.0-dev
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-
-      - name: Generate test SSH keys
-        run: |
-          cd tests/docker/test_keys
-          chmod +x generate_keys.sh
-          ./generate_keys.sh
-
-      - name: Start SSH test containers
-        run: |
-          cd tests/docker
-          docker compose up -d --build --wait
-          docker compose ps
-
-      - name: Wait for SSH server
-        run: |
-          for i in {1..30}; do
-            nc -z localhost 2222 && break
-            echo "Waiting for SSH server... (attempt $i)"
-            sleep 1
-          done
-          nc -z localhost 2222 || exit 1
-
-      - name: Run SSH integration tests
-        run: cargo test --test ssh_integration -- --test-threads=1
-        env:
-          RUST_LOG: debug
-
-      - name: Test Hub management SSH, SFTP and sudo
-        run: python3 scripts/test-hub-ssh.py
-
-      - name: Collect Docker logs on failure
-        if: failure()
-        run: |
-          cd tests/docker
-          docker compose logs > docker-logs.txt
-
-      - name: Upload Docker logs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: docker-logs
-          path: tests/docker/docker-logs.txt
-
-      - name: Cleanup containers
-        if: always()
-        run: |
-          cd tests/docker
-          docker compose down -v
-
-  portal-hub-contracts:
-    name: Portal Hub Contracts
-    runs-on: *linux-x64
-    steps:
-      - name: Checkout Portal
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libvulkan-dev libglib2.0-dev
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-
-      - name: Run contract-backed unit tests
-        run: cargo test --lib
-        env:
-          PORTAL_HUB_CONTRACT_DIR: ${{ github.workspace }}/hub/contracts/portal-hub/v2
-
   web-client:
     name: Web Client
-    runs-on: *linux-x64
+    runs-on: &linux-x64 ${{ vars.BEAST_RUNNERS != 'off' && (contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","beast-portal"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -153,8 +36,8 @@ jobs:
       - name: Audit packages that reach the browser
         run: npm audit --omit=dev --prefix web
 
-  hub-tests:
-    name: Hub Runtime (${{ matrix.arch }})
+  server-tests:
+    name: Server (${{ matrix.arch }})
     strategy:
       matrix:
         include:
@@ -170,7 +53,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
-      - name: Install Hub test prerequisites
+      - name: Install test prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y openssh-server openssh-client dtach util-linux pkg-config
@@ -179,75 +62,25 @@ jobs:
           sudo modprobe iptable_filter
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
-      - name: Test Hub and compatibility fixtures
-        run: cargo test --locked -p portal-hub
-      - name: Check Hub
-        run: cargo clippy --locked -p portal-hub --all-targets -- -D warnings
-      - name: Test deployment manager
-        run: python3 -m unittest discover -s deploy/hub/tests -v
-      - name: Build Hub container
-        run: docker build -f deploy/hub/Dockerfile -t portal-hub:ci .
+      - name: Test the server
+        run: cargo test --locked
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test the installer
+        run: python3 -m unittest discover -s deploy/tests -v
+      - name: Build the container
+        run: docker build -f deploy/Dockerfile -t portal:ci .
       - name: Validate actual container bootstrap and restart
-        run: python3 scripts/test-hub-container.py portal-hub:ci
+        run: python3 scripts/test-container.py portal:ci
       - name: Validate pinned Tailscale networking
-        run: python3 scripts/test-hub-sidecar.py portal-hub:ci
+        run: python3 scripts/test-sidecar.py portal:ci
       - name: Validate real Docker image import
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("hub/Cargo.toml", "rb"))["package"]["version"])')
-          docker tag portal-hub:ci "localhost/portal-hub:$version"
-          python3 scripts/test-hub-image-import.py "localhost/portal-hub:$version"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
+          docker tag portal:ci "localhost/portal:$version"
+          python3 scripts/test-image-import.py "localhost/portal:$version"
       - name: Validate real bind-mount guards
-        run: sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-hub-mounts.py
-
-  android-contracts:
-    name: Android Compatibility
-    runs-on: *linux-x64
-    steps:
-      - uses: actions/checkout@v6
-      - name: Checkout Android client
-        uses: actions/checkout@v6
-        with:
-          repository: DigitalPals/portal-android
-          path: portal-android
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-      - name: Check Android contract and pairing compatibility
-        working-directory: portal-android
-        env:
-          PORTAL_HUB_CONTRACT_DIR: ${{ github.workspace }}/hub/contracts/portal-hub/v2
-        run: |
-          ./gradlew testOssDebugUnitTest \
-            --tests org.connectbot.portal.PortalHubContractTest \
-            --tests org.connectbot.portal.PortalHubRepositoryTest
-
-  clippy:
-    name: Clippy
-    runs-on: *linux-x64
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libvulkan-dev libglib2.0-dev
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-mounts.py
 
   fmt:
     name: Format
@@ -283,13 +116,4 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Run cargo audit
-        run: |
-          # RUSTSEC-2023-0071 has no fixed rsa release.
-          # RUSTSEC-2026-0194 and RUSTSEC-2026-0195 require quick-xml >= 0.41.0,
-          # but current plist and wayland-scanner releases still constrain
-          # quick-xml below that fixed version. Keep these explicit so any new
-          # non-ignored vulnerability still fails CI.
-          cargo audit \
-            --ignore RUSTSEC-2023-0071 \
-            --ignore RUSTSEC-2026-0194 \
-            --ignore RUSTSEC-2026-0195
+        run: cargo audit

@@ -8,7 +8,7 @@ import { join } from "node:path";
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function openChromium(...flags) {
-  const profile = mkdtempSync(join(tmpdir(), "hub-e2e-chrome-"));
+  const profile = mkdtempSync(join(tmpdir(), "portal-e2e-chrome-"));
   const chrome = spawn(process.env.CHROME || "chromium", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", ...flags, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   const close = async () => {
     const gone = new Promise((resolve) => chrome.once("exit", resolve));
@@ -68,7 +68,25 @@ export async function openChromium(...flags) {
     const addAuthenticator = async (hasPrf = true) => (await page("WebAuthn.addVirtualAuthenticator", { options: {
       protocol: "ctap2", ctap2Version: "ctap2_1", hasPrf, transport: "internal", hasResidentKey: true, hasUserVerification: true,
       isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
-    return { page, evaluate, waitFor, navigate, addAuthenticator, passkeys, problems, close };
+    /**
+     * Signs in with the passkey on one of the server's own pages and takes the session out
+     * of the browser: the headers of another device, which this browser knows nothing about.
+     */
+    const anotherDevice = async (origin) => {
+      await navigate(`${origin}/setup`);
+      const { key, error } = await evaluate(`(async () => {
+        const post = async (path, body) => (await fetch("/api/web/session/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+        const { flow_id, public_key, error } = await post("start", {});
+        if (error) return { error };
+        const credential = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(public_key.publicKey) });
+        return post("finish", { flow_id, credential: credential.toJSON() });
+      })().catch((error) => ({ error: String(error) }))`);
+      if (!key) throw new Error(`the passkey does not sign in: ${error}`);
+      const { cookies } = await page("Network.getCookies", { urls: [origin] });
+      await page("Network.clearBrowserCookies");
+      return { cookie: cookies.map(({ name, value }) => `${name}=${value}`).join("; "), "x-portal-key": key, origin };
+    };
+    return { page, evaluate, waitFor, navigate, addAuthenticator, anotherDevice, passkeys, problems, close };
   } catch (error) {
     await close();
     throw error;

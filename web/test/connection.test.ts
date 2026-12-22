@@ -21,14 +21,14 @@ class FakeSocket {
   constructor() { FakeSocket.all.push(this); }
   send(data: string | Uint8Array) { this.sent.push(data); }
   close() { this.readyState = 3; }
-  // What the Hub or the network does.
+  // What the server or the network does.
   async open() { this.readyState = 1; this.onopen?.(); await settle(); }
   say(message: object) { this.onmessage?.({ data: JSON.stringify(message) }); }
   print(output: string) { this.onmessage?.({ data: bytes(output).buffer }); }
   break() { this.readyState = 3; this.onclose?.(); }
   json() { return this.sent.filter((item) => typeof item === "string").map((item) => JSON.parse(item as string) as Record<string, unknown>); }
   of(type: string) { return this.json().filter((item) => item.type === type); }
-  /** Bytes the Hub counts as processed. */
+  /** Bytes the server counts as processed. */
   acknowledged() { return this.of("ack").reduce((sum, ack) => sum + (ack.bytes as number), 0); }
   typed() { return this.sent.filter((item) => typeof item !== "string").map((item) => text(item as Uint8Array)).join(""); }
 }
@@ -39,7 +39,7 @@ const settle = () => vi.advanceTimersByTimeAsync(0);
 function setup(options: Partial<ConnectionOptions> = {}) {
   const states: ConnectionState[] = [];
   const screen = { shown: "", resets: 0, size: { cols: 80, rows: 24 }, full: false, late: undefined as (() => void)[] | undefined };
-  const hub = { session: { active: true } as { active: boolean } | undefined, log: "" };
+  const server = { session: { active: true } as { active: boolean } | undefined, log: "" };
   const started = vi.fn(), os = vi.fn();
   const connection = new Connection({
     id: "11111111-1111-4111-8111-111111111111",
@@ -52,12 +52,12 @@ function setup(options: Partial<ConnectionOptions> = {}) {
       fullScreen: () => screen.full,
     },
     socket: () => new FakeSocket() as unknown as WebSocket,
-    session: vi.fn(async () => hub.session),
-    output: vi.fn(async (limit: number) => bytes(hub.log).slice(-limit)),
+    session: vi.fn(async () => server.session),
+    output: vi.fn(async (limit: number) => bytes(server.log).slice(-limit)),
     onState: (state) => states.push(state), onStarted: started, onOs: os,
     ...options,
   });
-  return { connection, states, screen, hub, started, os, status: () => connection.state.status };
+  return { connection, states, screen, server, started, os, status: () => connection.state.status };
 }
 
 async function connected(options: Partial<ConnectionOptions> = {}) {
@@ -115,7 +115,7 @@ describe("starting", () => {
     expect(FakeSocket.last.json()[0]).not.toHaveProperty("private_key");
   });
 
-  it("asks for the passkey before anything goes to the Hub, once per session", async () => {
+  it("asks for the passkey before anything goes to the server, once per session", async () => {
     let answer!: { yes(): void; no(error: Error): void };
     const unlock = vi.fn(() => new Promise<void>((yes, no) => { answer = { yes, no }; }));
     const before = FakeSocket.all.length;
@@ -160,7 +160,7 @@ describe("starting", () => {
     FakeSocket.last.say({ type: "error", message: "ssh-keyscan failed for web-1:22: getaddrinfo web-1: Name or service not known" });
     FakeSocket.last.break();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(connection.state).toEqual({ status: "failed", error: "Your Hub can't find web-1. Check the host name.", key: undefined });
+    expect(connection.state).toEqual({ status: "failed", error: "Portal can't find web-1. Check the host name.", key: undefined });
     expect(FakeSocket.all).toHaveLength(1);
   });
 
@@ -176,30 +176,30 @@ describe("starting", () => {
     expect(FakeSocket.last.of("host_key_response")).toEqual([{ type: "host_key_response", accepted: true }]);
   });
 
-  it("asks the Hub first when an earlier attempt may have got through", async () => {
-    const { connection, hub, status } = setup();
+  it("asks the server first when an earlier attempt may have got through", async () => {
+    const { connection, server, status } = setup();
     connection.start();
     await FakeSocket.last.open();
     FakeSocket.last.break();
     expect(status()).toBe("reconnecting");
-    hub.session = { active: false };
-    hub.log = "bye";
+    server.session = { active: false };
+    server.log = "bye";
     await vi.advanceTimersByTimeAsync(1000);
     expect(connection.state).toEqual({ status: "ended", gone: false });
   });
 
-  it("asks the Hub first when the terminal was opened before", async () => {
+  it("asks the server first when the terminal was opened before", async () => {
     const all = setup({ unsure: true });
-    all.hub.log = "work\r\n";
+    all.server.log = "work\r\n";
     all.connection.start();
     await settle();
     await FakeSocket.last.open();
     FakeSocket.last.say({ type: "started", session_id: "x" });
     expect(all.screen.shown).toBe("work\r\n");
     expect(all.started).not.toHaveBeenCalled();
-    // The Hub never heard of it: then this is the first start after all.
+    // The server never heard of it: then this is the first start after all.
     const other = setup({ unsure: true });
-    other.hub.session = undefined;
+    other.server.session = undefined;
     other.connection.start();
     await settle();
     await FakeSocket.last.open();
@@ -241,10 +241,10 @@ describe("output", () => {
   });
 
   it("does not report bytes of an old connection on a new one", async () => {
-    const { connection, screen, hub } = await connected();
+    const { connection, screen, server } = await connected();
     screen.late = [];
-    hub.log = "y".repeat(80_000);
-    FakeSocket.last.print(hub.log);
+    server.log = "y".repeat(80_000);
+    FakeSocket.last.print(server.log);
     connection.reconnect();
     await settle();
     await FakeSocket.last.open();
@@ -276,9 +276,9 @@ describe("attaching", () => {
   });
 
   it("shows an ended session read-only and starts nothing", async () => {
-    const { connection, screen, hub } = setup({ attach: true });
-    hub.session = { active: false };
-    hub.log = "last words\r\n";
+    const { connection, screen, server } = setup({ attach: true });
+    server.session = { active: false };
+    server.log = "last words\r\n";
     connection.start();
     await settle();
     await FakeSocket.last.open();
@@ -287,10 +287,10 @@ describe("attaching", () => {
     expect(FakeSocket.last.sent).toEqual([]);
   });
 
-  it("never starts a session again that the Hub forgot", async () => {
-    const { connection, hub, screen } = await connected();
+  it("never starts a session again that the server forgot", async () => {
+    const { connection, server, screen } = await connected();
     FakeSocket.last.print("work\r\n");
-    hub.session = undefined;
+    server.session = undefined;
     FakeSocket.last.break();
     await vi.advanceTimersByTimeAsync(1000);
     await FakeSocket.last.open();
@@ -300,14 +300,14 @@ describe("attaching", () => {
   });
 
   it("adds only what was missed after a dropped connection", async () => {
-    const { connection, hub, screen } = await connected();
+    const { connection, server, screen } = await connected();
     FakeSocket.last.print(`${DTACH_CLEAR}one\r\ntwo\r\n`);
-    hub.log = "one\r\ntwo\r\nthree\r\n";
+    server.log = "one\r\ntwo\r\nthree\r\n";
     FakeSocket.last.break();
     await vi.advanceTimersByTimeAsync(1000);
     await FakeSocket.last.open();
     // More was printed between reading the log and attaching, and the log already has the first live line.
-    hub.log += "four\r\nfive\r\n";
+    server.log += "four\r\nfive\r\n";
     FakeSocket.last.say({ type: "started", session_id: "x" });
     FakeSocket.last.print(`${DTACH_CLEAR}five\r\nsix\r\n`);
     await settle();
@@ -316,13 +316,13 @@ describe("attaching", () => {
   });
 
   it("shows nothing twice when the log is ahead of the live output", async () => {
-    const { connection, hub, screen } = setup({ attach: true });
-    hub.log = "1\r\n2\r\n";
+    const { connection, server, screen } = setup({ attach: true });
+    server.log = "1\r\n2\r\n";
     connection.start();
     await settle();
     await FakeSocket.last.open();
-    // The Hub reads the log while the lines 4 and 5 are still on their way.
-    hub.log += "3\r\n4\r\n5\r\n";
+    // The server reads the log while the lines 4 and 5 are still on their way.
+    server.log += "3\r\n4\r\n5\r\n";
     FakeSocket.last.say({ type: "started", session_id: "x" });
     FakeSocket.last.print(`${DTACH_CLEAR}4\r\n`);
     await settle();
@@ -331,19 +331,19 @@ describe("attaching", () => {
     expect(screen.shown).toBe("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
   });
 
-  it("joins the log and the live output wherever the Hub reads the log, and counts every byte once", async () => {
+  it("joins the log and the live output wherever the server reads the log, and counts every byte once", async () => {
     const line = (n: number) => `line ${n} ${"x".repeat(n % 7)}\r\n`;
     const lines = (from: number, to: number) => Array.from({ length: to - from }, (_, at) => line(from + at)).join("");
     for (const [attached, read] of [[20, 20], [20, 25], [25, 20], [20, 40], [25, 41], [5, 60]] as const) {
       const all = setup({ attach: true });
-      all.hub.log = lines(0, 5);
+      all.server.log = lines(0, 5);
       all.connection.start();
       await settle();
       await FakeSocket.last.open();
       const socket = FakeSocket.last;
       let received = 0;
       const print = (text: string) => { received += bytes(text).length; socket.print(text); };
-      all.hub.log = lines(0, read);
+      all.server.log = lines(0, read);
       socket.say({ type: "started", session_id: "x" });
       print(DTACH_CLEAR);
       for (let n = attached; n < 60; n++) {
@@ -360,12 +360,12 @@ describe("attaching", () => {
   });
 
   it("does not hold back output for long that only looks like the log", async () => {
-    const { hub, screen, connection } = setup({ attach: true });
-    hub.log = "$ ";
+    const { server, screen, connection } = setup({ attach: true });
+    server.log = "$ ";
     connection.start();
     await settle();
     await FakeSocket.last.open();
-    hub.log += "hello world\r\n$ ";
+    server.log += "hello world\r\n$ ";
     FakeSocket.last.say({ type: "started", session_id: "x" });
     FakeSocket.last.print(DTACH_CLEAR);
     await settle();
@@ -394,10 +394,10 @@ describe("attaching", () => {
   });
 
   it("only attaches, so a session that ended just now is not started again", async () => {
-    const { hub, connection, status } = setup({ attach: true });
+    const { server, connection, status } = setup({ attach: true });
     connection.start();
     await vi.advanceTimersByTimeAsync(5000);
-    hub.session = { active: false };
+    server.session = { active: false };
     await FakeSocket.last.open();
     expect(FakeSocket.last.json()[0]).toMatchObject({ attach_only: true });
     FakeSocket.last.say({ type: "error", message: "this session has ended" });
@@ -418,7 +418,7 @@ describe("attaching", () => {
 });
 
 describe("a session that exists", () => {
-  /** Reconnects `times` times, and every time the Hub refuses with this error. */
+  /** Reconnects `times` times, and every time the server refuses with this error. */
   async function refuse(times: number, message: string) {
     for (let i = 0; i < times; i++) {
       await vi.advanceTimersByTimeAsync(20_000);
@@ -434,7 +434,7 @@ describe("a session that exists", () => {
     await refuse(1, "ssh-keyscan failed for web-1:22: ");
     expect(connection.state).toEqual({ status: "reconnecting", error: undefined });
     await refuse(2, "ssh-keyscan failed for web-1:22: ");
-    expect(connection.state).toEqual({ status: "reconnecting", error: "web-1 does not answer on port 22. Check that it is on and that your Hub can reach it." });
+    expect(connection.state).toEqual({ status: "reconnecting", error: "web-1 does not answer on port 22. Check that it is on and that Portal can reach it." });
     await vi.advanceTimersByTimeAsync(20_000);
     await FakeSocket.last.open();
     FakeSocket.last.say({ type: "started", session_id: "x" });
@@ -469,11 +469,11 @@ describe("a session that exists", () => {
     expect(FakeSocket.all).toHaveLength(tries);
   });
 
-  it("says why when the Hub itself can't be reached", async () => {
-    const { connection } = await connected({ session: async () => { throw new Error("Can't reach your Hub."); } });
+  it("says why when the server itself can't be reached", async () => {
+    const { connection } = await connected({ session: async () => { throw new Error("Can't reach Portal."); } });
     FakeSocket.last.break();
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(connection.state).toEqual({ status: "reconnecting", error: "Can't reach your Hub." });
+    expect(connection.state).toEqual({ status: "reconnecting", error: "Can't reach Portal." });
   });
 
   it("is never started again by its tab, and the tab stays saved", () => {
@@ -578,7 +578,7 @@ describe("staying connected", () => {
     const done = vi.fn(), lost = vi.fn(), socket = FakeSocket.last;
     connection.upload("a.png", "A".repeat(1000), () => {}).then(done, lost);
     socket.bufferedAmount = 27_000_000;
-    // At 5 Mbit/s, with a key pressed now and then. No answer gets through: the Hub is still reading.
+    // At 5 Mbit/s, with a key pressed now and then. No answer gets through: the server is still reading.
     while (socket.bufferedAmount > 0) {
       await vi.advanceTimersByTimeAsync(500);
       socket.bufferedAmount = Math.max(0, socket.bufferedAmount - 312_500);
@@ -641,8 +641,8 @@ describe("joining output", () => {
 
 it("explains the usual failures", () => {
   const target = { hostname: "db", port: 2222 };
-  expect(explain("ssh-keyscan failed for db:2222: ", target)).toBe("db does not answer on port 2222. Check that it is on and that your Hub can reach it.");
-  expect(explain("target host 'db' is not allowed by PORTAL_HUB_ALLOWED_TARGETS", target)).toContain("not allowed to connect to db");
+  expect(explain("ssh-keyscan failed for db:2222: ", target)).toBe("db does not answer on port 2222. Check that it is on and that Portal can reach it.");
+  expect(explain("target host 'db' is not allowed by PORTAL_ALLOWED_TARGETS", target)).toContain("not allowed to connect to db");
   expect(explain("host key rejected by user", target)).toContain("did not trust");
   expect(explain("something new", target)).toBe("Something new");
 });

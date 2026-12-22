@@ -1,4 +1,4 @@
-// Byte helpers for putting a terminal back together after a lost connection. The Hub's
+// Byte helpers for putting a terminal back together after a lost connection. The server's
 // log and the live stream are the same bytes, so they can be joined without a gap.
 
 export function concat(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -65,7 +65,7 @@ export function align(log: Uint8Array, live: Uint8Array): { at: number; tail: nu
 
 /**
  * How large the terminal must have been that got this output: the furthest places the
- * cursor was sent to, and the longest line. The Hub does not keep the size.
+ * cursor was sent to, and the longest line. The server does not keep the size.
  */
 export function extent(output: Uint8Array): { cols: number; rows: number } {
   let x = 0, cols = 0, rows = 0;

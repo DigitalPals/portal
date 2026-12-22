@@ -1,8 +1,8 @@
 import type { JSX } from "solid-js";
 
-// OS marks and brand colours, as on the desktop (DetectedOs in src/config/hosts.rs).
-const icons = import.meta.glob<string>("../../../assets/icons/os/*.svg", { eager: true, query: "?url", import: "default" });
-const url = (file: string) => icons[`../../../assets/icons/os/${file}.svg`]!;
+// OS marks and brand colours.
+const icons = import.meta.glob<string>("../icons/os/*.svg", { eager: true, query: "?url", import: "default" });
+const url = (file: string) => icons[`../icons/os/${file}.svg`]!;
 
 export const OS: Record<string, [label: string, color: string, file?: string]> = {
   freebsd: ["FreeBSD", "#ab2228"], openbsd: ["OpenBSD", "#c9a21a"], netbsd: ["NetBSD", "#d97300"],

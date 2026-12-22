@@ -8,7 +8,6 @@ import { plural } from "../lib/text";
 import { Button } from "../ui/controls";
 import { Dialog } from "../ui/Dialog";
 import { Toasts } from "../ui/toast";
-import { startDevices } from "../vault/devices";
 import { clearKeys } from "../vault/store";
 import { startVault } from "../vault/vault";
 import { Login } from "./Login";
@@ -28,7 +27,7 @@ export function App(): JSX.Element {
   createEffect(() => { const now = session(); if (now.state === "signed-out" && now.chosen) dropUnsaved(); });
   // Also when the sign-in ended while this page was closed.
   createEffect(() => { if (session().state === "signed-out") clearKeys().catch(() => {}); });
-  // The changes made it to the Hub while the question was open.
+  // The changes made it to the server while the question was open.
   createEffect(() => { if (leaving() && !unsaved()) answer(true); });
   onMount(check);
   return (
@@ -36,7 +35,7 @@ export function App(): JSX.Element {
       <Show when={user()} keyed fallback={<Gate />}>{(id) => <SignedIn user={id} />}</Show>
       <Show when={leaving()}>
         <Dialog title="Sign out without saving?" onClose={() => answer(false)}
-          description={`${plural(unsaved(), "change is", "changes are")} not on your Hub yet. Signing out now loses ${unsaved() === 1 ? "it" : "them"}.`}
+          description={`${plural(unsaved(), "change is", "changes are")} not saved yet. Signing out now loses ${unsaved() === 1 ? "it" : "them"}.`}
           footer={<>
             <Button autofocus onClick={() => answer(false)}>Stay signed in</Button>
             <Button variant="danger" onClick={() => answer(true)}>Sign out</Button>
@@ -47,7 +46,7 @@ export function App(): JSX.Element {
 }
 
 function SignedIn(props: { user: string }): JSX.Element {
-  const stops = [startSync(props.user), startVault(), startDevices(), startSessions()];
+  const stops = [startSync(props.user), startVault(), startSessions()];
   onCleanup(() => stops.forEach((stop) => stop()));
   return <Shell />;
 }
@@ -73,7 +72,7 @@ function Connecting(): JSX.Element {
   const [slow, setSlow] = createSignal(false);
   const timer = setTimeout(() => setSlow(true), 400);
   onCleanup(() => clearTimeout(timer));
-  return <Show when={slow()}><main class="gate"><img src="/icon.svg" alt="" /><p role="status">Connecting to your Hub</p></main></Show>;
+  return <Show when={slow()}><main class="gate"><img src="/icon.svg" alt="" /><p role="status">Connecting to Portal</p></main></Show>;
 }
 
 function Unreachable(): JSX.Element {
@@ -102,8 +101,8 @@ function Unreachable(): JSX.Element {
   return (
     <main class="gate">
       <img src="/icon.svg" alt="" />
-      <h1>Can't reach your Hub</h1>
-      <p>{(session() as Extract<SessionState, { state: "unreachable" }>).message.replace(/^Can't reach your Hub\. /, "")} Portal keeps trying.</p>
+      <h1>Can't reach Portal</h1>
+      <p>{(session() as Extract<SessionState, { state: "unreachable" }>).message.replace(/^Can't reach Portal\. /, "")} Portal keeps trying.</p>
       <Button variant="primary" icon="refresh" busy={busy()} onClick={() => { setBusy(true); void attempt().finally(() => setBusy(false)); }}>Try again</Button>
     </main>
   );

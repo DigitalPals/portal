@@ -27,7 +27,7 @@ export async function checkSession(): Promise<void> {
     setSession({ state: "signed-in", user: await api<User>("GET", "/api/web/session", undefined, AbortSignal.timeout(15_000)) });
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) setSession({ state: "signed-out" });
-    // The data layer copes with a Hub that is away, so an open app stays as it is.
+    // The data layer copes with a server that is away, so an open app stays as it is.
     else if (session().state !== "signed-in") setSession({ state: "unreachable", message: (error as Error).message });
   }
 }
@@ -66,7 +66,7 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
       id: credential.id,
       rawId: toBase64Url(credential.rawId),
       type: credential.type,
-      // The answer for the vault stays here: the Hub must never have it.
+      // The answer for the vault stays here: the server must never have it.
       extensions: {},
       response: {
         clientDataJSON: toBase64Url(response.clientDataJSON),
@@ -87,14 +87,14 @@ export const guardSignOut = (guard: () => Promise<boolean>): void => { mayLeave 
 
 const leave = () => { setSessionKey(""); setSession({ state: "signed-out", chosen: true }); };
 
-/** Without its key the cookie opens nothing, so this works without the Hub too. */
+/** Without its key the cookie opens nothing, so this works without the server too. */
 export async function signOut(): Promise<void> {
   if (!await mayLeave()) return;
   await request("DELETE", "/api/web/session", undefined, AbortSignal.timeout(5000)).catch(() => {});
   leave();
 }
 
-/** Ends the sign-in of every browser, this one included. Only the Hub can do that, so it throws when the Hub is away. */
+/** Ends the sign-in of every browser, this one included. Only the server can do that, so it throws when the server is away. */
 export async function signOutEverywhere(): Promise<void> {
   if (!await mayLeave()) return;
   await request("DELETE", "/api/web/session?everywhere=true", undefined, AbortSignal.timeout(15_000));

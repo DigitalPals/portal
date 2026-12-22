@@ -1,5 +1,5 @@
 import { createResource, For, Show, type JSX } from "solid-js";
-import type { HubSession } from "../api/types";
+import type { Session } from "../api/types";
 import { quickConnect } from "../data/connect";
 import { sessionName } from "../data/names";
 import { theme } from "../data/prefs";
@@ -11,7 +11,7 @@ import { Button, Dialog, toast } from "../ui";
 const LIMIT = 256 * 1024;
 
 /** The last output of an ended session: read, select, copy. */
-export function OutputDialog(props: { session: HubSession; onClose: () => void }): JSX.Element {
+export function OutputDialog(props: { session: Session; onClose: () => void }): JSX.Element {
   const [output] = createResource(async () => {
     const [bytes, { transcript }] = await Promise.all([sessionOutput(props.session.session_id, LIMIT), import("../terminal/transcript")]);
     return { lines: await transcript(bytes, theme()), cut: bytes.length >= LIMIT };

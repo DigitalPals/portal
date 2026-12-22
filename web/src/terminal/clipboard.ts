@@ -1,8 +1,8 @@
 import { errorText } from "../lib/util";
 
-// Copying, pasting and turning images into something the Hub accepts.
+// Copying, pasting and turning images into something the server accepts.
 
-/** In bytes. As base64 it has to fit in one WebSocket message, of which the Hub accepts 64 MiB. */
+/** In bytes. As base64 it has to fit in one WebSocket message, of which the server accepts 64 MiB. */
 export const MAX_IMAGE = 48_000_000;
 
 /** False when the browser refused, for example without a recent click or key press. */
@@ -49,7 +49,7 @@ export async function readClipboard(): Promise<Pasted> {
   }
 }
 
-/** The Hub takes PNG only. */
+/** The server takes PNG only. */
 export async function toPng(image: Blob): Promise<Blob> {
   if (image.type === "image/png") return image;
   const bitmap = await createImageBitmap(image).catch(() => { throw new Error("This image can't be read."); });

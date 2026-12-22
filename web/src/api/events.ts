@@ -1,6 +1,6 @@
 import { request } from "./http";
 
-// Event streams from the Hub. EventSource cannot send the session key, so they are read with fetch.
+// Event streams from the server. EventSource cannot send the session key, so they are read with fetch.
 
 /** Takes a text/event-stream in pieces of any size and calls `emit` for each whole event. */
 export function eventParser(emit: (type: string, data: string) => void): (text: string) => void {
@@ -23,10 +23,10 @@ export function eventParser(emit: (type: string, data: string) => void): (text: 
   };
 }
 
-/** The Hub sends a comment every 15 seconds. A stream that is silent for longer lost its connection. */
+/** The server sends a comment every 15 seconds. A stream that is silent for longer lost its connection. */
 const SILENCE = 45_000;
 
-/** Ends when the Hub closes the stream, and throws when it breaks, cannot be opened or `signal` stops it. */
+/** Ends when the server closes the stream, and throws when it breaks, cannot be opened or `signal` stops it. */
 export async function readEvents(path: string, signal: AbortSignal, onEvent: (type: string, data: string) => void): Promise<void> {
   const stream = new AbortController();
   const stop = () => stream.abort();

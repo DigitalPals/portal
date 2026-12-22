@@ -3,23 +3,22 @@ import { prefs, setPref } from "../data/prefs";
 import { activeSessions } from "../data/sessions";
 import { currentPage, currentTab, go, hrefOf, titleOf, type Page } from "../lib/router";
 import { Icon, type IconName } from "../ui/Icon";
-import { waitingDevices } from "../vault/devices";
 
-/** `news` shows a dot, `count` a number. Both are read out with the name. */
-const NAV: { page: Page; icon: IconName; count?: () => number; news?: () => string | false }[] = [
+/** `count` shows a number, which is read out with the name. */
+const NAV: { page: Page; icon: IconName; count?: () => number }[] = [
   { page: "hosts", icon: "server" },
   { page: "sessions", icon: "stack", count: () => activeSessions().length },
   { page: "snippets", icon: "code" },
-  { page: "vault", icon: "key", news: () => waitingDevices() > 0 && "a device waits for your approval" },
+  { page: "vault", icon: "key" },
   { page: "settings", icon: "settings" },
 ];
 
 const NavItem = (props: { item: (typeof NAV)[number]; collapsed?: boolean }): JSX.Element => {
-  const { page, icon, count, news } = props.item;
+  const { page, icon, count } = props.item;
   const title = titleOf(page);
-  const label = () => [title, count?.() && `${count()} running`, news?.()].filter(Boolean).join(", ");
+  const label = () => [title, count?.() && `${count()} running`].filter(Boolean).join(", ");
   return (
-    <a class="nav-item" href={hrefOf({ page })} aria-current={currentPage() === page ? "page" : undefined} title={props.collapsed || news?.() ? label() : undefined} aria-label={label()}
+    <a class="nav-item" href={hrefOf({ page })} aria-current={currentPage() === page ? "page" : undefined} title={props.collapsed ? label() : undefined} aria-label={label()}
       onClick={(event) => {
         if (event.metaKey || event.ctrlKey || event.shiftKey) return;
         event.preventDefault();
@@ -28,12 +27,11 @@ const NavItem = (props: { item: (typeof NAV)[number]; collapsed?: boolean }): JS
       <Icon name={icon} />
       <span class="nav-label">{title}</span>
       <Show when={count?.()}>{(running) => <span class="count">{running()}</span>}</Show>
-      <Show when={news?.()}><span class="dot" data-tone="warn" /></Show>
     </a>
   );
 };
 
-// Like Portal desktop: in a small window only the icons, whatever the preference is.
+// In a small window only the icons, whatever the preference is.
 const small = matchMedia("(max-width: 860px)");
 const [tight, setTight] = createSignal(small.matches);
 small.addEventListener("change", () => setTight(small.matches));

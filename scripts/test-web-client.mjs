@@ -1,18 +1,18 @@
 // End-to-end check of the web client in a real Chromium browser against a real
-// Hub and a real SSH server: passkey sign-in, which also opens the vault, a new
-// host, a key that Portal desktop locked, signing in with a vault key, the host key
-// question, typing, resuming after a reload and after a Hub restart, an edit made
-// while the Hub is away, signing out and back in. A service on another port of the
-// Hub's host tries to use the session cookie.
+// Portal server and a real SSH server: passkey sign-in, which also opens the vault, a new
+// host, a key that the old desktop app locked, signing in with a vault key, the host key
+// question, typing, resuming after a reload and after a server restart, an edit made
+// while the server is away, signing out and back in. A service on another port of the
+// server's host tries to use the session cookie.
 //
-//   npm ci --prefix web && npm run build --prefix web && cargo build -p portal-hub
-//   nix develop --command node scripts/test-web-client.mjs target/debug/portal-hub
+//   npm ci --prefix web && npm run build --prefix web && cargo build -p portal
+//   nix develop --command node scripts/test-web-client.mjs target/debug/portal
 //
 // Needs sshd, dtach and script (the Nix shell has them) and Chromium; CHROME sets
 // its path. SHOTS=folder saves screenshots. Runs only local processes and removes
 // their temporary directories.
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
@@ -21,11 +21,11 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { openChromium, sleep } from "./chromium.mjs";
 
-const HUB = process.argv[2] || "target/debug/portal-hub";
-const fixture = JSON.parse(readFileSync(new URL("../hub/contracts/portal-hub/v2/fixtures/vault-key-desktop.json", import.meta.url)));
+const PORTAL = process.argv[2] || "target/debug/portal";
+const fixture = JSON.parse(readFileSync(new URL("../server/contracts/v2/fixtures/vault-key-desktop.json", import.meta.url)));
 const web = createRequire(new URL("../web/package.json", import.meta.url));
 const [{ argon2id }, { xchacha20poly1305 }] = await Promise.all(["hash-wasm", "@noble/ciphers/chacha.js"].map((name) => import(web.resolve(name))));
-/** What the desktop does with its own vault secret. */
+/** What the old desktop app did with its own vault secret. */
 async function open({ kdf, salt_base64, nonce_base64, ciphertext_base64 }, password) {
   const [salt, nonce, ciphertext] = [salt_base64, nonce_base64, ciphertext_base64].map((text) => new Uint8Array(Buffer.from(text, "base64")));
   const key = await argon2id({ password, salt, parallelism: kdf.parallelism, iterations: kdf.iterations, memorySize: kdf.memory_kib, hashLength: 32, outputType: "binary" });
@@ -35,23 +35,23 @@ const keyFile = await open(fixture.key.encryption, fixture.vault_secret);
 const user = userInfo().username;
 const freePort = () => new Promise((resolve) => { const server = createServer().listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(() => resolve(port)); }); });
 const [port, sshPort] = [await freePort(), await freePort()];
-const origin = `http://portal-hub.localhost:${port}`;
+const origin = `http://portal.localhost:${port}`;
 const local = `http://127.0.0.1:${port}`;
 // Not tmpdir(): the Nix shell's is too long for the path of a Unix socket.
 const state = mkdtempSync("/tmp/ph-");
-const env = { ...process.env, PORTAL_HUB_RUN_DIR: join(state, "run"), PORTAL_HUB_PUBLIC_URL: origin };
+const env = { ...process.env, PORTAL_RUN_DIR: join(state, "run"), PORTAL_PUBLIC_URL: origin };
 delete env.SSH_ORIGINAL_COMMAND;
 delete env.SSH_AUTH_SOCK;
-let hub, sshd, browser, neighbour;
+let portal, sshd, browser, neighbour;
 const check = (ok, message) => { if (!ok) throw new Error("FAILED: " + message); console.log("ok -", message); };
 const js = JSON.stringify;
 
-async function startHub() {
-  hub = spawn(HUB, ["--state-dir", join(state, "data"), "web", "--bind", `127.0.0.1:${port}`, "--public-url", origin], { env, stdio: ["ignore", "ignore", "inherit"] });
+async function startServer() {
+  portal = spawn(PORTAL, ["--state-dir", join(state, "data"), "web", "--bind", `127.0.0.1:${port}`, "--public-url", origin], { env, stdio: ["ignore", "ignore", "inherit"] });
   for (let i = 0; i < 100; i++) {
     try { return await (await fetch(`${local}/api/info`)).json(); } catch { await sleep(50); }
   }
-  throw new Error("the Hub did not start");
+  throw new Error("the server did not start");
 }
 const stop = async (child) => { if (child && child.exitCode === null) { const gone = new Promise((resolve) => child.once("exit", resolve)); child.kill("SIGTERM"); await Promise.race([gone, sleep(5000)]); } };
 
@@ -68,11 +68,11 @@ function startSsh() {
 
 try {
   startSsh();
-  const info = await startHub();
-  check(info.capabilities.web_client, "this Hub contains the web client");
+  const info = await startServer();
+  check(info.capabilities.web_client, "this server contains the web client");
 
   browser = await openChromium("--window-size=1280,800");
-  const { page, evaluate, waitFor, navigate, addAuthenticator, passkeys, problems } = browser;
+  const { page, evaluate, waitFor, navigate, addAuthenticator, anotherDevice, passkeys, problems } = browser;
   const shot = async (name) => { if (process.env.SHOTS) writeFileSync(join(process.env.SHOTS, `${name}.png`), Buffer.from((await page("Page.captureScreenshot")).data, "base64")); };
   const find = (selector, text) => `[...document.querySelectorAll(${js(selector)})].find((node) => node.checkVisibility() && !node.disabled && [node.innerText, node.ariaLabel, node.title].some((name) => name?.trim().startsWith(${js(text)})))`;
   const click = async (text, selector = "button, a") => {
@@ -87,35 +87,26 @@ try {
     await waitFor(`(() => { const label = ${find("label", label)}; const input = label && document.getElementById(label.htmlFor); if (!input) return; input.focus(); input.select?.(); return true; })()`, `the field "${label}"`);
     await type(value);
   };
-  /** The terminal is a canvas, so read what the Hub recorded, through the page's own session. */
+  /** The terminal is a canvas, so read what the server recorded, through the page's own session. */
   const output = () => evaluate(`(async () => { const headers = { "X-Portal-Key": localStorage.getItem("portal.key") }; const { sessions } = await (await fetch("/api/sessions?active=true", { headers })).json(); return sessions.length ? (await fetch("/api/sessions/" + sessions[0].session_id + "/output", { headers })).text() : ""; })()`);
   const printed = async (text, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if ((await output()).includes(text)) return true; throw new Error(`"${text}" was not printed: ${js((await output()).slice(-400))}`); };
   /** A new shell shows something first. What is typed earlier can get lost. */
   const prompt = async () => { for (let i = 0; i < 100 && !(await output()); i++) await sleep(100); };
   const connected = () => waitFor("document.activeElement?.classList.contains('xterm-helper-textarea') && !document.querySelector('.term:not([hidden]) :is(.term-cover, .term-pill, .term-ended)')", "a connected terminal with the focus", 20000);
 
-  // 1. A new Hub sends visitors to setup. The desktop's setup link makes the passkey.
-  check(new URL((await fetch(local, { redirect: "manual" })).headers.get("location"), origin).pathname === "/admin", "a Hub without an owner does not show the client");
+  // 1. A new server asks for setup. The link of the installer makes the passkey.
+  check((await (await fetch(local)).text()).includes("Create your passkey."), "a server without an owner does not show the client");
   await addAuthenticator();
-  const { token } = JSON.parse(execFileSync(HUB, ["--state-dir", join(state, "data"), "owner-setup", "--json", "--username", "e2e-owner"], { env }));
-  const verifier = randomBytes(32).toString("base64url");
-  // The desktop's loopback address. Nobody listens there: the code is read from the address bar.
-  const redirect_uri = `http://127.0.0.1:${await freePort()}/callback`;
-  const oauth = new URLSearchParams({ response_type: "code", client_id: "portal-desktop", redirect_uri, state: randomBytes(24).toString("base64url"), code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
-  await navigate(`${origin}/setup?${oauth}#token=${token}`);
+  const { token } = JSON.parse(execFileSync(PORTAL, ["--state-dir", join(state, "data"), "owner-setup", "--json", "--username", "e2e-owner"], { env }));
+  await navigate(`${origin}/setup#token=${token}`);
   await waitFor("!document.getElementById('setup-form').hidden", "the setup form");
   await evaluate("document.getElementById('setup-button').click()");
-  let code;
-  for (let i = 0; i < 100 && !code; i++) {
-    const { currentIndex, entries } = await page("Page.getNavigationHistory");
-    code = entries.slice(0, currentIndex + 1).map((entry) => URL.parse(entry.url)?.searchParams.get("code")).find(Boolean);
-    await sleep(100);
-  }
-  const tokens = await (await fetch(`${local}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri, client_id: "portal-desktop", code_verifier: verifier }) })).json();
-  const desktop = async (method, path, body) => { const response = await fetch(local + path, { method, headers: { authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json" }, body: body && js(body) }); if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`); return response.json(); };
-  const profile = async () => (await desktop("GET", "/api/sync/v2")).services;
-  check(tokens.access_token, "the desktop is signed in");
-  await desktop("PUT", "/api/sync/v2", { services: { vault: { expected_revision: (await profile()).vault.revision, payload: { keys: [fixture.key], secrets: [] }, tombstones: [] } } });
+  await see("Your passkey is ready.");
+  // Another device of the owner, which watches what the browser saves.
+  const device = await anotherDevice(origin);
+  const elsewhere = async (method, path, body) => { const response = await fetch(local + path, { method, headers: { ...device, "content-type": "application/json" }, body: body && js(body) }); if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`); return response.json(); };
+  const profile = async () => (await elsewhere("GET", "/api/sync/v2")).services;
+  await elsewhere("PUT", "/api/sync/v2", { services: { vault: { expected_revision: (await profile()).vault.revision, payload: { keys: [fixture.key], secrets: [] }, tombstones: [] } } });
 
   // 2. The client signs in with the same passkey and never sees a token.
   problems.length = 0;
@@ -135,7 +126,7 @@ try {
   let cookie = "";
   neighbour = createHttpServer(({ headers }, response) => { cookie ||= headers.cookie ?? ""; response.end("neighbour"); });
   await new Promise((resolve) => neighbour.listen(0, "127.0.0.1", resolve));
-  await navigate(`http://portal-hub.localhost:${neighbour.address().port}/`);
+  await navigate(`http://portal.localhost:${neighbour.address().port}/`);
   const replay = (path, more = {}) => new Promise((resolve, reject) => {
     httpRequest(local + path, { headers: { cookie, origin, "sec-fetch-site": "same-origin", ...more } }, (response) => { response.resume(); resolve(response.statusCode); })
       .on("upgrade", (response, socket) => { socket.destroy(); resolve(response.statusCode); }).on("error", reject).end();
@@ -156,11 +147,11 @@ try {
   await shot("2-new-host");
   await click("Save and connect");
 
-  // 4. Portal desktop locked its key with a secret of its own. The key file opens it, once.
+  // 4. The old desktop app locked its key with a secret of its own. The key file opens it, once.
   await see("Your passkey can't open this key");
   await shot("3-locked-key");
   const saved = (await profile()).hosts.payload.hosts;
-  check(saved.length === 1 && saved[0].hostname === "127.0.0.1" && saved[0].port === sshPort && saved[0].username === user && saved[0].auth.vault_key_id === fixture.key.id, "the desktop receives the new host");
+  check(saved.length === 1 && saved[0].hostname === "127.0.0.1" && saved[0].port === sshPort && saved[0].username === user && saved[0].auth.vault_key_id === fixture.key.id, "another device receives the new host");
   await click("Choose key file");
   await field("Private key", keyFile);
   await click("Unlock key");
@@ -172,9 +163,9 @@ try {
   await connected();
   check(passkeys.used === 1, "the browser signs in with the vault key, without another question");
   const [theirs, ours] = (await profile()).vault.payload.keys;
-  check(js(theirs) === js(fixture.key) && ours.fingerprint === fixture.key.fingerprint && await open(ours.encryption, fixture.vault_secret).then(() => false, () => true), "the desktop keeps its own entry, and the browser's has another secret");
+  check(js(theirs) === js(fixture.key) && ours.fingerprint === fixture.key.fingerprint && await open(ours.encryption, fixture.vault_secret).then(() => false, () => true), "the old entry stays, and the browser's has another secret");
   const kept = await evaluate(`fetch("/api/vault/passkeys", { headers: { "X-Portal-Key": ${js(key)} } }).then((response) => response.json())`);
-  check(kept.passkeys.length === 1 && kept.passkeys[0].sealed_secret && js(Object.keys(kept.passkeys[0]).sort()) === js(["credential_id", "sealed_secret"]), "the Hub has the vault's secret only as the passkey sealed it");
+  check(kept.passkeys.length === 1 && kept.passkeys[0].sealed_secret && js(Object.keys(kept.passkeys[0]).sort()) === js(["credential_id", "sealed_secret"]), "the server has the vault's secret only as the passkey sealed it");
   await type("echo $((6 * 7))-first");
   await enter();
   check(await printed("42-first"), "typing reaches the shell");
@@ -201,22 +192,22 @@ try {
   await sleep(500);
   await shot("7-sessions");
 
-  // 7. A Hub restart ends its sessions. The tab says so instead of starting a new shell.
+  // 7. A restart of the server ends its sessions. The tab says so instead of starting a new shell.
   await click("test server", ".tab, [role=tab]");
   await connected();
   await click("Snippets");
   await see("New snippet");
-  await stop(hub);
-  // The Hub is away. An edit waits in the page and arrives when the Hub is back.
+  await stop(portal);
+  // The server is away. An edit waits in the page and arrives when the server is back.
   await click("New snippet");
   await field("Name", "Made offline");
   await field("Command", "uptime");
   await click("Save");
   await sleep(1000);
-  await startHub();
+  await startServer();
   const arrived = async () => (await profile()).snippets.payload.snippets.some((snippet) => snippet.name === "Made offline" && snippet.command === "uptime");
   for (let i = 0; i < 100 && !(await arrived()); i++) await sleep(100);
-  check(await arrived(), "an edit made while the Hub is away is saved when it is back");
+  check(await arrived(), "an edit made while the server is away is saved when it is back");
   await waitFor("!document.querySelector('dialog[open]')", "the closed editor");
   await click("test server", ".tab, [role=tab]");
   await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the session after a restart", 25000);
@@ -235,7 +226,7 @@ try {
   await click("Settings");
   await click("Sign out");
   await see("Sign in with passkey");
-  check(await replay("/api/sync/v2", { "x-portal-key": key }) === 401 && await evaluate("localStorage.getItem('portal.key')") === null, "signing out ends the session on the Hub");
+  check(await replay("/api/sync/v2", { "x-portal-key": key }) === 401 && await evaluate("localStorage.getItem('portal.key')") === null, "signing out ends the session on the server");
   await shot("9-signed-out");
 
   // 9. The passkey is all it takes to come back, keys included.
@@ -294,6 +285,6 @@ try {
 } finally {
   neighbour?.close();
   neighbour?.closeAllConnections();
-  await Promise.all([browser?.close(), stop(hub), stop(sshd)]);
+  await Promise.all([browser?.close(), stop(portal), stop(sshd)]);
   rmSync(state, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

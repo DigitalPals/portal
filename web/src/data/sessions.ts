@@ -1,14 +1,14 @@
 import { batch, createEffect, createRoot, createSignal, on } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 import { ApiError, api, request } from "../api/http";
-import type { HubSession } from "../api/types";
+import type { Session } from "../api/types";
 import { currentPage } from "../lib/router";
 import { tabs } from "./tabs";
 
-// Sessions known to the Hub: running ones, and ended ones until the Hub prunes them.
-const [state, setState] = createStore<{ ready: boolean; error?: string; list: HubSession[] }>({ ready: false, list: [] });
-export { state as hubSessions };
-export const activeSessions = (): HubSession[] => state.list.filter((session) => session.active);
+// Sessions known to the server: running ones, and ended ones until the server prunes them.
+const [state, setState] = createStore<{ ready: boolean; error?: string; list: Session[] }>({ ready: false, list: [] });
+export { state as allSessions };
+export const activeSessions = (): Session[] => state.list.filter((session) => session.active);
 
 /** Ticks every 30 seconds, for relative times. */
 const [clock, setClock] = createSignal(Date.now());
@@ -22,7 +22,7 @@ async function read(mine: number): Promise<void> {
   do {
     again = false;
     try {
-      const { sessions } = await api<{ sessions: HubSession[] }>("GET", "/api/sessions");
+      const { sessions } = await api<{ sessions: Session[] }>("GET", "/api/sessions");
       if (mine !== generation) return;
       batch(() => {
         setState("list", reconcile(sessions, { key: "session_id", merge: true }));

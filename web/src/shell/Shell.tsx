@@ -1,6 +1,6 @@
 import { createEffect, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { openSession, tabTitle } from "../data/names";
-import { hubSessions, refreshSessions } from "../data/sessions";
+import { allSessions, refreshSessions } from "../data/sessions";
 import { activeTab, tabs } from "../data/tabs";
 import { currentPage, currentTab, go, titleOf } from "../lib/router";
 import { Spinner } from "../ui/controls";
@@ -29,7 +29,7 @@ export function Shell(): JSX.Element {
   const inTerminal = () => currentTab() !== undefined;
   /** A link, a bookmark or the Back button leads to a session without a tab. */
   const missing = () => (activeTab() ? undefined : currentTab());
-  createEffect(on([missing, () => hubSessions.error], ([id]) => { if (id) void attach(id); }));
+  createEffect(on([missing, () => allSessions.error], ([id]) => { if (id) void attach(id); }));
 
   createEffect(() => {
     const tab = activeTab(), page = currentPage();
@@ -56,9 +56,9 @@ export function Shell(): JSX.Element {
 
 async function attach(id: string): Promise<void> {
   await refreshSessions();
-  if (hubSessions.error || currentTab() !== id || activeTab()) return;
-  const session = hubSessions.list.find((item) => item.session_id === id);
+  if (allSessions.error || currentTab() !== id || activeTab()) return;
+  const session = allSessions.list.find((item) => item.session_id === id);
   if (session) return openSession(session);
   go({ page: "hosts" }, true);
-  toast("Your Hub no longer has this session.");
+  toast("Portal no longer has this session.");
 }

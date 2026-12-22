@@ -1,5 +1,4 @@
-import { api } from "../api/http";
-import type { Host, VaultEnrollment, VaultKey } from "../api/types";
+import type { Host, VaultKey } from "../api/types";
 import { plain } from "../data/patch";
 import { edit, sync } from "../data/sync";
 import { now } from "../lib/util";
@@ -7,27 +6,11 @@ import { utf8 } from "./bytes";
 import { encryptInWorker } from "./client";
 import { cleanPrivateKey, keyDetails, type KeyDetails } from "./openssh";
 import { entriesOf, vaultKey, vaultKeys } from "./entries";
-import { ENROLLMENTS, refreshVaultDevices, replaceDevice } from "./devices";
 import { opensKey } from "./closed";
 import { confirmVault, currentSecret, renewVault } from "./vault";
-import { wrapSecret } from "./wrap";
 
-// What the vault page and its dialogs change: keys and the access of other devices.
+// What the vault page and its dialogs change.
 // Apart from vault.ts, because the first load does not need it.
-
-/** `reviewed` is the request as the owner saw it: only the key behind the code on the screen gets the secret. */
-export async function approveDevice(reviewed: Pick<VaultEnrollment, "id" | "public_key_der_base64">): Promise<void> {
-  await confirmVault();
-  // Read again: the list can be old, and only a waiting request may get the secret.
-  const { id } = reviewed;
-  const enrollment = await api<VaultEnrollment>("GET", `${ENROLLMENTS}/${id}`);
-  replaceDevice(enrollment);
-  if (enrollment.public_key_der_base64 !== reviewed.public_key_der_base64) throw new Error("The code of this request changed while you looked at it. Someone may have tampered with it: refuse it, and ask again on that device.");
-  if (enrollment.status !== "pending") throw new Error(`This request is already ${enrollment.status}.`);
-  if (enrollment.public_key_algorithm !== "RSA-OAEP-SHA256") throw new Error("This device asks for access in a way this version does not support.");
-  const encrypted = await wrapSecret(reviewed.public_key_der_base64, currentSecret());
-  replaceDevice(await api<VaultEnrollment>("POST", `${ENROLLMENTS}/${id}/approve`, { encrypted_secret_base64: encrypted }));
-}
 
 const NO_NAME = "Enter a name.";
 const details = async (privateKey: string) => {
@@ -58,7 +41,7 @@ export async function addVaultKey(name: string, privateKey: string): Promise<voi
 
 /**
  * Make a key usable here that this vault secret does not open, from its key file.
- * What the other client wrote stays as it is, so that client can go on using it.
+ * The old entry stays as it is: hosts name it.
  */
 export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise<void> {
   const { text, found } = await details(privateKey);
@@ -70,7 +53,7 @@ export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise
   // Another browser can have done it already.
   const entry = there && await opensKey(there) ? undefined : await encrypted(`${key.name} (browser)`, text, found);
   await edit("vault", ({ keys }) => {
-    // The desktop leaves the fingerprint out for a key with a passphrase. It is what makes the entries one key.
+    // The old desktop app left the fingerprint out for a key with a passphrase. It is what makes the entries one key.
     const first = keys.find((item) => item.id === key.id);
     if (first && !first.fingerprint) Object.assign(first, found, { updated_at: now() });
     if (entry) addTo(keys, entry);
@@ -101,7 +84,6 @@ export async function startNewVault(): Promise<void> {
     if (draft.secrets) draft.secrets = draft.secrets.filter((entry) => !gone.has((entry as { id?: string }).id));
   });
   await renewVault();
-  await refreshVaultDevices().catch(() => {});
 }
 
 /** Hosts that use the key keep their setting; see `hostsUsingKey`. */

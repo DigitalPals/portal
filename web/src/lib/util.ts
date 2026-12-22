@@ -1,4 +1,4 @@
-/** RFC 3339 like the desktop writes it: no fraction when it is zero. */
+/** RFC 3339 with no fraction when it is zero. */
 export const now = (): string => new Date().toISOString().replace(".000Z", "Z");
 
 export const errorText = (error: unknown): string =>

@@ -12,7 +12,7 @@ export type ConnectionState =
   | { status: "connected" }
   /** error: what keeps going wrong, after a few attempts. */
   | { status: "reconnecting"; error?: string }
-  /** gone: the Hub no longer knows the session, for example after a restart. */
+  /** gone: the server no longer knows the session, for example after a restart. */
   | { status: "ended"; gone: boolean }
   /** key: the vault key could not be used; the session can start without it. */
   | { status: "failed"; error: string; key?: boolean };
@@ -30,18 +30,18 @@ export interface Screen {
 export interface ConnectionOptions {
   id: string;
   target: { hostname: string; port: number; username: string };
-  /** The session exists on the Hub already. */
+  /** The session exists on the server already. */
   attach: boolean;
-  /** An earlier terminal may have started the session: ask the Hub first. */
+  /** An earlier terminal may have started the session: ask the server first. */
   unsure?: boolean;
   detectOs: boolean;
   screen: Screen;
   socket(): WebSocket;
-  /** What the Hub knows about the session; undefined when it does not know it. */
+  /** What the server knows about the session; undefined when it does not know it. */
   session(): Promise<{ active: boolean } | undefined>;
-  /** The last output of the session, empty when the Hub keeps none. */
+  /** The last output of the session, empty when the server keeps none. */
   output(bytes: number): Promise<Uint8Array>;
-  /** Asks for the passkey when the vault is not open yet. The Hub only waits seconds for a start, so this comes first. */
+  /** Asks for the passkey when the vault is not open yet. The server only waits seconds for a start, so this comes first. */
   unlock?(): Promise<void>;
   /** Decrypts the key to sign in with. Its result goes into the start message and nowhere else. */
   privateKey?(): Promise<string>;
@@ -54,7 +54,7 @@ export interface ConnectionOptions {
 const HISTORY = 512 * 1024;
 const CATCH_UP = 64 * 1024;
 const ACK = 64 * 1024;
-/** Longest silence while connecting. The Hub itself gives a host 5 seconds to show its key. */
+/** Longest silence while connecting. The server itself gives a host 5 seconds to show its key. */
 const PATIENCE = 20_000;
 /** An answer waits behind an image that is on its way, also in the buffers of the network. */
 const UPLOAD_PATIENCE = 15_000;
@@ -74,18 +74,18 @@ const encoder = new TextEncoder();
 export const backoff = (attempt: number, random = Math.random()): number =>
   Math.min(15_000, 500 * 2 ** attempt) * (0.75 + random / 2);
 
-/** The Hub's error as something to act on. */
+/** The server's error as something to act on. */
 export function explain(message: string, target: { hostname: string; port: number }): string {
   const { hostname, port } = target;
   if (/host key rejected/i.test(message)) return "You did not trust the key of this server, so nothing was sent to it.";
   if (/waiting for host key response/i.test(message)) return "The question about the server's key was not answered within a minute.";
-  if (/not known|no address associated|name resolution|getaddrinfo|nodename nor servname/i.test(message)) return `Your Hub can't find ${hostname}. Check the host name.`;
+  if (/not known|no address associated|name resolution|getaddrinfo|nodename nor servname/i.test(message)) return `Portal can't find ${hostname}. Check the host name.`;
   if (/refused/i.test(message)) return `${hostname} refused the connection on port ${port}. Check the port and that SSH runs there.`;
-  if (/ALLOWED_TARGETS|is not allowed/i.test(message)) return `Your Hub is not allowed to connect to ${hostname}. Its owner decides that with PORTAL_HUB_ALLOWED_TARGETS.`;
-  if (/keyscan|no usable host keys|timed out|no route|unreachable/i.test(message)) return `${hostname} does not answer on port ${port}. Check that it is on and that your Hub can reach it.`;
+  if (/ALLOWED_TARGETS|is not allowed/i.test(message)) return `Portal is not allowed to connect to ${hostname}. The PORTAL_ALLOWED_TARGETS setting on the server decides that.`;
+  if (/keyscan|no usable host keys|timed out|no route|unreachable/i.test(message)) return `${hostname} does not answer on port ${port}. Check that it is on and that Portal can reach it.`;
   if (/invalid target/i.test(message)) return "The host name, port or user name is not valid.";
-  if (/shutting down/i.test(message)) return "Your Hub is restarting. Try again in a moment.";
-  return message ? message[0]!.toUpperCase() + message.slice(1) : "Your Hub could not start the session.";
+  if (/shutting down/i.test(message)) return "Portal is restarting. Try again in a moment.";
+  return message ? message[0]!.toUpperCase() + message.slice(1) : "Portal could not start the session.";
 }
 
 export class Connection {
@@ -106,12 +106,12 @@ export class Connection {
   private unacknowledged = 0;
   /** The session has been seen running, so it must never be started again. */
   private existed: boolean;
-  /** Until the Hub has told which system the host runs. */
+  /** Until the server has told which system the host runs. */
   private askOs: boolean;
-  /** An attempt failed half-way: the Hub may or may not have started the session. */
+  /** An attempt failed half-way: the server may or may not have started the session. */
   private unsure: boolean;
   private started = false;
-  /** The Hub said that the session has ended; its last output may still wait to be shown. */
+  /** The server said that the session has ended; its last output may still wait to be shown. */
   private over = false;
   private withoutKey = false;
   /** Bytes of dtach's "clear the screen" still to remove from the live output. */
@@ -292,7 +292,7 @@ export class Connection {
     this.retryTimer = setTimeout(() => void this.connect(), backoff(this.attempt++));
   }
 
-  /** Give this attempt up when the Hub stays silent. */
+  /** Give this attempt up when the server stays silent. */
   private expectAnswer(): void {
     clearTimeout(this.patienceTimer);
     this.patienceTimer = setTimeout(() => this.retryLater(), PATIENCE);
@@ -375,7 +375,7 @@ export class Connection {
     socket.send(JSON.stringify({
       session_id: options.id, target_host: hostname, target_port: port, target_user: username,
       ...this.sentSize, flow_control: true,
-      // The session may have ended since the Hub was asked. Never start a new one over it.
+      // The session may have ended since the server was asked. Never start a new one over it.
       ...(attach ? { attach_only: true } : {}),
       ...(this.askOs ? { detect_os: true } : {}),
       ...(key ? { private_key: key } : {}),
@@ -416,7 +416,7 @@ export class Connection {
       case "error": {
         const reason = explain(message.message, this.options.target);
         if (/shutting down/i.test(message.message)) this.retryLater(reason);
-        // After the start the Hub closes the socket as well, and that reconnects.
+        // After the start the server closes the socket as well, and that reconnects.
         else if (this.started) break;
         // The session is fine and whatever is wrong can pass. Only a question is not asked again by itself.
         else if (this.existed && !UNANSWERED.test(message.message)) this.retryLater(reason);
@@ -429,7 +429,7 @@ export class Connection {
         break;
       case "host_key_verification": {
         const { type: _, ...question } = message;
-        clearTimeout(this.patienceTimer); // The Hub limits the time for this one.
+        clearTimeout(this.patienceTimer); // The server limits the time for this one.
         this.set({ status: "verify", question });
         break;
       }
@@ -466,7 +466,7 @@ export class Connection {
     this.options.screen.write(data, () => { if (socket === this.socket) this.acknowledge(received); });
   }
 
-  /** The Hub pauses at 512 KiB, so the last bytes of a burst can stay unreported. */
+  /** The server pauses at 512 KiB, so the last bytes of a burst can stay unreported. */
   private acknowledge(bytes: number): void {
     this.unacknowledged += bytes;
     if (this.unacknowledged < ACK) return;
@@ -474,7 +474,7 @@ export class Connection {
     this.unacknowledged = 0;
   }
 
-  /** Bring the terminal up to date with the Hub's log: only what is new when that can be told. */
+  /** Bring the terminal up to date with the server's log: only what is new when that can be told. */
   private async restore(log: Uint8Array): Promise<"rest" | "all"> {
     const at = this.seen.endIn(log);
     if (at < 0) this.seen.clear();

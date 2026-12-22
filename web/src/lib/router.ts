@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 
-// A handful of flat routes; the Hub serves index.html for each of them.
+// A handful of flat routes; the server serves index.html for each of them.
 // `/t/<session id>` is an open terminal tab.
 export type Page = "hosts" | "sessions" | "snippets" | "vault" | "settings";
 export type Route = { page: Page } | { tab: string };

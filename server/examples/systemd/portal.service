@@ -1,0 +1,18 @@
+[Unit]
+Description=Portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=portal
+Group=portal
+Environment=PORTAL_STATE_DIR=/var/lib/portal
+# Set this when using Tailscale Serve or another HTTPS reverse proxy.
+# Environment=PORTAL_PUBLIC_URL=https://portal.example.ts.net
+ExecStart=/usr/local/bin/portal web --bind 127.0.0.1:8080
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

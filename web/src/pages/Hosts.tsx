@@ -1,9 +1,9 @@
 import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
-import type { Host, HubSession } from "../api/types";
+import type { Host, Session } from "../api/types";
 import { connect, parseTarget, quickConnect, splitAddress } from "../data/connect";
 import { hostOs, lastConnected } from "../data/hosts";
 import { openSession, sessionName } from "../data/names";
-import { activeSessions, clock, hubSessions } from "../data/sessions";
+import { activeSessions, clock, allSessions } from "../data/sessions";
 import { refresh, sync } from "../data/sync";
 import { sessionHost, sessionTarget } from "../data/tabs";
 import { bestHost, filterHosts, indexHosts, sections, step, type Arrow, type Section, type Sort } from "../lib/hostlist";
@@ -54,7 +54,7 @@ export function Hosts(): JSX.Element {
   const open = (section: Section) => scores() !== undefined || ![...section.parents.map((group) => group.id), section.id].some((id) => view().collapsed.includes(id));
 
   const running = createMemo(() => {
-    const found = new Map<string, HubSession[]>();
+    const found = new Map<string, Session[]>();
     for (const session of activeSessions()) {
       const key = endpoint(session.target_host, session.target_port, session.target_user);
       found.get(key)?.push(session) ?? found.set(key, [session]);
@@ -128,7 +128,7 @@ export function Hosts(): JSX.Element {
   const [waited, setWaited] = createSignal(false);
   const timer = setTimeout(() => setWaited(true), 700);
   onCleanup(() => clearTimeout(timer));
-  const ready = () => sync.ready && (hubSessions.ready || hubSessions.error !== undefined || waited());
+  const ready = () => sync.ready && (allSessions.ready || allSessions.error !== undefined || waited());
 
   const addHost = ({ left, ...draft }: Partial<Host> & { left?: string } = {}) => openOverlay({ kind: "host", draft, left });
   const openHostMenu = (event: MouseEvent, host: Host) => menu.open(event, () => loadMore().then((more) => more.hostMenu(host, runningOn(host))));
@@ -138,7 +138,7 @@ export function Hosts(): JSX.Element {
     const sessions = createMemo(() => runningOn(host).length);
     const ssh = host.protocol === "ssh";
     return (
-      <div class="host-card" role="listitem" data-host={host.id} data-best={isBest(host.id) ? "" : undefined} data-desktop={ssh ? undefined : ""} hidden={!shown(host.id)}
+      <div class="host-card" role="listitem" data-host={host.id} data-best={isBest(host.id) ? "" : undefined} data-closed={ssh ? undefined : ""} hidden={!shown(host.id)}
         onContextMenu={(event) => openHostMenu(event, host)} onFocusIn={() => setCurrent(host.id)}>
         <button type="button" class="host-main" tabindex={isStop(host.id) ? 0 : -1} onClick={() => connect(host)}>
           <span class="host-tile"><OsTile os={hostOs(host)} /><Show when={sessions()}>{(count) => <span class="dot" data-tone="ok" role="img" aria-label={`${plural(count(), "session")} running`} title={`${plural(count(), "session")} running`} />}</Show></span>
@@ -150,8 +150,8 @@ export function Hosts(): JSX.Element {
           </span>
           <span class="host-line">
             <span class="mono truncate">{ssh ? address(host) : host.hostname}</span>
-            <Show when={!ssh}><span class="badge" title="Remote desktops open in the Portal desktop app.">Desktop app only</span></Show>
-            <Show when={ssh && host.jump_host_id}><span class="badge" data-tone="warn" title="Portal Hub connects to this host directly. The jump host works in the desktop app only.">Skips jump host</span></Show>
+            <Show when={!ssh}><span class="badge" title="Portal can't open remote desktops.">Not supported</span></Show>
+            <Show when={ssh && host.jump_host_id}><span class="badge" data-tone="warn" title="Portal connects to this host directly, without its jump host.">Skips jump host</span></Show>
           </span>
           <Show when={isBest(host.id)}><Kbd keys="↵" /></Show>
         </button>
@@ -232,7 +232,7 @@ export function Hosts(): JSX.Element {
   );
 }
 
-/** One quiet row back into what is still running on the Hub. Newest first, so it keeps its order. */
+/** One quiet row back into what is still running on the server. Newest first, so it keeps its order. */
 function RunningNow(): JSX.Element {
   const list = createMemo(() => [...activeSessions()].sort((a, b) => b.created_at.localeCompare(a.created_at)));
   return (
@@ -275,7 +275,6 @@ const FirstRun = (props: { onAdd: () => void }): JSX.Element => (
     <EmptyState icon="server" title="Add your first host" actions={<Button variant="primary" icon="plus" onClick={() => props.onAdd()}>New host</Button>}>
       A host is a server you sign in to with SSH. To connect just once, type user@hostname above.
     </EmptyState>
-    <p class="first-run-note"><Icon name="device" /><span>Using Portal on your computer? Turn on <strong>Hosts sync</strong> in its Settings under Portal Hub, and your hosts appear here.</span></p>
   </div>
 );
 

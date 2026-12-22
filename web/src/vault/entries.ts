@@ -1,7 +1,7 @@
 import type { VaultKey } from "../api/types";
 import { sync } from "../data/sync";
 
-// Portal desktop encrypts with a secret of its own, and the passkey opens another
+// The old desktop app encrypted with a secret of its own, and the passkey opens another
 // one. A key that both use is therefore in the vault twice, with the same
 // fingerprint, and neither client breaks the entry of the other. People see one key.
 

@@ -4,7 +4,7 @@ import { toast } from "./toast";
 
 export const whenIdle = (run: () => void): void => { (window.requestIdleCallback ?? ((go: () => void) => setTimeout(go, 300)))(run); };
 
-/** After a Hub update the files this page would load next are gone. */
+/** After a server update the files this page would load next are gone. */
 export const isUpdate = (error: unknown): boolean => /module|preload/i.test(String(error));
 export const reload = { label: "Reload", run: () => location.reload() };
 

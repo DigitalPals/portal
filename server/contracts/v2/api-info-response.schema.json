@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://digitalpals.dev/portal/contracts/v2/api-info-response.schema.json",
+  "title": "Portal API v2 info response",
+  "type": "object",
+  "required": ["api_version", "version", "public_url", "capabilities"],
+  "properties": {
+    "api_version": { "const": 2 },
+    "version": { "type": "string", "minLength": 1 },
+    "public_url": { "type": "string", "minLength": 1 },
+    "capabilities": {
+      "type": "object",
+      "required": ["sync_v2", "sync_events", "session_titles", "key_vault", "web_client"],
+      "properties": {
+        "sync_v2": { "type": "boolean" },
+        "sync_events": { "type": "boolean" },
+        "session_titles": { "type": "boolean" },
+        "key_vault": { "type": "boolean" },
+        "web_client": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

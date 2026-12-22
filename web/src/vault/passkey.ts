@@ -1,21 +1,21 @@
 import { fromBase64, fromBase64Url, toBase64, utf8, type Bytes } from "./bytes";
 
 // A passkey can turn a text into a secret that only it can make, the same one every
-// time (the WebAuthn PRF extension). The vault secret is sealed with that. The Hub
+// time (the WebAuthn PRF extension). The vault secret is sealed with that. The server
 // keeps what is sealed; the passkey's answer never leaves this browser.
 
 /** Goes with every sign-in, so that the passkey opens the vault in the same step. */
 export const PRF = { prf: { eval: { first: utf8("Portal vault") } } };
 
 export interface PasskeyKey {
-  /** The ID of the passkey, as browsers and the Hub write it. */
+  /** The ID of the passkey, as browsers and the server write it. */
   credential: string;
   /** Scripts can use it but not read it. */
   key: CryptoKey;
 }
 
-/** Such a passkey was saved somewhere that can't do this, or made before the Hub asked for it. */
-export const CANNOT_OPEN = "Your passkey can sign in, but it can't open a vault. You need a new passkey: choose Reset owner passkey in Portal's Hub setup, or run portal-hub owner-setup --mode reset on the server. Save it in Google Password Manager, iCloud Keychain, 1Password or on a security key.";
+/** Such a passkey was saved somewhere that can't do this, or made before the server asked for it. */
+export const CANNOT_OPEN = "Your passkey can sign in, but it can't open a vault. You need a new passkey: run sudo python3 portal-installer.py passkey --reset on the server. Save it in Google Password Manager, iCloud Keychain, 1Password or on a security key.";
 
 /** The key behind the answer of a passkey. Undefined when the passkey or the browser cannot do this. */
 export async function keyOf(credential: PublicKeyCredential): Promise<PasskeyKey | undefined> {
@@ -35,7 +35,7 @@ export async function askPasskey(ids: string[]): Promise<PasskeyKey> {
   const credential = await navigator.credentials.get({ publicKey: {
     challenge: crypto.getRandomValues(new Uint8Array(32)),
     allowCredentials: ids.map((id) => ({ type: "public-key", id: fromBase64Url(id) })),
-    // The answer depends on it. The Hub asks for it at every sign-in too.
+    // The answer depends on it. The server asks for it at every sign-in too.
     userVerification: "required",
     extensions: PRF,
   } }) as PublicKeyCredential;
@@ -58,7 +58,7 @@ export async function unseal({ key }: PasskeyKey, sealed: string): Promise<Bytes
   return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: all.subarray(0, IV) }, key, all.subarray(IV)));
 }
 
-/** Tells the Hub whether two passkeys get the same secret. It says nothing about the secret, which is random. */
+/** Tells the server whether two passkeys get the same secret. It says nothing about the secret, which is random. */
 export async function secretId(secret: Bytes): Promise<string> {
   const tag = utf8("Portal vault secret ID");
   const text = new Uint8Array(tag.length + secret.length);
@@ -69,7 +69,7 @@ export async function secretId(secret: Bytes): Promise<string> {
   return toBase64(digest.subarray(0, 15));
 }
 
-/** 256 random bits as text, like Portal desktop makes them. */
+/** 256 random bits as text. */
 export function newSecret(): Bytes {
   const random = crypto.getRandomValues(new Uint8Array(32));
   const secret = utf8(toBase64(random));

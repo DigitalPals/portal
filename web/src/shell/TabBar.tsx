@@ -33,7 +33,7 @@ const isRenaming = (tab: Tab) => renaming()?.id === tab.id;
 export function closeTabWithNotice(tab: Tab): void {
   const { id, status } = tab, name = tabName(tab);
   closeTab(id);
-  if (status === "connected" || status === "reconnecting") toast(`${name} keeps running on your Hub.`, { action: { label: "End session", run: () => askToEnd(id, name) } });
+  if (status === "connected" || status === "reconnecting") toast(`${name} keeps running.`, { action: { label: "End session", run: () => askToEnd(id, name) } });
 }
 
 export function TabBar(): JSX.Element {
@@ -114,7 +114,7 @@ export function TabBar(): JSX.Element {
 }
 
 /**
- * Says that the Hub is away or slow, and what is not saved yet. Quiet for the first two
+ * Says that the server is away or slow, and what is not saved yet. Quiet for the first two
  * seconds, and in room that is always there, so nothing flashes or moves.
  */
 function HubState(): JSX.Element {
@@ -124,9 +124,9 @@ function HubState(): JSX.Element {
     const timer = setTimeout(() => setLate(true), 2000);
     onCleanup(() => clearTimeout(timer));
   }));
-  const text = () => `${online() ? "Waiting for" : "Reconnecting to"} your Hub${unsaved() ? `. ${plural(unsaved(), "change waits", "changes wait")}.` : ""}`;
+  const text = () => `${online() ? "Waiting for" : "Reconnecting to"} Portal${unsaved() ? `. ${plural(unsaved(), "change waits", "changes wait")}.` : ""}`;
   return (
-    <span class="hub-state" role="status">
+    <span class="sync-state" role="status">
       <Show when={late()}><span class="banner" title={text()}><span class="dot" data-tone="warn" /><span class="banner-text">{text()}</span></span></Show>
     </span>
   );
