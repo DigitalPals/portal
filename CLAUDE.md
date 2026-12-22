@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Portal is a Linux-first SSH and VNC client with GUI built in Rust using the Iced framework. It features terminal emulation (via alacritty_terminal) for remote and local shells, SFTP file browsing with dual-pane interface, VNC remote desktop with GPU-accelerated rendering, a built-in file viewer (code/images/PDF/markdown), host management with groups, an encrypted key vault, and optional Portal Hub integration (persistent proxied sessions + profile sync).
 
-The Portal ecosystem spans two repos: this one, which holds the desktop client and Portal Hub (`hub/`, the sync/proxy service, plus its deployment in `deploy/hub/`), and Portal Android (`~/Code/portal-android`). The former standalone Portal Hub repo is retired. Portal and Hub share one version and one release. See `AGENTS.md` for the cross-repo workflow, local builds, and the release preflight checklist.
+The Portal ecosystem spans two repos: this one, which holds the desktop client, Portal Hub (`hub/`, the sync/proxy service, plus its deployment in `deploy/hub/`) and the web client that the Hub serves (`web/`, see `web/README.md`), and Portal Android (`~/Code/portal-android`). The former standalone Portal Hub repo is retired. Portal and Hub share one version and one release. See `AGENTS.md` for the cross-repo workflow, local builds, and the release preflight checklist.
 
 ## Testing (fast testing)
 - After a change, run `fast-test` in the repository folder. It tests only what changed since `main` (commits,
@@ -36,6 +36,10 @@ The Portal ecosystem spans two repos: this one, which holds the desktop client a
 ./run.sh dev     # Build and run debug
 ./run.sh check   # Run cargo check and clippy
 cargo test --lib # Run unit tests (integration tests need Docker, see tests/)
+
+# Portal Hub with the web client inside; without the first line it has none
+npm ci --prefix web && npm run build --prefix web
+cargo build -p portal-hub
 ```
 
 Builds run on the local machine. `run.sh` prefers the host Cargo toolchain and

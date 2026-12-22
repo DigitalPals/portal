@@ -273,6 +273,10 @@ yours, reopen Hub setup, select the server and use **Add a passkey** or **Reset
 owner passkey**: Portal creates a new setup link over SSH, so SSH access to the
 server is the recovery path. A reset signs out every device.
 
+To use Portal in a browser, open the Hub's address on any device in your tailnet and
+sign in with the same passkey. The web client opens and resumes terminals and edits
+hosts, snippets and keys.
+
 Reopen Hub setup and pick the saved server to resume an interrupted deployment
 or to manage updates, private backups and removal; Portal checks the server's
 status when you pick it. Open Sessions to resume terminals. **Advanced options**
@@ -312,6 +316,7 @@ protocol. Keep direct SSH access to the Docker host for recovery.
 Build/test the integrated service from this repository root:
 
 ```sh
+npm ci --prefix web && npm run build --prefix web   # the web client, embedded by the next line
 cargo build -p portal-hub
 cargo test -p portal-hub
 python3 -m unittest discover -s deploy/hub/tests -v

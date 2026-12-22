@@ -13,6 +13,9 @@ repository is retired.
 - Hub/runtime: `hub/`, workspace declarations and lockfile in root Cargo files.
 - Deployment: `deploy/hub/`, including Dockerfile, Compose, management helper,
   and deployment helper tests.
+- Web client: `web/`, a browser client of the Hub. The Hub executable embeds its
+  build (`web/dist`); without one the Hub still works and reports
+  `capabilities.web_client: false`.
 - Desktop: `src/`, desktop tests, managed onboarding and SSH management transport.
 - CI, release workflows and root documentation cover both workspace members.
 
@@ -33,7 +36,7 @@ repository is retired.
   previous one. `setup` creates the owner (or enrolls the first passkey of an
   owner from a password-based Hub, erasing its password hash); `add` keeps
   existing passkeys; `reset` replaces all passkeys and revokes every access
-  token, refresh token and authorization code. Forced-command SSH cannot run it.
+  token, refresh token, authorization code and browser session. Forced-command SSH cannot run it.
 - `/setup` reads the token from the URL fragment and may carry an OAuth PKCE
   request; on success it returns an authorization code to that client, so one
   browser visit both creates the passkey and signs the client in.
@@ -43,6 +46,8 @@ repository is retired.
 - Managed containers set `PORTAL_HUB_REQUIRE_BOOTSTRAP=true` (doctor then fails
   until the owner passkey exists) and `PORTAL_HUB_NETWORK_MODE=sidecar`.
 - Normal OAuth/PKCE and existing API v2 remain the application authorization path.
+  Only the embedded web client uses a cookie session, and only from the Hub's own
+  origin.
 - Container replacement terminates current sessions. Detect/reconcile stale
   runtime metadata, and require explicit maintenance consent for live sessions.
 

@@ -22,6 +22,14 @@
       "timeout": 40
     },
     {
+      "name": "web",
+      "about": "Types, unit tests and production build of the web client. The Hub's own tests pass with and without that build, so a change in web/ does not run them.",
+      "when": ["web/**", "assets/icons/os/**", "hub/contracts/**"],
+      "unless": ["web/**/*.md"],
+      "run": "npm ci --prefix web && npm run check --prefix web",
+      "timeout": 10
+    },
+    {
       "name": "hub-deploy",
       "about": "The deployment helper's tests.",
       "when": ["deploy/hub/**"],

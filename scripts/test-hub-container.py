@@ -93,7 +93,9 @@ def main():
                 while time.monotonic() < deadline:
                     result = execute("curl", "-fsS", "http://127.0.0.1:8080/api/info", check=False)
                     if result.returncode == 0:
-                        assert json.loads(result.stdout)["api_version"] == 2
+                        info = json.loads(result.stdout)
+                        assert info["api_version"] == 2
+                        assert info["capabilities"]["web_client"], "The image has no web client"
                         return
                     time.sleep(0.2)
                 raise AssertionError("Hub did not become ready")

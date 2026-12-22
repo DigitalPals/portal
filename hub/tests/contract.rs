@@ -81,7 +81,8 @@ fn api_info_response_contract_matches_hub_capabilities() {
                 "web_proxy": true,
                 "session_titles": true,
                 "key_vault": true,
-                "vault_enrollment": true
+                "vault_enrollment": true,
+                "web_client": true
             },
             "ssh_port": 2222,
             "ssh_username": "portal-hub"
@@ -233,9 +234,62 @@ fn terminal_websocket_contracts_cover_client_and_server_messages() {
             "rows": 30,
             "replay_bytes": 0,
             "detect_os": true,
+            "flow_control": true,
+            "attach_only": false,
             "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\n...\n"
         }),
     );
+    let start = |host: &str, user: &str| {
+        json!({
+            "session_id": session_id,
+            "target_host": host,
+            "target_port": 22,
+            "target_user": user,
+            "cols": 120,
+            "rows": 30
+        })
+    };
+    for (host, user) in [
+        ("192.0.2.7", "john.doe"),
+        ("fe80::1%eth0", "EXAMPLE\\john"),
+        ("::1", "john@example.com"),
+        ("nas_1.lan.", "_backup"),
+        ("host", "John Smith"),
+        ("host", "Jörg"),
+        ("host", "a"),
+    ] {
+        assert_valid("terminal-start-request", start(host, user));
+    }
+    for (host, user) in [
+        ("", "john"),
+        ("-oProxyCommand=id", "john"),
+        ("a,b", "john"),
+        ("*", "john"),
+        ("host name", "john"),
+        ("host/path", "john"),
+        ("host", ""),
+        ("host", "-l"),
+        ("host", "john -x"),
+        ("host", "john\\"),
+        ("host", "john;id"),
+        ("host", "$(id)"),
+        ("host", "john\n"),
+        ("host", "john\u{85}doe"),
+    ] {
+        assert_invalid("terminal-start-request", start(host, user));
+    }
+    assert_valid(
+        "terminal-control-message",
+        json!({ "type": "ack", "bytes": 65536 }),
+    );
+    for bytes in [json!(-1), json!("65536"), json!(null)] {
+        assert_invalid(
+            "terminal-control-message",
+            json!({ "type": "ack", "bytes": bytes }),
+        );
+    }
+    assert_valid("terminal-control-message", json!({ "type": "ping" }));
+    assert_valid("terminal-control-message", json!({ "type": "pong" }));
     assert_valid(
         "terminal-control-message",
         json!({ "type": "started", "session_id": session_id }),

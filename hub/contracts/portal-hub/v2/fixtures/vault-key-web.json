@@ -1,0 +1,26 @@
+{
+  "about": "A vault key encrypted by the web client (web/src/vault/cipher.ts). The key and the secret are throwaways made for this test.",
+  "vault_secret": "6s21XY+Rb/lBwnxwv5yfYbLdH3RwEKTYL/zP+S/z8ZU=",
+  "private_key_sha256": "26d2b14dd920e156396ac54fd6158261271eaa91e7c4e97a3707e0986a078bc1",
+  "key": {
+    "id": "a84b2765-a611-4703-8161-fcb9d41c2dbe",
+    "name": "web fixture",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMpPv1ustSw2GuOCK8MntNlU1uaACkZuXyt9M0dlb7ou",
+    "fingerprint": "SHA256:lYPHuALm7FZeCH1z+MBaDiyNmD6hZr2jQgYuz7qTIxI",
+    "algorithm": "ssh-ed25519",
+    "created_at": "2026-12-21T12:00:00Z",
+    "updated_at": "2026-12-21T12:00:00Z",
+    "encryption": {
+      "kdf": {
+        "algorithm": "Argon2id",
+        "memory_kib": 65536,
+        "iterations": 3,
+        "parallelism": 1
+      },
+      "salt_base64": "bv/PEKuYjFdGrZWObYc9PQ==",
+      "cipher": "XChaCha20Poly1305",
+      "nonce_base64": "G1kaY10LQjh/mrvyVkOoNplqipYZ0yVQ",
+      "ciphertext_base64": "xnpB5wVyFHLPQ/cHBZXnA+NpyXHO36166kuh/0XZy8k3MVf49KFyiPyDF2URUaW4TgHEBmAkyHXjPMcEVmtwdjN5+QMBQ7IQevBzsPSuEVdjCP87fTUS7KDFxB3JbTYwiDmLdtieB145N5pn4qTTwWhS0EskgpBoMkARWJFV7xpqOxlWfQ0WT3b/gE5jha1CENJUHHbikhZri9e1T2JnIEMKPaprOyOk/c/LHM1iA/Wz93Yj+P8mRcBogcp2Wb3nlMspE4RRnUQNCGICDsYNL2rfWofJlK6H7dBx1QUgclfUYy+BWWNnEFpHMro4399au6y7LG7TA1tXHEeIxl9LLvf1i8XljbEWP5YOcgcSFvgn4sBza2NLfbkhaUuqO8bSb8L3c6zIaqheHKKepFb1/tm+0RUaUXl+SsFhqASbxAtptGwe6qeyxR17GosSV0DnE9i6OkJ6MwyXoChFm3L+vpyMy6TGXmUMAvKmP3VaA0ffcykIwOr4kLodukHVaQ6i+lupQhOnn2nputGKUMeQaTEL9yYL7Z5QSWEKr18ZyA=="
+    }
+  }
+}

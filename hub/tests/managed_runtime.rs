@@ -1,12 +1,14 @@
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+mod common;
 
 struct Fixture {
     root: PathBuf,
@@ -75,27 +77,9 @@ impl Fixture {
     }
 
     fn start_web(&mut self) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        self.server = Some(
-            self.command()
-                .args(["web", "--bind", &format!("127.0.0.1:{port}")])
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return port;
-            }
-            assert!(
-                self.server.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "web server exited at startup"
-            );
-            assert!(Instant::now() < deadline, "web startup timeout");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let (server, port) = common::start_web(|| self.command());
+        self.server = Some(server);
+        port
     }
 
     fn stop_web(&mut self) {
@@ -278,16 +262,7 @@ fn concurrent_setup_links_leave_exactly_one_valid_link() {
 fn web_never_creates_an_owner_and_sees_cli_changes_without_restart() {
     let mut fixture = Fixture::new();
     let port = fixture.start_web();
-    let request = |method: &str, path: &str, body: &str| {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        reply
-    };
+    let request = |method: &str, path: &str, body: &str| http(port, method, path, "", body);
     let password =
         json!({"username":"public-owner", "password":"unique-test-password"}).to_string();
     for path in ["/auth/register", "/auth/login"] {
@@ -313,8 +288,254 @@ fn web_never_creates_an_owner_and_sees_cli_changes_without_restart() {
         fixture.status(),
         json!({"owner_exists":true, "owner_ready":true})
     );
-    assert!(request("GET", "/", "").contains("Portal Hub is running"));
+    let home = request("GET", "/", "");
+    if has_web_client(port) {
+        assert!(home.contains("<div id=\"root\">"), "{home}");
+    } else {
+        assert!(home.contains("Portal Hub is running"), "{home}");
+        assert!(home.contains("This build has no web client."), "{home}");
+    }
     fixture.stop_web();
+}
+
+/// One request on its own connection. `headers` are whole lines with CR LF.
+fn http(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{}", body.len(), body).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+fn has_web_client(port: u16) -> bool {
+    let info = http(port, "GET", "/api/info", "", "");
+    let info: Value = serde_json::from_str(info.split_once("\r\n\r\n").unwrap().1).unwrap();
+    info["capabilities"]["web_client"].as_bool().unwrap()
+}
+
+fn header<'a>(reply: &'a str, name: &str) -> &'a str {
+    let head = reply.split_once("\r\n\r\n").unwrap().0;
+    head.lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map_or("", |(_, value)| value)
+}
+
+#[test]
+fn web_client_pages_and_files_are_served_next_to_the_hub_pages() {
+    let mut fixture = Fixture::new();
+    fixture.seed_owner();
+    let port = fixture.start_web();
+    let get = |path: &str, headers: &str| http(port, "GET", path, headers, "");
+    for path in [
+        "/assets/",
+        "/assets/missing.js",
+        "/assets/../index.html",
+        "/index.htm",
+        "/hosts",
+        "/t",
+        "/api/nothing",
+    ] {
+        let reply = get(path, "");
+        assert!(reply.starts_with("HTTP/1.1 404"), "{path}: {reply}");
+    }
+    // Pages of the Hub itself keep their inline scripts, but no site can frame them.
+    for (path, text) in [
+        ("/admin", "Portal Hub is ready"),
+        ("/setup", "<title>"),
+        ("/pair/android", "Pair Portal Android"),
+    ] {
+        let page = get(path, "");
+        assert!(page.contains(text), "{path}: {page}");
+        for (name, value) in [
+            ("content-security-policy", "frame-ancestors 'none'"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+        ] {
+            assert_eq!(header(&page, name), value, "{path}");
+        }
+    }
+
+    if has_web_client(port) {
+        for path in [
+            "/",
+            "/sessions",
+            "/snippets",
+            "/vault",
+            "/settings",
+            "/t/00000000-0000-0000-0000-000000000001",
+        ] {
+            let page = get(path, "");
+            assert!(page.starts_with("HTTP/1.1 200"), "{path}: {page}");
+            assert!(page.contains("<div id=\"root\">"), "{path}");
+            assert_eq!(header(&page, "content-type"), "text/html; charset=utf-8");
+            assert_eq!(header(&page, "cache-control"), "no-cache");
+            assert!(header(&page, "content-security-policy").contains("script-src 'self'"));
+        }
+        let page = get("/", "");
+        let length = header(&page, "content-length");
+        let head = http(port, "HEAD", "/", "", "");
+        assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"));
+        assert_eq!(header(&head, "content-length"), length);
+        let known = format!("If-None-Match: {}\r\n", header(&page, "etag"));
+        assert!(get("/", &known).starts_with("HTTP/1.1 304"));
+        let packed = get("/", "Accept-Encoding: gzip, deflate, br\r\n");
+        assert_eq!(header(&packed, "content-encoding"), "br");
+        assert_ne!(header(&packed, "etag"), header(&page, "etag"));
+
+        let script = page
+            .split('"')
+            .find(|part| part.starts_with("/assets/") && part.ends_with(".js"))
+            .expect("the page loads a script");
+        let script = get(script, "");
+        assert!(script.starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            header(&script, "content-type"),
+            "text/javascript; charset=utf-8"
+        );
+        assert!(header(&script, "cache-control").contains("immutable"));
+        let manifest = get("/manifest.webmanifest", "");
+        assert_eq!(
+            header(&manifest, "content-type"),
+            "application/manifest+json"
+        );
+    }
+    fixture.stop_web();
+}
+
+#[test]
+fn a_session_cookie_opens_the_api_and_terminal_only_from_the_hubs_own_origin() {
+    let mut fixture = Fixture::new();
+    fixture.seed_owner();
+    let expires = chrono::Utc::now() + chrono::Duration::days(1);
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent)
+             VALUES (?1, ?2, 'owner-id', ?3, ?3, ?4, '')",
+            [
+                token_hash("browser"),
+                token_hash("page"),
+                chrono::Utc::now().to_rfc3339(),
+                expires.to_rfc3339(),
+            ],
+        )
+        .unwrap();
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO access_tokens (token_hash, user_id, expires_at, created_at) VALUES (?1, 'owner-id', ?2, '')",
+            [token_hash("desktop"), expires.to_rfc3339()],
+        )
+        .unwrap();
+    let port = fixture.start_web();
+    let cookie = "Cookie: theme=dark; portal_web=browser\r\n";
+    let key = "X-Portal-Key: page\r\n";
+    let both = format!("{cookie}{key}");
+    let bearer = "Authorization: Bearer desktop\r\n";
+    let ours = format!("Origin: http://portal-hub.localhost:{port}\r\n");
+    let theirs = "Origin: http://evil.localhost\r\n";
+    // The WebSocket upgrade is a GET that browsers allow from any site.
+    let upgrade = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (headers, status) in [
+        (format!("{both}{ours}"), 200),
+        (format!("{both}Sec-Fetch-Site: same-origin\r\n"), 200),
+        (format!("{both}{theirs}"), 403),
+        (both.clone(), 403),
+        (ours.clone(), 401),
+        (format!("{key}{ours}"), 401),
+        // The cookie alone is worth nothing.
+        (format!("{cookie}{ours}"), 401),
+        (format!("{cookie}X-Portal-Key: browser\r\n{ours}"), 401),
+        (format!("Cookie: portal_web=other\r\n{key}{ours}"), 401),
+        (bearer.to_string(), 200),
+        (format!("{bearer}{theirs}"), 200),
+        (format!("Authorization: Bearer no\r\n{both}{ours}"), 401),
+    ] {
+        for path in ["/api/me", "/api/sessions", "/api/sync/v2"] {
+            let reply = http(port, "GET", path, &headers, "");
+            assert!(
+                reply.starts_with(&format!("HTTP/1.1 {status}")),
+                "{path} {headers}: {reply}"
+            );
+        }
+        let handshake = headers.clone() + upgrade;
+        let reply = websocket_handshake(port, &handshake);
+        let status = if status == 200 { 101 } else { status };
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}")),
+            "{headers}: {reply}"
+        );
+        assert_eq!(header(&reply, "sec-websocket-protocol"), "");
+    }
+    // Page scripts cannot send the header with a WebSocket, so the key goes along as
+    // a subprotocol. The Hub picks the other one: browsers insist on an answer.
+    for (protocols, status) in [
+        ("portal, page", 101),
+        ("portal", 401),
+        ("portal, browser", 401),
+        ("page", 401),
+    ] {
+        let headers = format!("{cookie}{ours}Sec-WebSocket-Protocol: {protocols}\r\n{upgrade}");
+        let reply = websocket_handshake(port, &headers);
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}")),
+            "{protocols}: {reply}"
+        );
+        let selected = if status == 101 { "portal" } else { "" };
+        assert_eq!(header(&reply, "sec-websocket-protocol"), selected);
+    }
+    for (method, path) in [
+        ("POST", "/api/web/session/start"),
+        ("POST", "/api/web/session/finish"),
+        ("DELETE", "/api/web/session"),
+    ] {
+        let reply = http(port, method, path, &format!("{both}{theirs}"), "{}");
+        assert!(reply.starts_with("HTTP/1.1 403"), "{path}: {reply}");
+        assert!(reply.contains("{\"error\":"), "{reply}");
+    }
+    let reply = http(port, "POST", "/api/web/session/finish", &ours, "{}");
+    assert!(reply.contains("{\"error\":"), "{reply}");
+
+    // Signing out without the key only clears this browser's cookie.
+    let path = "/api/web/session";
+    let reply = http(port, "DELETE", path, &format!("{cookie}{ours}"), "");
+    assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    assert!(header(&reply, "set-cookie").contains("Max-Age=0"));
+    let everywhere = format!("{path}?everywhere=true");
+    let reply = http(port, "DELETE", &everywhere, &format!("{cookie}{ours}"), "");
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    let me = |headers: &str| http(port, "GET", "/api/me", headers, "");
+    assert!(me(&format!("{both}{ours}")).starts_with("HTTP/1.1 200"));
+    let reply = http(port, "DELETE", &everywhere, &format!("{both}{ours}"), "");
+    assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    assert!(me(&format!("{both}{ours}")).starts_with("HTTP/1.1 401"));
+    assert!(me(bearer).starts_with("HTTP/1.1 200"));
+    fixture.stop_web();
+}
+
+/// The reply's head: an accepted socket stays open.
+fn websocket_handshake(port: u16, headers: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /api/sessions/terminal HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n{headers}\r\n"
+    )
+    .unwrap();
+    let mut reply = Vec::new();
+    for byte in BufReader::new(stream).bytes() {
+        reply.push(byte.unwrap());
+        if reply.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(reply).unwrap()
 }
 
 #[test]

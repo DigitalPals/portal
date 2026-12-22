@@ -20,7 +20,7 @@ use axum::extract::{Json, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -34,8 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::broadcast;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_stream::once;
 use tokio_stream::wrappers::BroadcastStream;
@@ -43,7 +42,16 @@ use tower_http::trace::TraceLayer;
 use url::{Host, Url};
 use uuid::Uuid;
 
+mod browser;
+mod client;
+mod known_hosts;
+mod login;
+mod output;
 mod owner;
+mod pacing;
+mod vault_passkeys;
+use known_hosts::{HostKey, KnownKeys};
+use login::{Login, authenticated_login, authenticated_user};
 pub use owner::{SetupMode, owner_setup_cli};
 
 const DESKTOP_CLIENT_ID: &str = "portal-desktop";
@@ -57,12 +65,31 @@ const MAX_SESSION_DISPLAY_NAME_CHARS: usize = 80;
 const MAX_WEB_SESSION_PREVIEW_BYTES: u64 = 64 * 1024;
 const WEB_TERMINAL_OUTPUT_COALESCE_DELAY: Duration = Duration::from_millis(4);
 const WEB_TERMINAL_OUTPUT_FRAME_TARGET_BYTES: usize = 64 * 1024;
-const WEB_TERMINAL_UPLOAD_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WEB_TERMINAL_UPLOAD_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// An upload is one message, and some browsers send it as one frame: the file in
+/// base64 with a little JSON around it.
+const WEB_TERMINAL_MESSAGE_MAX_BYTES: usize =
+    WEB_TERMINAL_UPLOAD_MAX_BYTES.div_ceil(3) * 4 + 64 * 1024;
+/// Clients send the start request as soon as the socket is open.
+/// The web client reads the history of a session first and gives up after 20 seconds.
+const WEB_TERMINAL_START_TIMEOUT: Duration = Duration::from_secs(25);
 const WEB_TERMINAL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const WEB_TERMINAL_OS_DETECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// A target decides what it sends back, so only this much is read.
+const TARGET_OUTPUT_MAX_BYTES: u64 = 64 * 1024;
 const OS_RELEASE_MARKER: &str = "__PORTAL_OS_RELEASE__\n";
 const HOST_KEY_SCAN_TIMEOUT_SECS: &str = "5";
 const HOST_KEY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The host key types `ssh-keyscan` can ask for, best first.
+const HOST_KEY_TYPES: [&str; 7] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
 
 const PORTAL_ASCII_LOGO: &str = r#"                                  .             oooo
                                 .o8             `888
@@ -83,6 +110,8 @@ struct AppState {
     sync_events: broadcast::Sender<SyncRevisionEvent>,
     vault_events: broadcast::Sender<VaultEnrollmentEvent>,
     flows: Arc<Mutex<owner::Flows>>,
+    /// Signalled after a sign-out or a passkey reset, see [`login`].
+    logins_ended: watch::Sender<()>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -242,6 +271,12 @@ struct WebTerminalStart {
     private_key: Option<String>,
     #[serde(default)]
     detect_os: bool,
+    /// The client acknowledges the output it has processed.
+    #[serde(default)]
+    flow_control: bool,
+    /// Fail when the session has ended instead of starting a new one in its place.
+    #[serde(default)]
+    attach_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +294,11 @@ enum WebTerminalControl {
         filename: String,
         contents_base64: String,
     },
+    Ack {
+        bytes: u64,
+    },
+    /// Page scripts cannot send a WebSocket ping.
+    Ping,
 }
 
 #[derive(Debug, Serialize)]
@@ -292,25 +332,6 @@ struct WebTerminalUploadResult {
 struct TargetOsDetection {
     uname: String,
     os_release: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct ScannedHostKey {
-    key_type: String,
-    key_blob: String,
-    fingerprint: String,
-}
-
-#[derive(Debug)]
-struct PendingHostKeyVerification {
-    challenge: WebTerminalHostKeyVerification,
-    scanned_keys: Vec<ScannedHostKey>,
-}
-
-#[derive(Debug)]
-enum TerminalHostKeyStatus {
-    Known,
-    VerificationRequired(PendingHostKeyVerification),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,11 +410,14 @@ async fn run_async(
         sync_events,
         vault_events,
         flows: Arc::new(Mutex::new(owner::Flows::default())),
+        logins_ended: watch::Sender::new(()),
         stopping: Arc::new(AtomicBool::new(false)),
     };
 
     let app = Router::new()
-        .route("/", get(root))
+        .merge(client::routes())
+        .merge(browser::routes())
+        .merge(vault_passkeys::routes())
         .route("/admin", get(admin_page))
         .route("/pair/android", get(android_pairing_page))
         .route("/setup", get(owner::setup_page))
@@ -411,6 +435,7 @@ async fn run_async(
             "/api/sessions/:id",
             delete(api_session_delete).patch(api_session_update),
         )
+        .route("/api/sessions/:id/output", get(output::session_output))
         .route("/api/sessions/terminal", get(api_session_terminal))
         .route("/api/sync", get(api_sync_get).put(api_sync_put))
         .route("/api/sync/v2", get(api_sync_v2_get).put(api_sync_v2_put))
@@ -436,19 +461,21 @@ async fn run_async(
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
 
+    // Before the Hub says that it listens, so a stop right after that is clean.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     eprintln!("Portal Hub web listening on {bind_addr}");
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app)
+        .tcp_nodelay(true)
         .with_graceful_shutdown(async {
             let _ = stop_rx.await;
         })
         .into_future();
     tokio::pin!(server);
     let mut prune_tick = tokio::time::interval(Duration::from_secs(3600));
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut server_done = false;
     loop {
         tokio::select! {
@@ -572,6 +599,15 @@ fn init_db(db: &Connection) -> Result<()> {
             expires_at TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            token_hash TEXT PRIMARY KEY,
+            key_hash TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            user_agent TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS profiles (
             user_id TEXT PRIMARY KEY,
             revision TEXT NOT NULL,
@@ -616,6 +652,14 @@ fn init_db(db: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             last_used_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS vault_passkeys (
+            user_id TEXT NOT NULL,
+            credential_id TEXT NOT NULL,
+            secret_id TEXT NOT NULL,
+            sealed_secret TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, credential_id)
+        );
         CREATE TABLE IF NOT EXISTS owner_setup_tokens (
             token_hash TEXT PRIMARY KEY,
             mode TEXT NOT NULL,
@@ -623,13 +667,8 @@ fn init_db(db: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS android_pairing_sessions (
-            id TEXT PRIMARY KEY,
-            public_url TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            consumed_at TEXT
-        );
+        -- Older Hubs kept their pairing codes here; now they are in memory.
+        DROP TABLE IF EXISTS android_pairing_sessions;
         "#,
     )?;
     ensure_password_hash_column(&tx)?;
@@ -638,36 +677,16 @@ fn init_db(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-async fn root(State(state): State<AppState>) -> Response {
-    if !owner::owner_ready_state(&state) {
-        Redirect::to("/admin").into_response()
-    } else {
-        Html(page(
-            "Portal Hub",
-            &format!(
-                r#"<section class="panel">
-                    <p class="eyebrow">Hub online</p>
-                    <h1>Portal Hub is running.</h1>
-                    <p class="lead">Desktop clients can authenticate and sync through <code>{}</code>.</p>
-                    {}
-                  </section>"#,
-                html_escape(&state.public_url),
-                android_pairing_panel(&state)
-            ),
-        ))
-        .into_response()
-    }
-}
-
 async fn admin_page(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if !owner::owner_ready_state(&state) {
-        return Html(owner::finish_setup_in_portal_page()).into_response();
+        return html(owner::finish_setup_in_portal_page());
     }
     let continue_url = admin_continue_url(&params).unwrap_or_default();
-    Html(page(
+    html(page(
         "Portal Hub",
         &format!(
             r#"<section class="panel">
@@ -678,14 +697,13 @@ async fn admin_page(
                 {}
               </section>"#,
             continue_button_html(&continue_url),
-            android_pairing_panel(&state)
+            android_pairing_panel(&state, &headers)
         ),
     ))
-    .into_response()
 }
 
-async fn android_pairing_page(State(state): State<AppState>) -> Response {
-    Html(page(
+async fn android_pairing_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    html(page(
         "Pair Portal Android",
         &format!(
             r#"<section class="panel">
@@ -694,10 +712,9 @@ async fn android_pairing_page(State(state): State<AppState>) -> Response {
                 <p class="lead">Scan this QR code on Android to select this Hub, sign in, and request vault access automatically.</p>
                 {}
               </section>"#,
-            android_pairing_panel(&state)
+            android_pairing_panel(&state, &headers)
         ),
     ))
-    .into_response()
 }
 
 async fn authorize_page(
@@ -707,14 +724,14 @@ async fn authorize_page(
     if let Err(error) = validate_authorize_query(&query) {
         return (
             StatusCode::BAD_REQUEST,
-            Html(page("Invalid Request", &error_panel(&error.to_string()))),
+            html(page("Invalid Request", &error_panel(&error.to_string()))),
         )
             .into_response();
     }
     if !owner::owner_ready_state(&state) {
-        return Html(owner::finish_setup_in_portal_page()).into_response();
+        return html(owner::finish_setup_in_portal_page());
     }
-    Html(owner::sign_in_page()).into_response()
+    html(owner::sign_in_page())
 }
 
 async fn setup_info(
@@ -749,9 +766,10 @@ async fn setup_finish(
 
 async fn login_start(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<owner::LoginStartRequest>,
 ) -> Response {
-    match owner::login_start(&state, request) {
+    match owner::login_start(&state, &browser::client_address(&headers), request) {
         Ok(start) => Json(start).into_response(),
         Err(error) => json_error(StatusCode::UNAUTHORIZED, error),
     }
@@ -884,7 +902,8 @@ async fn api_info(State(state): State<AppState>) -> Response {
             "key_vault": true,
             "vault_enrollment": true,
             "vault_enrollment_events": true,
-            "android_pairing_sessions": true
+            "android_pairing_sessions": true,
+            "web_client": client::available()
         },
         "ssh_port": state.ssh_port,
         "ssh_username": "portal-hub",
@@ -903,12 +922,15 @@ async fn api_sessions(
     };
     match listed_sessions(&state.state_dir, query) {
         Ok(sessions) => {
-            audit(
-                &state,
-                "sessions_list",
-                &user_id,
-                json!({"count": sessions.len()}),
-            );
+            // The web client polls this list; a row per poll would bury the rest.
+            if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                audit(
+                    &state,
+                    "sessions_list",
+                    &user_id,
+                    json!({"count": sessions.len()}),
+                );
+            }
             Json(json!({
                 "api_version": 2,
                 "generated_at": Utc::now(),
@@ -1048,58 +1070,68 @@ async fn api_session_terminal(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(response) = authenticated_user(&state, &headers) {
-        return response;
-    }
+    let login = match authenticated_login(&state, &headers) {
+        Ok(login) => login,
+        Err(response) => return response,
+    };
 
-    ws.on_upgrade(move |socket| handle_terminal_socket(state, socket))
+    ws.protocols([browser::SUBPROTOCOL])
+        .max_message_size(WEB_TERMINAL_MESSAGE_MAX_BYTES)
+        .max_frame_size(WEB_TERMINAL_MESSAGE_MAX_BYTES)
+        .on_upgrade(move |socket| handle_terminal_socket(state, login, socket))
         .into_response()
 }
 
-async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
+type TerminalSender = futures_util::stream::SplitSink<WebSocket, WsMessage>;
+type TerminalReceiver = futures_util::stream::SplitStream<WebSocket>;
 
-    let Some(Ok(WsMessage::Text(start_message))) = ws_rx.next().await else {
-        let _ = ws_tx
-            .send(WsMessage::Text(
-                json!({"type": "error", "message": "missing terminal start request"}).to_string(),
-            ))
-            .await;
+async fn handle_terminal_socket(state: AppState, login: Login, socket: WebSocket) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let Ok(start_message) = timeout(WEB_TERMINAL_START_TIMEOUT, ws_rx.next()).await else {
         return;
     };
+    tokio::select! {
+        // The login goes first: it may have ended while the socket was waiting, and
+        // then nothing starts. When it ends later the connection just drops, like in
+        // a shutdown. Clients try to connect again then and hear that they are signed
+        // out; the session itself goes on.
+        biased;
+        () = login.over(&state) => {}
+        () = run_terminal(&state, start_message, &mut ws_tx, &mut ws_rx) => {}
+    }
+}
 
+async fn send_terminal_error(ws_tx: &mut TerminalSender, message: impl std::fmt::Display) {
+    let error = json!({"type": "error", "message": message.to_string()});
+    let _ = ws_tx.send(WsMessage::Text(error.to_string())).await;
+}
+
+async fn run_terminal(
+    state: &AppState,
+    start_message: Option<Result<WsMessage, axum::Error>>,
+    ws_tx: &mut TerminalSender,
+    ws_rx: &mut TerminalReceiver,
+) {
+    let Some(Ok(WsMessage::Text(start_message))) = start_message else {
+        return send_terminal_error(ws_tx, "missing terminal start request").await;
+    };
     let start: WebTerminalStart = match serde_json::from_str(&start_message) {
         Ok(start) => start,
         Err(error) => {
-            let _ = ws_tx
-                .send(WsMessage::Text(
-                    json!({"type": "error", "message": format!("invalid terminal start request: {}", error)})
-                        .to_string(),
-                ))
-                .await;
-            return;
+            let message = format!("invalid terminal start request: {error}");
+            return send_terminal_error(ws_tx, message).await;
         }
     };
 
-    if let Err(error) = verify_terminal_host_key(&state, &start, &mut ws_tx, &mut ws_rx).await {
-        let _ = ws_tx
-            .send(WsMessage::Text(
-                json!({"type": "error", "message": error.to_string()}).to_string(),
-            ))
-            .await;
-        return;
+    if let Err(error) = check_terminal_target(state, &start, ws_tx, ws_rx).await {
+        return send_terminal_error(ws_tx, error).await;
     }
 
-    let mut terminal = match spawn_terminal_pty(&state, &start) {
+    let mut terminal = match spawn_terminal_pty(state, &start) {
         Ok(terminal) => terminal,
         Err(error) => {
             eprintln!("Portal Hub terminal spawn failed: {error}");
-            let _ = ws_tx
-                .send(WsMessage::Text(
-                    json!({"type": "error", "message": error.to_string()}).to_string(),
-                ))
-                .await;
-            return;
+            return send_terminal_error(ws_tx, error).await;
         }
     };
 
@@ -1119,13 +1151,14 @@ async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
         });
     }
 
+    let mut pacer = pacing::OutputPacer::new(start.flow_control);
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             _ = shutdown_tick.tick() => {
                 if state.stopping.load(Ordering::SeqCst) { break; }
             }
-            output = terminal.output_rx.recv() => {
+            output = terminal.output_rx.recv(), if !pacer.paused() => {
                 let Some(output) = output else {
                     let _ = ws_tx
                         .send(WsMessage::Text(json!({"type": "closed"}).to_string()))
@@ -1133,13 +1166,17 @@ async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
                     let _ = ws_tx.send(WsMessage::Close(None)).await;
                     break;
                 };
-                let output = coalesce_terminal_output(&mut terminal.output_rx, output).await;
+                let output = pacer.frame(&mut terminal.output_rx, output).await;
+                let bytes = output.len();
                 if ws_tx.send(WsMessage::Binary(output)).await.is_err() {
                     break;
                 }
+                pacer.sent(bytes);
             }
+            () = terminal.input.write_waiting(), if terminal.input.is_waiting() => {}
             child_exit = terminal.child_exit_rx.recv() => {
                 if child_exit.is_some() {
+                    pacing::send_remaining_output(&mut terminal.output_rx, ws_tx).await;
                     let _ = ws_tx
                         .send(WsMessage::Text(json!({"type": "closed"}).to_string()))
                         .await;
@@ -1204,17 +1241,9 @@ async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
                 };
                 match message {
                     Ok(WsMessage::Binary(data)) => {
-                        if let Err(error) = terminal
-                            .writer
-                            .write_all(&data)
-                            .and_then(|_| terminal.writer.flush())
-                        {
-                            let _ = ws_tx
-                                .send(WsMessage::Text(
-                                    json!({"type": "error", "message": format!("terminal write failed: {}", error)})
-                                        .to_string(),
-                                ))
-                                .await;
+                        if !terminal.input.send(&data) {
+                            let message = "the program in the terminal does not read its input";
+                            send_terminal_error(ws_tx, message).await;
                             break;
                         }
                     }
@@ -1248,6 +1277,12 @@ async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
                                         .await;
                                 });
                             }
+                            Ok(WebTerminalControl::Ack { bytes }) => pacer.acknowledge(bytes),
+                            Ok(WebTerminalControl::Ping) => {
+                                let _ = ws_tx
+                                    .send(WsMessage::Text(json!({"type": "pong"}).to_string()))
+                                    .await;
+                            }
                             Ok(WebTerminalControl::HostKeyResponse { .. }) | Err(_) => {}
                         }
                     }
@@ -1261,8 +1296,6 @@ async fn handle_terminal_socket(state: AppState, socket: WebSocket) {
             }
         }
     }
-
-    let _ = terminal.child_killer.kill();
 }
 
 async fn coalesce_terminal_output(
@@ -1301,11 +1334,6 @@ async fn upload_file_to_target(
     contents_base64: String,
 ) -> Result<String> {
     validate_upload_filename(&filename)?;
-    let max_base64_len = WEB_TERMINAL_UPLOAD_MAX_BYTES.div_ceil(3) * 4 + 4;
-    if contents_base64.len() > max_base64_len {
-        bail!("upload payload is too large");
-    }
-
     let contents = BASE64_STANDARD
         .decode(contents_base64.as_bytes())
         .context("upload payload is not valid base64")?;
@@ -1378,10 +1406,33 @@ async fn upload_file_to_target(
 }
 
 async fn wait_for_target_upload(child: tokio::process::Child) -> Result<std::process::Output> {
-    timeout(WEB_TERMINAL_UPLOAD_TIMEOUT, child.wait_with_output())
+    timeout(WEB_TERMINAL_UPLOAD_TIMEOUT, limited_output(child))
         .await
         .context("target upload timed out")?
         .context("failed to wait for target upload command")
+}
+
+/// Like `wait_with_output`, but a target cannot fill the Hub's memory. The command
+/// needs `kill_on_drop`, which stops it when there is too much.
+async fn limited_output(mut child: tokio::process::Child) -> Result<std::process::Output> {
+    use tokio::io::{AsyncRead, AsyncReadExt};
+    async fn read(pipe: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        if let Some(pipe) = pipe {
+            let mut pipe = pipe.take(TARGET_OUTPUT_MAX_BYTES + 1);
+            pipe.read_to_end(&mut output).await?;
+        }
+        if output.len() as u64 > TARGET_OUTPUT_MAX_BYTES {
+            bail!("the target sent too much output");
+        }
+        Ok(output)
+    }
+    let (stdout, stderr) = tokio::try_join!(read(child.stdout.take()), read(child.stderr.take()))?;
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout,
+        stderr,
+    })
 }
 
 fn target_upload_stream_error(
@@ -1398,11 +1449,42 @@ fn target_upload_stream_error(
     )
 }
 
-fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -> TokioCommand {
+/// A command next to a running terminal. It normally goes through the terminal's own
+/// SSH connection; without that, the target must have the key the owner trusts.
+fn target_ssh_command(target: &WebTerminalUploadTarget) -> TokioCommand {
     let mut command = TokioCommand::new("ssh");
     command
         .arg("-F")
         .arg("/dev/null")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
+        .arg("-o")
+        .arg(super::host_key_alias(
+            &target.target_host,
+            target.target_port,
+        ))
+        .arg("-o")
+        .arg(format!(
+            "UserKnownHostsFile={}",
+            target.known_hosts_path.display()
+        ))
+        .arg("-p")
+        .arg(target.target_port.to_string())
+        .arg("-l")
+        .arg(&target.target_user);
+    if let Some(control_path) = &target.control_path {
+        command
+            .arg("-o")
+            .arg(format!("ControlPath={}", control_path.display()));
+    }
+    command
+}
+
+fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -> TokioCommand {
+    let mut command = target_ssh_command(target);
+    command
         .arg("-o")
         .arg("ForwardAgent=yes")
         .arg("-o")
@@ -1412,33 +1494,15 @@ fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -
             "IdentitiesOnly=no"
         })
         .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            target.known_hosts_path.display()
-        ))
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=10")
-        .arg("-p")
-        .arg(target.target_port.to_string())
-        .arg("-l")
-        .arg(&target.target_user);
-
+        .arg("ConnectTimeout=10");
     if let Some(identity_file) = &target.identity_file {
         command.arg("-i").arg(identity_file);
     }
-    if let Some(control_path) = &target.control_path {
-        command
-            .arg("-o")
-            .arg("ControlMaster=auto")
-            .arg("-o")
-            .arg(format!("ControlPath={}", control_path.display()));
+    if target.control_path.is_some() {
+        command.arg("-o").arg("ControlMaster=auto");
     }
-
     command
+        .arg("--")
         .arg(&target.target_host)
         .arg(remote_upload_shell_command(filename));
     command
@@ -1458,10 +1522,14 @@ async fn detect_target_os(target: &WebTerminalUploadTarget) -> Result<TargetOsDe
         // output on the metadata channel instead of the visible terminal.
         tokio::time::sleep(Duration::from_millis(250)).await;
 
-        let output = target_os_detection_ssh_command(target)
-            .output()
-            .await
+        let child = target_os_detection_ssh_command(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .context("failed to run target OS detection command")?;
+        let output = limited_output(child).await?;
         if !output.status.success() {
             bail!(
                 "target OS detection command failed: {}",
@@ -1475,35 +1543,17 @@ async fn detect_target_os(target: &WebTerminalUploadTarget) -> Result<TargetOsDe
 }
 
 fn target_os_detection_ssh_command(target: &WebTerminalUploadTarget) -> TokioCommand {
-    let mut command = TokioCommand::new("ssh");
+    let mut command = target_ssh_command(target);
     command
-        .arg("-F")
-        .arg("/dev/null")
-        .arg("-o")
-        .arg("BatchMode=yes")
         .arg("-o")
         .arg("ControlMaster=no")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            target.known_hosts_path.display()
-        ))
-        .arg("-p")
-        .arg(target.target_port.to_string())
-        .arg("-l")
-        .arg(&target.target_user);
-
-    if let Some(control_path) = &target.control_path {
-        command
-            .arg("-o")
-            .arg(format!("ControlPath={}", control_path.display()));
-    }
-
-    command.arg(&target.target_host).arg(concat!(
-        "uname -s 2>/dev/null; ",
-        "printf '__PORTAL_OS_RELEASE__\\n'; ",
-        "if [ -r /etc/os-release ]; then cat /etc/os-release; fi"
-    ));
+        .arg("--")
+        .arg(&target.target_host)
+        .arg(concat!(
+            "uname -s 2>/dev/null; ",
+            "printf '__PORTAL_OS_RELEASE__\\n'; ",
+            "if [ -r /etc/os-release ]; then cat /etc/os-release; fi"
+        ));
     command
 }
 
@@ -1584,49 +1634,81 @@ fn drain_ready_terminal_output(output_rx: &mut mpsc::Receiver<Vec<u8>>, output: 
     }
 }
 
-async fn verify_terminal_host_key(
+/// Refuse targets that are no plain address or not allowed, and let the owner
+/// confirm a host key that is new or has changed.
+async fn check_terminal_target(
     state: &AppState,
     start: &WebTerminalStart,
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
-    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    ws_tx: &mut TerminalSender,
+    ws_rx: &mut TerminalReceiver,
 ) -> Result<()> {
-    let known_hosts = known_hosts_path(&state.state_dir);
-    let host = start.target_host.clone();
-    let port = start.target_port;
-    let status =
-        tokio::task::spawn_blocking(move || terminal_host_key_status(&known_hosts, &host, port))
-            .await
-            .context("host key verification task failed")??;
-
-    let TerminalHostKeyStatus::VerificationRequired(pending) = status else {
-        return Ok(());
-    };
-
-    ws_tx
-        .send(WsMessage::Text(serde_json::to_string(&pending.challenge)?))
-        .await
-        .context("failed to send host key verification request")?;
-
-    let accepted = wait_for_host_key_response(ws_tx, ws_rx).await?;
-    if !accepted {
-        bail!("host key rejected by user");
+    super::validate_target(&start.target_host, start.target_port, &start.target_user)?;
+    super::validate_target_allowed(&start.target_host, &super::configured_allowed_targets())?;
+    // A running session keeps its SSH connection. Asking its host for the keys again
+    // could only fail, and hosts lock out who asks too often.
+    if let Some(session) = load_session_metadata(&state.state_dir, start.session_id)? {
+        if is_running(&state.state_dir, &session)? {
+            return Ok(());
+        }
+        super::check_session_target(
+            (
+                &session.target_host,
+                session.target_port,
+                &session.target_user,
+            ),
+            (&start.target_host, start.target_port, &start.target_user),
+        )?;
+    }
+    if start.attach_only {
+        bail!(super::SESSION_ENDED);
     }
 
-    let known_hosts = known_hosts_path(&state.state_dir);
-    let host = start.target_host.clone();
     let port = start.target_port;
-    tokio::task::spawn_blocking(move || {
-        accept_terminal_host_key(&known_hosts, &host, port, &pending.scanned_keys)
-    })
-    .await
-    .context("host key update task failed")??;
+    loop {
+        let known_hosts = known_hosts_path(&state.state_dir);
+        let host = start.target_host.clone();
+        let question =
+            tokio::task::spawn_blocking(move || host_key_question(&known_hosts, &host, port))
+                .await
+                .context("host key verification task failed")??;
+        let Some(HostKeyQuestion { key, old, known }) = question else {
+            return Ok(());
+        };
 
-    Ok(())
+        let question = WebTerminalHostKeyVerification {
+            message_type: "host_key_verification",
+            host: start.target_host.clone(),
+            port,
+            fingerprint: key.fingerprint.clone(),
+            key_type: key.key_type.clone(),
+            old_fingerprint: old.map(|old| old.fingerprint),
+        };
+        ws_tx
+            .send(WsMessage::Text(serde_json::to_string(&question)?))
+            .await
+            .context("failed to send host key verification request")?;
+        if !wait_for_host_key_response(ws_tx, ws_rx).await? {
+            bail!("host key rejected by user");
+        }
+
+        let known_hosts = known_hosts_path(&state.state_dir);
+        let host = super::host_marker(&start.target_host, port);
+        let saved = tokio::task::spawn_blocking(move || {
+            known_hosts::replace(&known_hosts, &host, &key, &known)
+        })
+        .await
+        .context("host key update task failed")??;
+        // Otherwise another question about this host was answered first, so this
+        // answer is about something else now.
+        if saved {
+            return Ok(());
+        }
+    }
 }
 
 async fn wait_for_host_key_response(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
-    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    ws_tx: &mut TerminalSender,
+    ws_rx: &mut TerminalReceiver,
 ) -> Result<bool> {
     loop {
         let message = timeout(HOST_KEY_RESPONSE_TIMEOUT, ws_rx.next())
@@ -1638,8 +1720,13 @@ async fn wait_for_host_key_response(
         match message {
             WsMessage::Text(text) => match serde_json::from_str::<WebTerminalControl>(&text) {
                 Ok(WebTerminalControl::HostKeyResponse { accepted }) => return Ok(accepted),
-                Ok(WebTerminalControl::Resize { .. } | WebTerminalControl::UploadFile { .. }) => {}
-                Err(_) => {}
+                Ok(
+                    WebTerminalControl::Resize { .. }
+                    | WebTerminalControl::UploadFile { .. }
+                    | WebTerminalControl::Ack { .. }
+                    | WebTerminalControl::Ping,
+                )
+                | Err(_) => {}
             },
             WsMessage::Close(_) => bail!("terminal socket closed during host key verification"),
             WsMessage::Ping(data) => {
@@ -1650,233 +1737,100 @@ async fn wait_for_host_key_response(
     }
 }
 
-fn terminal_host_key_status(
+/// A host key the owner has to look at, and the trusted one it replaces.
+#[derive(Debug, PartialEq, Eq)]
+struct HostKeyQuestion {
+    key: HostKey,
+    old: Option<HostKey>,
+    /// What was stored when the question came up.
+    known: KnownKeys,
+}
+
+/// `None` when the host proves itself with a key the owner trusts.
+fn host_key_question(
     known_hosts_path: &Path,
     host: &str,
     port: u16,
-) -> Result<TerminalHostKeyStatus> {
-    let scanned_keys = scan_host_keys(host, port)?;
-    let known_keys = known_host_keys(known_hosts_path, host, port)?;
-
-    if known_keys.is_empty() {
-        let first = scanned_keys
-            .first()
-            .ok_or_else(|| anyhow!("ssh-keyscan returned no host keys for {host}:{port}"))?;
-        return Ok(TerminalHostKeyStatus::VerificationRequired(
-            PendingHostKeyVerification {
-                challenge: WebTerminalHostKeyVerification {
-                    message_type: "host_key_verification",
-                    host: host.to_string(),
-                    port,
-                    fingerprint: first.fingerprint.clone(),
-                    key_type: first.key_type.clone(),
-                    old_fingerprint: None,
-                },
-                scanned_keys,
-            },
-        ));
+) -> Result<Option<HostKeyQuestion>> {
+    let known = known_hosts::read(known_hosts_path, &super::host_marker(host, port))?;
+    // Every type is a connection of its own, so only ask for what matters.
+    let stored = known.trusted.iter().map(|key| key.key_type.as_str());
+    let mut wanted: Vec<&str> = stored
+        .filter(|key_type| HOST_KEY_TYPES.contains(key_type))
+        .collect();
+    if wanted.is_empty() {
+        wanted.push(HOST_KEY_TYPES[0]);
     }
-
-    if scanned_keys.iter().any(|scanned| {
-        known_keys
-            .iter()
-            .any(|known| known.key_blob == scanned.key_blob)
-    }) {
-        return Ok(TerminalHostKeyStatus::Known);
+    let mut scanned = scan_host_keys(host, port, &wanted)?;
+    if scanned.is_empty() {
+        scanned = scan_host_keys(host, port, &HOST_KEY_TYPES)?;
     }
-
-    let first = scanned_keys
-        .first()
-        .ok_or_else(|| anyhow!("ssh-keyscan returned no host keys for {host}:{port}"))?;
-    let old_fingerprint = known_keys
-        .iter()
-        .find_map(|key| {
-            if key.fingerprint.is_empty() {
-                None
-            } else {
-                Some(key.fingerprint.clone())
-            }
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-
-    Ok(TerminalHostKeyStatus::VerificationRequired(
-        PendingHostKeyVerification {
-            challenge: WebTerminalHostKeyVerification {
-                message_type: "host_key_verification",
-                host: host.to_string(),
-                port,
-                fingerprint: first.fingerprint.clone(),
-                key_type: first.key_type.clone(),
-                old_fingerprint: Some(old_fingerprint),
-            },
-            scanned_keys,
-        },
-    ))
-}
-
-fn scan_host_keys(host: &str, port: u16) -> Result<Vec<ScannedHostKey>> {
-    let output = Command::new("ssh-keyscan")
-        .args([
-            "-T",
-            HOST_KEY_SCAN_TIMEOUT_SECS,
-            "-p",
-            &port.to_string(),
-            host,
-        ])
-        .output()
-        .with_context(|| format!("failed to scan host key for {host}:{port}"))?;
-
-    if !output.status.success() && output.stdout.is_empty() {
-        bail!(
-            "ssh-keyscan failed for {}:{}: {}",
-            host,
-            port,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-
-    let mut keys = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(key) = parse_known_host_key_line(line)? {
-            keys.push(key);
-        }
-    }
-
-    if keys.is_empty() {
+    if scanned.is_empty() {
         bail!("ssh-keyscan returned no usable host keys for {host}:{port}");
     }
-
-    Ok(keys)
-}
-
-fn known_host_keys(known_hosts_path: &Path, host: &str, port: u16) -> Result<Vec<ScannedHostKey>> {
-    if !known_hosts_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let marker = host_marker(host, port);
-    let output = Command::new("ssh-keygen")
-        .arg("-F")
-        .arg(&marker)
-        .arg("-f")
-        .arg(known_hosts_path)
-        .output()
-        .with_context(|| format!("failed to inspect known_hosts for {marker}"))?;
-
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-
-    let mut keys = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(key) = parse_known_host_key_line(line)? {
-            keys.push(key);
-        }
-    }
-
-    Ok(keys)
-}
-
-fn accept_terminal_host_key(
-    known_hosts_path: &Path,
-    host: &str,
-    port: u16,
-    scanned_keys: &[ScannedHostKey],
-) -> Result<()> {
-    let marker = host_marker(host, port);
-    if let Some(parent) = known_hosts_path.parent() {
-        fs::create_dir_all(parent).context("failed to create ssh state directory")?;
-    }
-
-    if known_hosts_path.exists() {
-        let _ = Command::new("ssh-keygen")
-            .arg("-R")
-            .arg(&marker)
-            .arg("-f")
-            .arg(known_hosts_path)
-            .output();
-
-        let old_path = known_hosts_path.with_extension("old");
-        let _ = fs::remove_file(old_path);
-    }
-
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(known_hosts_path)
-        .with_context(|| format!("failed to open {}", known_hosts_path.display()))?;
-
-    for key in scanned_keys {
-        writeln!(file, "{} {} {}", marker, key.key_type, key.key_blob)
-            .context("failed to write known_hosts entry")?;
-    }
-
-    Ok(())
-}
-
-fn parse_known_host_key_line(line: &str) -> Result<Option<ScannedHostKey>> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return Ok(None);
-    }
-
-    let fields: Vec<&str> = trimmed.split_whitespace().collect();
-    if fields.len() < 3 {
-        return Ok(None);
-    }
-
-    let normalized_line = format!("{} {} {}", fields[0], fields[1], fields[2]);
-    Ok(Some(ScannedHostKey {
-        key_type: fields[1].to_string(),
-        key_blob: fields[2].to_string(),
-        fingerprint: fingerprint_known_host_line(&normalized_line)?,
-    }))
-}
-
-fn fingerprint_known_host_line(line: &str) -> Result<String> {
-    let mut child = Command::new("ssh-keygen")
-        .arg("-l")
-        .arg("-f")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to start ssh-keygen for host key fingerprint")?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| anyhow!("failed to open ssh-keygen stdin"))?;
-        writeln!(stdin, "{line}").context("failed to pass host key to ssh-keygen")?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .context("failed to read ssh-keygen fingerprint")?;
-    if !output.status.success() {
+    // Trusting one of these would not help: SSH refuses it.
+    let is_revoked = |key: &HostKey| known.revoked.iter().any(|old| old.key_blob == key.key_blob);
+    scanned.retain(|key| !is_revoked(key));
+    if scanned.is_empty() {
         bail!(
-            "failed to fingerprint host key: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "the key of {host} is marked as revoked in the Hub's known_hosts file, so do not trust this server"
         );
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("unknown")
-        .to_string())
+    Ok(compare_host_keys(known, scanned))
 }
 
-fn host_marker(host: &str, port: u16) -> String {
-    if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
+/// The owner sees one key and only that key gets stored. So a host is trusted by the
+/// types that are stored; it may have others that nobody has looked at. A stored
+/// type with another key means that the host has changed, whatever else matches, and
+/// so does a host that has none of the stored types any more.
+fn compare_host_keys(known: KnownKeys, mut scanned: Vec<HostKey>) -> Option<HostKeyQuestion> {
+    scanned.sort_by_key(|key| {
+        HOST_KEY_TYPES
+            .iter()
+            .position(|key_type| *key_type == key.key_type)
+            .unwrap_or(HOST_KEY_TYPES.len())
+    });
+    let trusted = &known.trusted;
+    let is_known = |key: &HostKey| trusted.iter().any(|known| known.key_blob == key.key_blob);
+    let changed = scanned.iter().find_map(|key| {
+        let old = trusted.iter().find(|old| old.key_type == key.key_type)?;
+        (!is_known(key)).then(|| (key.clone(), Some(old.clone())))
+    });
+    if changed.is_none() && scanned.iter().any(is_known) {
+        return None;
     }
+    let (key, old) = match changed {
+        Some(changed) => changed,
+        None => (scanned.into_iter().next()?, trusted.first().cloned()),
+    };
+    Some(HostKeyQuestion { key, old, known })
+}
+
+/// The host's keys of these types; none when it answers but has no such key.
+fn scan_host_keys(host: &str, port: u16, key_types: &[&str]) -> Result<Vec<HostKey>> {
+    let output = Command::new("ssh-keyscan")
+        .args(["-T", HOST_KEY_SCAN_TIMEOUT_SECS])
+        .args(["-t", &key_types.join(",")])
+        .args(["-p", &port.to_string(), "--", host])
+        .output()
+        .with_context(|| format!("failed to scan host key for {host}:{port}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let keys: Vec<_> = stdout
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(HostKey::parse)
+        .collect();
+    // Every server that answers is mentioned in a comment, with or without a key.
+    let answered = stdout
+        .lines()
+        .chain(stderr.lines())
+        .any(|line| line.starts_with("# "));
+    if keys.is_empty() && !answered {
+        bail!("ssh-keyscan failed for {host}:{port}: {}", stderr.trim());
+    }
+    Ok(keys)
 }
 
 fn known_hosts_path(state_dir: &Path) -> PathBuf {
@@ -1886,7 +1840,7 @@ fn known_hosts_path(state_dir: &Path) -> PathBuf {
 struct TerminalPty {
     master: Box<dyn portable_pty::MasterPty + Send>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
-    writer: Box<dyn std::io::Write + Send>,
+    input: pacing::PtyInput,
     output_rx: mpsc::Receiver<Vec<u8>>,
     child_exit_rx: mpsc::Receiver<()>,
     identity_file: Option<PathBuf>,
@@ -1930,8 +1884,10 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         allowed_targets: super::configured_allowed_targets(),
         identity_file: identity_file.clone(),
         batch_mode: false,
+        host_key_checked: true,
         control_path: Some(control_path),
         replay_bytes: start.replay_bytes.unwrap_or(0),
+        attach_only: start.attach_only,
     };
     let prepared = super::prepare_attach_session(&hub_state, attach_request).inspect_err(|_| {
         if let Some(path) = &identity_file {
@@ -1965,30 +1921,10 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     let child_killer = child.clone_killer();
     drop(pair.slave);
 
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .context("failed to read terminal pty")?;
-    let writer = pair
-        .master
-        .take_writer()
-        .context("failed to write terminal pty")?;
-    let (output_tx, output_rx) = mpsc::channel(256);
+    let pty = pacing::open_pty(&*pair.master).context("failed to open terminal pty")?;
+    let (output_tx, output_rx) = mpsc::channel(pacing::output_channel_size(start.flow_control));
     queue_replay_output(&prepared, &output_tx)?;
-    thread::spawn(move || {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if output_tx.blocking_send(buffer[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    tokio::spawn(pacing::read_output(pty.clone(), output_tx));
     let (child_exit_tx, child_exit_rx) = mpsc::channel(1);
     thread::spawn(move || {
         let mut child = child;
@@ -2010,7 +1946,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     Ok(TerminalPty {
         master: pair.master,
         child_killer,
-        writer,
+        input: pacing::PtyInput::new(pty),
         output_rx,
         child_exit_rx,
         identity_file,
@@ -2069,6 +2005,8 @@ fn spawn_prepared_attach_command(
 
 impl Drop for TerminalPty {
     fn drop(&mut self) {
+        // This only detaches: the session has a process of its own.
+        let _ = self.child_killer.kill();
         if let Some(path) = self.identity_file.take() {
             let _ = fs::remove_file(path);
         }
@@ -2139,10 +2077,11 @@ async fn api_sync_v2_put(
 }
 
 async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (user_id, _) = match authenticated_user(&state, &headers) {
-        Ok(user) => user,
+    let login = match authenticated_login(&state, &headers) {
+        Ok(login) => login,
         Err(response) => return response,
     };
+    let user_id = login.user_id.clone();
 
     let initial_services = match load_sync_v2(&state, &user_id) {
         Ok(services) => revision_map(&services),
@@ -2176,7 +2115,7 @@ async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -
     });
 
     let stream = initial.chain(updates);
-    Sse::new(stream)
+    Sse::new(stream.take_until(async move { login.over(&state).await }))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -2269,10 +2208,11 @@ async fn api_vault_enrollment_events(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let (user_id, _) = match authenticated_user(&state, &headers) {
-        Ok(user) => user,
+    let login = match authenticated_login(&state, &headers) {
+        Ok(login) => login,
         Err(response) => return response,
     };
+    let user_id = login.user_id.clone();
     let initial = match load_vault_enrollment(&state, &user_id, &id) {
         Ok(Some(enrollment)) => once(Ok::<Event, Infallible>(
             vault_enrollment_event(&enrollment)
@@ -2297,7 +2237,8 @@ async fn api_vault_enrollment_events(
             }
         }
     });
-    Sse::new(initial.chain(updates))
+    let stream = initial.chain(updates);
+    Sse::new(stream.take_until(async move { login.over(&state).await }))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -2331,19 +2272,16 @@ fn listed_sessions(
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let metadata: SessionMetadata = serde_json::from_str(&content)?;
-        let active = metadata.ended_at.is_none()
-            && crate::runtime::session_live(
-                state_dir,
-                metadata.session_id,
-                metadata.runtime_generation.as_deref(),
-            )?;
+        let active = is_running(state_dir, &metadata)?;
         if query.active && !active {
             continue;
         }
-        let (preview_base64, preview_truncated, last_output_at) = if query.include_preview {
-            session_preview(state_dir, metadata.session_id, query.preview_bytes)?
+        let log = logs_dir(state_dir).join(format!("{}.typescript", metadata.session_id));
+        let last_output_at = crate::file_modified_at(&log)?;
+        let (preview_base64, preview_truncated) = if query.include_preview {
+            session_preview(&log, query.preview_bytes)?
         } else {
-            (None, false, None)
+            (None, false)
         };
         sessions.push(ListedSession {
             metadata,
@@ -2358,18 +2296,21 @@ fn listed_sessions(
     Ok(sessions)
 }
 
+fn is_running(state_dir: &Path, session: &SessionMetadata) -> Result<bool> {
+    Ok(session.ended_at.is_none()
+        && crate::runtime::session_live(
+            state_dir,
+            session.session_id,
+            session.runtime_generation.as_deref(),
+        )?)
+}
+
 fn delete_session(state_dir: &std::path::Path, session_id: Uuid) -> Result<bool> {
     ensure_session_dirs(state_dir)?;
     let mut metadata = load_session_metadata(state_dir, session_id)?
         .with_context(|| format!("session {session_id} not found"))?;
     let socket_path = sessions_socket_path(state_dir, session_id);
-    let was_active = metadata.ended_at.is_none()
-        && crate::runtime::session_live(
-            state_dir,
-            session_id,
-            metadata.runtime_generation.as_deref(),
-        )?;
-    let process_signaled = if was_active {
+    let process_signaled = if is_running(state_dir, &metadata)? {
         crate::runtime::terminate_socket(&socket_path)?
     } else {
         false
@@ -2465,20 +2406,13 @@ fn remove_file_if_exists(path: impl AsRef<std::path::Path>) -> Result<()> {
     }
 }
 
-fn session_preview(
-    state_dir: &std::path::Path,
-    session_id: Uuid,
-    preview_bytes: u64,
-) -> Result<(Option<String>, bool, Option<DateTime<Utc>>)> {
-    let path = logs_dir(state_dir).join(format!("{session_id}.typescript"));
+fn session_preview(path: &Path, preview_bytes: u64) -> Result<(Option<String>, bool)> {
     if !path.exists() {
-        return Ok((None, false, None));
+        return Ok((None, false));
     }
-    let metadata = std::fs::metadata(&path)?;
-    let modified = metadata.modified().ok().map(DateTime::<Utc>::from);
-    let len = metadata.len();
+    let len = std::fs::metadata(path)?.len();
     let take = preview_bytes.min(MAX_WEB_SESSION_PREVIEW_BYTES).min(len);
-    let mut file = std::fs::File::open(&path)?;
+    let mut file = std::fs::File::open(path)?;
     use std::io::Seek;
     if len > take {
         file.seek(std::io::SeekFrom::Start(len - take))?;
@@ -2488,7 +2422,7 @@ fn session_preview(
     if len <= take {
         strip_script_header(&mut bytes);
     }
-    Ok((Some(BASE64_STANDARD.encode(bytes)), len > take, modified))
+    Ok((Some(BASE64_STANDARD.encode(bytes)), len > take))
 }
 
 fn strip_script_header(bytes: &mut Vec<u8>) {
@@ -2529,73 +2463,15 @@ fn sessions_socket_path(state_dir: &std::path::Path, id: Uuid) -> PathBuf {
     sockets_dir(state_dir).join(id.to_string())
 }
 
-#[allow(clippy::result_large_err)]
-fn authenticated_user(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> std::result::Result<(String, String), Response> {
-    let Some(header) = headers.get(axum::http::header::AUTHORIZATION) else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "missing bearer token"})),
-        )
-            .into_response());
-    };
-    let Ok(value) = header.to_str() else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid authorization header"})),
-        )
-            .into_response());
-    };
-    let Some(token) = value.strip_prefix("Bearer ") else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid authorization scheme"})),
-        )
-            .into_response());
-    };
-    let hash = token_hash(token);
-    let db = state.db.lock().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "database lock failed"})),
-        )
-            .into_response()
-    })?;
-    let row = db
-        .query_row(
-            "SELECT users.id, users.username, access_tokens.expires_at FROM access_tokens JOIN users ON users.id = access_tokens.user_id WHERE access_tokens.token_hash = ?1",
-            [&hash],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-        )
-        .optional()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "token lookup failed"}))).into_response())?;
-    let Some((user_id, username, expires_at)) = row else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid bearer token"})),
-        )
-            .into_response());
-    };
-    if DateTime::parse_from_rfc3339(&expires_at)
-        .map(|date| date.with_timezone(&Utc) < Utc::now())
-        .unwrap_or(true)
-    {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "expired bearer token"})),
-        )
-            .into_response());
-    }
-    Ok((user_id, username))
-}
-
 fn load_profile(state: &AppState, user_id: &str) -> Result<SyncState> {
     let db = state
         .db
         .lock()
         .map_err(|_| anyhow!("database lock poisoned"))?;
+    load_profile_db(&db, user_id)
+}
+
+fn load_profile_db(db: &Connection, user_id: &str) -> Result<SyncState> {
     let row = db
         .query_row(
             "SELECT revision, profile, vault FROM profiles WHERE user_id = ?1",
@@ -2624,7 +2500,12 @@ fn load_profile(state: &AppState, user_id: &str) -> Result<SyncState> {
 }
 
 fn save_profile(state: &AppState, user_id: &str, request: SyncPutRequest) -> Result<SyncState> {
-    let current = load_profile(state, user_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("database lock poisoned"))?;
+    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    let current = load_profile_db(&tx, user_id)?;
     if current.revision != request.expected_revision {
         bail!(
             "revision conflict: expected {}, current {}",
@@ -2637,11 +2518,7 @@ fn save_profile(state: &AppState, user_id: &str, request: SyncPutRequest) -> Res
         profile: request.profile,
         vault: request.vault,
     };
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| anyhow!("database lock poisoned"))?;
-    db.execute(
+    tx.execute(
         "INSERT INTO profiles (user_id, revision, profile, vault, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(user_id) DO UPDATE SET revision = excluded.revision, profile = excluded.profile, vault = excluded.vault, updated_at = excluded.updated_at",
         params![
@@ -2653,21 +2530,26 @@ fn save_profile(state: &AppState, user_id: &str, request: SyncPutRequest) -> Res
         ],
     )?;
     audit_db(
-        &db,
+        &tx,
         "sync_put",
         Some(user_id),
         json!({"revision": next.revision, "vault_key_count": vault_key_count(&next.vault)}),
     )?;
+    tx.commit()?;
     Ok(next)
 }
 
 fn load_sync_v2(state: &AppState, user_id: &str) -> Result<HashMap<String, SyncServiceState>> {
-    let legacy = load_profile(state, user_id)?;
-    let mut services = default_sync_v2_from_legacy(&legacy);
     let db = state
         .db
         .lock()
         .map_err(|_| anyhow!("database lock poisoned"))?;
+    load_sync_v2_db(&db, user_id)
+}
+
+fn load_sync_v2_db(db: &Connection, user_id: &str) -> Result<HashMap<String, SyncServiceState>> {
+    let legacy = load_profile_db(db, user_id)?;
+    let mut services = default_sync_v2_from_legacy(&legacy);
     let mut stmt = db.prepare(
         "SELECT service, revision, payload, tombstones FROM sync_services WHERE user_id = ?1",
     )?;
@@ -2698,7 +2580,14 @@ fn save_sync_v2(
     request: SyncV2PutRequest,
 ) -> Result<HashMap<String, SyncServiceState>> {
     validate_sync_service_names(request.services.keys())?;
-    let mut services = load_sync_v2(state, user_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("database lock poisoned"))?;
+    // Check and write in one transaction, or two devices that save at the same
+    // time both pass the check and one overwrites the other.
+    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    let mut services = load_sync_v2_db(&tx, user_id)?;
     for (service, put) in &request.services {
         let current = services
             .get(service)
@@ -2714,10 +2603,6 @@ fn save_sync_v2(
         }
     }
 
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| anyhow!("database lock poisoned"))?;
     let now = Utc::now().to_rfc3339();
     for (service, put) in request.services {
         let next = SyncServiceState {
@@ -2725,7 +2610,7 @@ fn save_sync_v2(
             payload: put.payload,
             tombstones: put.tombstones,
         };
-        db.execute(
+        tx.execute(
             "INSERT INTO sync_services (user_id, service, revision, payload, tombstones, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(user_id, service) DO UPDATE SET
@@ -2745,13 +2630,14 @@ fn save_sync_v2(
         services.insert(service, next);
     }
 
-    save_legacy_profile_from_services(&db, user_id, &services)?;
+    save_legacy_profile_from_services(&tx, user_id, &services)?;
     audit_db(
-        &db,
+        &tx,
         "sync_v2_put",
         Some(user_id),
         json!({"services": services.keys().cloned().collect::<Vec<_>>()}),
     )?;
+    tx.commit()?;
     Ok(services)
 }
 
@@ -2771,7 +2657,7 @@ fn create_vault_enrollment(
         .decode(request.public_key_der_base64.as_bytes())
         .context("public_key_der_base64 is not valid base64")?;
     if let Some(pairing_id) = request.pairing_id.as_deref() {
-        consume_android_pairing_session(state, pairing_id)?;
+        owner::pairing_finish(state, pairing_id)?;
     }
 
     let now = Utc::now().to_rfc3339();
@@ -2815,34 +2701,6 @@ fn create_vault_enrollment(
         json!({"enrollment_id": enrollment.id, "device_name": enrollment.device_name}),
     )?;
     Ok(enrollment)
-}
-
-fn consume_android_pairing_session(state: &AppState, pairing_id: &str) -> Result<()> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| anyhow!("database lock poisoned"))?;
-    let Some((expires_at, consumed_at)) = db
-        .query_row(
-            "SELECT expires_at, consumed_at FROM android_pairing_sessions WHERE id = ?1",
-            [pairing_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?
-    else {
-        bail!("pairing session was not found");
-    };
-    if consumed_at.is_some() {
-        bail!("pairing session was already used");
-    }
-    if DateTime::parse_from_rfc3339(&expires_at)?.with_timezone(&Utc) < Utc::now() {
-        bail!("pairing session expired");
-    }
-    db.execute(
-        "UPDATE android_pairing_sessions SET consumed_at = ?1 WHERE id = ?2",
-        params![Utc::now().to_rfc3339(), pairing_id],
-    )?;
-    Ok(())
 }
 
 fn list_vault_enrollments(
@@ -3299,27 +3157,6 @@ fn continue_button_html(continue_url: &str) -> String {
     )
 }
 
-fn create_android_pairing_session(state: &AppState) -> Result<String> {
-    let id = Uuid::new_v4().to_string();
-    let created_at = Utc::now();
-    let expires_at = created_at + ChronoDuration::minutes(10);
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| anyhow!("database lock poisoned"))?;
-    db.execute(
-        "INSERT INTO android_pairing_sessions (id, public_url, created_at, expires_at, consumed_at)
-         VALUES (?1, ?2, ?3, ?4, NULL)",
-        params![
-            id,
-            state.public_url,
-            created_at.to_rfc3339(),
-            expires_at.to_rfc3339()
-        ],
-    )?;
-    Ok(id)
-}
-
 fn android_pairing_link(public_url: &str, pairing_id: Option<&str>) -> String {
     let mut link = format!(
         "com.digitalpals.portal.android:/pair?hub_url={}",
@@ -3331,8 +3168,8 @@ fn android_pairing_link(public_url: &str, pairing_id: Option<&str>) -> String {
     link
 }
 
-fn android_pairing_panel(state: &AppState) -> String {
-    let pairing_id = create_android_pairing_session(state).ok();
+fn android_pairing_panel(state: &AppState, headers: &HeaderMap) -> String {
+    let pairing_id = owner::pairing_start(state, &browser::client_address(headers)).ok();
     let link = android_pairing_link(&state.public_url, pairing_id.as_deref());
     let qr_svg = QrCode::new(link.as_bytes())
         .map(|code| {
@@ -3487,6 +3324,18 @@ fn error_panel(error: &str) -> String {
         r#"<section class="panel"><p class="eyebrow">Request failed</p><h1>Something needs attention.</h1><p class="lead">{}</p></section>"#,
         html_escape(error)
     )
+}
+
+/// One of the Hub's own pages. Their scripts are inline, so unlike the web client
+/// they have no policy for those, but no other site may show them in a frame.
+fn html(page: String) -> Response {
+    use axum::http::header;
+    let headers = [
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+    (headers, Html(page)).into_response()
 }
 
 fn page(title: &str, body: &str) -> String {
@@ -3859,6 +3708,7 @@ mod tests {
             sync_events,
             vault_events,
             flows: Default::default(),
+            logins_ended: watch::Sender::new(()),
             stopping: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -4008,6 +3858,7 @@ mod tests {
         queue_replay_output(&prepared, &tx).unwrap();
 
         assert_eq!(rx.recv().await.unwrap(), b"previous output");
+        fs::remove_dir_all(&state.state_dir).unwrap();
     }
 
     #[test]
@@ -4029,13 +3880,119 @@ mod tests {
         );
     }
 
+    fn host_key(key_type: &str, name: &str) -> HostKey {
+        HostKey {
+            key_type: key_type.into(),
+            key_blob: name.into(),
+            fingerprint: format!("SHA256:{name}"),
+        }
+    }
+
     #[test]
-    fn host_marker_uses_openssh_port_format() {
-        assert_eq!(host_marker("example.internal", 22), "example.internal");
+    fn a_host_is_trusted_by_the_key_types_its_owner_saw() {
+        let ed25519 = |name| host_key("ssh-ed25519", name);
+        let ecdsa = |name| host_key("ecdsa-sha2-nistp256", name);
+        let rsa = |name| host_key("ssh-rsa", name);
+        let question = |trusted: &[HostKey], scanned: &[HostKey]| {
+            let known = KnownKeys {
+                trusted: trusted.to_vec(),
+                ..Default::default()
+            };
+            compare_host_keys(known, scanned.to_vec()).map(|question| (question.key, question.old))
+        };
+
+        // A new host shows its best key, whichever answered first.
+        let scanned = [rsa("R"), ecdsa("C"), ed25519("E")];
+        assert_eq!(question(&[], &scanned), Some((ed25519("E"), None)));
+        assert_eq!(question(&[ed25519("E")], &scanned), None);
+        assert_eq!(question(&[rsa("R")], &scanned), None);
+        // Older Hubs stored all types of a host.
+        assert_eq!(question(&scanned, &scanned), None);
+        // Some of them may not answer, for example on a busy server.
+        assert_eq!(question(&scanned, &[rsa("R")]), None);
+
+        // One stored type with another key is enough, also when another matches.
         assert_eq!(
-            host_marker("example.internal", 2222),
-            "[example.internal]:2222"
+            question(&scanned, &[ed25519("E"), ecdsa("evil"), rsa("R")]),
+            Some((ecdsa("evil"), Some(ecdsa("C"))))
         );
+        assert_eq!(
+            question(&[ed25519("E")], &[ed25519("evil"), rsa("R")]),
+            Some((ed25519("evil"), Some(ed25519("E"))))
+        );
+        // A host without its stored type is not a new host.
+        assert_eq!(
+            question(&[ed25519("E")], &[rsa("R")]),
+            Some((rsa("R"), Some(ed25519("E"))))
+        );
+    }
+
+    #[test]
+    fn side_commands_accept_only_the_trusted_key() {
+        let target = WebTerminalUploadTarget {
+            target_host: "0:0::1".into(),
+            target_port: 2222,
+            target_user: "john".into(),
+            known_hosts_path: "/state/ssh/known_hosts".into(),
+            identity_file: None,
+            control_path: Some("/run/ctl/id".into()),
+        };
+        for command in [
+            target_upload_ssh_command(&target, "paste.png"),
+            target_os_detection_ssh_command(&target),
+        ] {
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            for expected in [
+                "StrictHostKeyChecking=yes",
+                "HostKeyAlias=[0:0::1]:2222",
+                "UserKnownHostsFile=/state/ssh/known_hosts",
+                "ControlPath=/run/ctl/id",
+                "BatchMode=yes",
+            ] {
+                assert!(args.contains(&expected), "{expected}: {args:?}");
+            }
+            assert_eq!(args[args.len() - 3..args.len() - 1], ["--", "0:0::1"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_cannot_send_endless_output() {
+        let run = |script: &str| {
+            let child = TokioCommand::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            timeout(Duration::from_secs(5), limited_output(child))
+        };
+        for endless in ["yes", "yes >&2"] {
+            let error = run(endless).await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("too much output"));
+        }
+        let output = run("printf out; printf err >&2; exit 3").await.unwrap();
+        let output = output.unwrap();
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+        assert_eq!(output.status.code(), Some(3));
+    }
+
+    #[test]
+    fn the_largest_upload_fits_in_one_message() {
+        let largest = BASE64_STANDARD.encode(vec![0; WEB_TERMINAL_UPLOAD_MAX_BYTES]);
+        let message = json!({
+            "type": "upload_file",
+            "request_id": Uuid::new_v4(),
+            "filename": "x".repeat(160),
+            "contents_base64": "",
+        });
+        let size = message.to_string().len() + largest.len();
+        assert!(size <= WEB_TERMINAL_MESSAGE_MAX_BYTES, "{size}");
     }
 
     #[test]
@@ -4045,9 +4002,7 @@ mod tests {
 
         match control {
             WebTerminalControl::HostKeyResponse { accepted } => assert!(accepted),
-            WebTerminalControl::Resize { .. } | WebTerminalControl::UploadFile { .. } => {
-                panic!("expected host key response")
-            }
+            _ => panic!("expected host key response"),
         }
     }
 
@@ -4072,9 +4027,7 @@ mod tests {
                 assert_eq!(filename, "portal-paste-20260703-120000-abc.png");
                 assert_eq!(contents_base64, "cG5n");
             }
-            WebTerminalControl::Resize { .. } | WebTerminalControl::HostKeyResponse { .. } => {
-                panic!("expected upload file")
-            }
+            _ => panic!("expected upload file"),
         }
     }
 
@@ -4168,7 +4121,7 @@ mod tests {
             })
             .unwrap();
 
-        let pairing_id = create_android_pairing_session(&state).unwrap();
+        let pairing_id = owner::pairing_start(&state, "").unwrap();
         let pairing_link = android_pairing_link(&state.public_url, Some(&pairing_id));
         assert!(pairing_link.starts_with("com.digitalpals.portal.android:/pair?hub_url="));
 
@@ -4229,40 +4182,6 @@ mod tests {
         assert!(audit_events.contains(&"vault_enrollment_create"));
         assert!(audit_events.contains(&"vault_enrollment_approve"));
         assert!(audit_events.contains(&"vault_enrollment_revoke"));
-    }
-
-    #[test]
-    fn android_pairing_sessions_are_single_use_and_expire() {
-        let state = test_state();
-        let pairing_id = create_android_pairing_session(&state).unwrap();
-
-        consume_android_pairing_session(&state, &pairing_id).unwrap();
-        assert!(
-            consume_android_pairing_session(&state, &pairing_id)
-                .unwrap_err()
-                .to_string()
-                .contains("already used")
-        );
-
-        let expired_id = create_android_pairing_session(&state).unwrap();
-        state
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE android_pairing_sessions SET expires_at = ?1 WHERE id = ?2",
-                params![
-                    (Utc::now() - ChronoDuration::minutes(1)).to_rfc3339(),
-                    expired_id
-                ],
-            )
-            .unwrap();
-        assert!(
-            consume_android_pairing_session(&state, &expired_id)
-                .unwrap_err()
-                .to_string()
-                .contains("expired")
-        );
     }
 
     #[test]
@@ -4348,13 +4267,14 @@ mod tests {
             std::path::PathBuf::from("/tmp").join(format!("portal-hub-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(logs_dir(&state_dir)).unwrap();
         let session_id = Uuid::new_v4();
+        let log = logs_dir(&state_dir).join(format!("{session_id}.typescript"));
         std::fs::write(
-            logs_dir(&state_dir).join(format!("{session_id}.typescript")),
+            &log,
             b"Script started on 2026-04-27 14:29:29+00:00 [COMMAND=\"ssh host\"]\nreal motd\n",
         )
         .unwrap();
 
-        let (preview_base64, truncated, _) = session_preview(&state_dir, session_id, 1024).unwrap();
+        let (preview_base64, truncated) = session_preview(&log, 1024).unwrap();
         let preview = BASE64_STANDARD.decode(preview_base64.unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&state_dir);
 
@@ -4368,19 +4288,58 @@ mod tests {
             std::path::PathBuf::from("/tmp").join(format!("portal-hub-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(logs_dir(&state_dir)).unwrap();
         let session_id = Uuid::new_v4();
+        let log = logs_dir(&state_dir).join(format!("{session_id}.typescript"));
         std::fs::write(
-            logs_dir(&state_dir).join(format!("{session_id}.typescript")),
+            &log,
             vec![b'x'; (MAX_WEB_SESSION_PREVIEW_BYTES + 1) as usize],
         )
         .unwrap();
 
-        let (preview_base64, truncated, _) =
-            session_preview(&state_dir, session_id, MAX_WEB_SESSION_PREVIEW_BYTES * 8).unwrap();
+        let (preview_base64, truncated) =
+            session_preview(&log, MAX_WEB_SESSION_PREVIEW_BYTES * 8).unwrap();
         let preview = BASE64_STANDARD.decode(preview_base64.unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&state_dir);
 
         assert!(truncated);
         assert_eq!(preview.len(), MAX_WEB_SESSION_PREVIEW_BYTES as usize);
+    }
+
+    #[test]
+    fn listed_sessions_tell_the_last_output_without_a_preview() {
+        let state = test_state();
+        let (now, session_id) = (Utc::now(), Uuid::new_v4());
+        ensure_session_dirs(&state.state_dir).unwrap();
+        let metadata = SessionMetadata {
+            schema_version: 1,
+            session_id,
+            session_name: format!("portal-{session_id}"),
+            display_name: None,
+            target_host: "example.internal".to_string(),
+            target_port: 22,
+            target_user: "john".to_string(),
+            created_at: now,
+            updated_at: now,
+            ended_at: None,
+            process_group_id: None,
+            process_id: None,
+            runtime_generation: None,
+        };
+        save_session_metadata(&state.state_dir, &metadata).unwrap();
+        let list = || {
+            let query = SessionsQuery {
+                active: false,
+                include_preview: false,
+                preview_bytes: 0,
+            };
+            listed_sessions(&state.state_dir, query).unwrap().remove(0)
+        };
+        assert!(list().last_output_at.is_none());
+        let log = logs_dir(&state.state_dir).join(format!("{session_id}.typescript"));
+        std::fs::write(log, b"output").unwrap();
+        let listed = list();
+        assert!(listed.last_output_at.is_some());
+        assert!(listed.preview_base64.is_none());
+        fs::remove_dir_all(&state.state_dir).unwrap();
     }
 
     #[test]
@@ -4498,6 +4457,7 @@ mod tests {
             sync_events,
             vault_events,
             flows: Default::default(),
+            logins_ended: watch::Sender::new(()),
             stopping: Arc::new(AtomicBool::new(false)),
         };
 
@@ -4571,6 +4531,80 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("revision conflict for hosts"));
+    }
+
+    /// What the devices that got through stored, after all tried at once.
+    fn save_from_many_devices<T: Send>(save: impl Fn(usize) -> Result<T> + Sync) -> Vec<T> {
+        const DEVICES: usize = 8;
+        let barrier = std::sync::Barrier::new(DEVICES);
+        let (barrier, save) = (&barrier, &save);
+        thread::scope(|scope| {
+            let devices: Vec<_> = (0..DEVICES)
+                .map(|device| {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        save(device)
+                    })
+                })
+                .collect();
+            devices
+                .into_iter()
+                .filter_map(|device| device.join().unwrap().ok())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn simultaneous_saves_of_one_revision_have_one_winner() {
+        let state = test_state();
+        for _ in 0..20 {
+            let current = load_sync_v2(&state, "user-1").unwrap();
+            let saved = save_from_many_devices(|device| {
+                let put = SyncV2ServicePut {
+                    expected_revision: current["hosts"].revision.clone(),
+                    payload: json!({"hosts": [{"id": device}], "groups": []}),
+                    tombstones: json!([]),
+                };
+                let services = HashMap::from([("hosts".to_string(), put)]);
+                save_sync_v2(&state, "user-1", SyncV2PutRequest { services })
+            });
+            assert_eq!(saved.len(), 1);
+            let stored = &load_sync_v2(&state, "user-1").unwrap()["hosts"];
+            assert_eq!(stored.revision, saved[0]["hosts"].revision);
+            assert_eq!(stored.payload, saved[0]["hosts"].payload);
+        }
+        // The older whole-profile endpoint follows the same rule.
+        for _ in 0..20 {
+            let current = load_profile(&state, "user-1").unwrap();
+            let saved = save_from_many_devices(|_| {
+                let request = SyncPutRequest {
+                    expected_revision: current.revision.clone(),
+                    profile: json!({}),
+                    vault: json!({}),
+                };
+                save_profile(&state, "user-1", request)
+            });
+            assert_eq!(saved.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_conflict_in_one_service_saves_none_of_them() {
+        let state = test_state();
+        let put = |expected_revision: &str| SyncV2ServicePut {
+            expected_revision: expected_revision.to_string(),
+            payload: json!({"changed": true}),
+            tombstones: json!([]),
+        };
+        let services = HashMap::from([
+            ("hosts".to_string(), put("0")),
+            ("settings".to_string(), put("0")),
+            ("snippets".to_string(), put("stale")),
+        ]);
+        assert!(save_sync_v2(&state, "user-1", SyncV2PutRequest { services }).is_err());
+        for service in load_sync_v2(&state, "user-1").unwrap().values() {
+            assert_eq!(service.revision, "0");
+        }
     }
 
     #[test]

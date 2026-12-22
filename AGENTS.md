@@ -19,6 +19,8 @@ or compatibility decisions:
 - Portal deploys and manages the Hub itself (Settings → Portal Hub → Set up on a
   server). The owner signs in with passkeys only; SSH access to the server is the
   recovery path (`portal-hub owner-setup --mode reset`).
+- The web client (`web/`) is Portal in a browser. The Hub serves it and it works only
+  with Portal Hub. Read `web/README.md` before changing it.
 - Portal Android (`~/Code/portal-android`) is the Android Portal client and works
   only with Portal Hub.
 
@@ -36,6 +38,10 @@ or compatibility decisions:
 - Common commands: `cargo test`, `./run.sh build`, `./run.sh check`.
 - This is a Cargo workspace. Default commands select the desktop; use
   `cargo test -p portal-hub` and `cargo build -p portal-hub` for the service.
+- The Hub embeds `web/dist`. Build the web client first when you want it in a local
+  Hub: `npm ci --prefix web && npm run build --prefix web`. Without it the Hub builds
+  and passes its tests, but `/` says that it has no web client, and every Cargo
+  command compiles the Hub again.
 - Hub runtime tests need `dtach`, OpenSSH (including `sshd`), and util-linux;
   these are provided by the project dev shell. If Nix experimental features are
   disabled, use `nix --extra-experimental-features 'nix-command flakes' develop`.
@@ -52,6 +58,10 @@ or compatibility decisions:
   scripts/test-hub-passkeys.mjs target/debug/portal-hub` (Node 22+, Chromium or
   `CHROME=/path/to/chrome`). It drives owner setup, passkey sign-in and reset with
   a virtual WebAuthn authenticator against a local Hub; no containers.
+- The web client in a real browser: `npm ci --prefix web && npm run build --prefix web
+  && cargo build -p portal-hub`, then in the dev shell `node scripts/test-web-client.mjs
+  target/debug/portal-hub`. About 20 seconds against a local Hub and sshd: sign-in, a new
+  host, vault approval, a terminal, resume and sign-out. `SHOTS=folder` saves screenshots.
 
 ## Local Binary Builds
 
@@ -129,7 +139,8 @@ ecosystem, use this order to avoid long feedback loops:
     while preserving remote `target/`, use a tracked-file tar stream such as
     `git ls-files -z | tar --null -T - -czf - | ssh root@10.10.0.13 'bash -lc "mkdir -p /root/Code/portal && tar -xzf - -C /root/Code/portal"'`.
     Build the integrated service with `cargo build --locked --release -p portal-hub`
-    from that workspace root.
+    from that workspace root. `web/dist` is not tracked: build the web client here and
+    copy that folder along before building there.
   - Use `/usr/local/bin/portal-hub version`; `--version` is not supported.
   - Run `portal-hub doctor` as the `portal-hub` service user, not as root:
     `runuser -u portal-hub -- /usr/local/bin/portal-hub doctor`.

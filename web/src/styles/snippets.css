@@ -1,0 +1,58 @@
+.snippet-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 12px; }
+.snippet-skeleton { height: 178px; }
+.snippet {
+  position: relative; display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 10px; min-width: 0; padding: 12px;
+  border-radius: var(--r-l); background: var(--surface); transition: background var(--fast);
+}
+.snippet:hover { background: var(--hover); }
+.snippet:has(.snippet-open:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; }
+.snippet-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding-left: 2px; }
+.snippet-head .lines { overflow: visible; }
+.snippet-open { justify-self: start; max-width: 100%; font-weight: 550; text-align: left; }
+.snippet-open:focus-visible { outline: 0; }
+.snippet-open::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+/* Everything a click should reach sits above the card's own click area. */
+.snippet-more, .snippet-command .icon-btn, .snippet-tag, .snippet-run { position: relative; }
+.snippet-more { margin: -4px -4px -4px 0; }
+.snippet-more, .snippet-command .icon-btn { opacity: 0; transition: opacity var(--fast), background var(--fast); }
+.snippet:hover .snippet-more, .snippet:focus-within .snippet-more, .snippet-more[aria-expanded="true"],
+.snippet:hover .snippet-command .icon-btn, .snippet:focus-within .snippet-command .icon-btn { opacity: 1; }
+.snippet-more:hover { background: color-mix(in srgb, var(--text-3) 20%, transparent) !important; }
+/* Touch: the button would cover the command, and the menu has the same action. */
+@media (hover: none) { .snippet-more { opacity: 1; width: 36px; height: 36px; margin: -8px -6px -8px 0; } .snippet-command .icon-btn { display: none; } }
+
+.snippet-command { position: relative; min-width: 0; padding: 9px 12px; border-radius: var(--r); background: var(--term); color: var(--term-fg); }
+.snippet-command code { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font: 450 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.snippet-command .icon-btn { position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; background: var(--surface); }
+
+.snippet-foot { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.snippet-meta { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; height: 24px; overflow: hidden; flex-wrap: wrap; }
+.snippet-hosts { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 24px; margin-right: 4px; padding-left: 2px; font-size: 12.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snippet-tag { max-width: 160px; margin: 2px 0; }
+.snippet-tag:hover { color: var(--text); background: color-mix(in srgb, var(--text-3) 26%, transparent); }
+.snippet-tag:focus-visible { outline-offset: -2px; }
+.snippet-run { height: 28px; padding: 0 11px 0 9px; }
+.snippet-run .icon { width: 13px; }
+
+/* Editor and host picker */
+.editor-command { min-height: 96px; max-height: 320px; field-sizing: content; }
+.editor-pair { display: grid; grid-template-columns: 3fr 2fr; gap: 14px 12px; }
+.editor-note { min-width: 0; font-size: 12.5px; color: var(--text-2); }
+.field-label { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 550; color: var(--text-2); }
+.picker { border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); background: color-mix(in srgb, var(--frame) 55%, var(--panel)); overflow: hidden; }
+.picker:focus-within { box-shadow: inset 0 0 0 1px var(--ring); }
+.picker .search { border-bottom: 1px solid var(--line); }
+.picker .search > input { height: 36px; border-radius: 0; background: none; font-size: 13px; }
+.picker .search > input:focus { box-shadow: none; }
+.picker-list { height: 168px; padding: 4px; overflow: auto; overscroll-behavior: contain; }
+.picker-item { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 8px; border-radius: var(--r-s); font-size: 13px; cursor: pointer; }
+.picker-item:hover { background: color-mix(in srgb, var(--hover) 70%, transparent); }
+.picker-item[data-cursor] { background: var(--hover); }
+.picker-name { flex: 0 1 auto; min-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.picker-address { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 12px; text-align: right; }
+.check { display: grid; place-items: center; flex: none; width: 16px; height: 16px; border-radius: 5px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-3) 70%, transparent); color: transparent; }
+[aria-selected="true"] > .check { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+.picker-none { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--text-2); }
+.picker-foot { display: flex; justify-content: space-between; gap: 12px; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--text-2); }
+@media (hover: none) { .fine-only { display: none; } }
+@media (max-width: 720px) { .editor-pair { grid-template-columns: 1fr; } .snippet-run { height: 36px; } .picker-item { height: 40px; } .picker .search > input { height: 40px; font-size: 16px; } .picker-list { height: 208px; } }

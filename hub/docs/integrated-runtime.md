@@ -3,7 +3,8 @@
 The imported Hub retains API v2 and the existing desktop/Android OAuth, pairing,
 vault and sync protocols. The CLI's legacy `api_version: 1` is unchanged.
 Source provenance is in `../PROVENANCE.md`. Build from the Portal repository root
-with `cargo build -p portal-hub`; minimum Rust is 1.88.
+with `cargo build -p portal-hub`; minimum Rust is 1.88. The build embeds the web
+client when `web/dist` exists (`npm ci --prefix web && npm run build --prefix web`).
 
 ## Owner setup and sign-in
 
@@ -37,8 +38,10 @@ earlier unused one.
   passkey, it enrolls that owner's first passkey, keeps the account name, and
   erases the stored password hash. It fails once the owner has a passkey.
 - `add` registers another passkey and keeps the existing ones.
-- `reset` replaces every passkey and revokes all access tokens, refresh tokens
-  and authorization codes, so every device signs in again with the new passkey.
+- `reset` replaces every passkey and revokes all access tokens, refresh tokens,
+  authorization codes and browser sessions, so every device signs in again with
+  the new passkey. Open terminals and event streams disconnect at once; the
+  sessions on the Hub go on.
 
 `/setup` reads the token from the URL fragment, which browsers never send to the
 server, and removes it from the address bar. If the page was opened with an

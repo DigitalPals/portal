@@ -1,4 +1,15 @@
 # Build from the repository root: docker build -f deploy/hub/Dockerfile .
+
+# The web client is the same for every platform, so it is built once, on the
+# machine's own platform. The Hub executable below embeds the result.
+FROM --platform=$BUILDPLATFORM node:24.21.0-trixie-slim AS web
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web ./
+COPY assets/icons/os /build/assets/icons/os
+RUN npm run build
+
 FROM rust:1.93.1-trixie AS build
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
@@ -9,6 +20,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY vendor ./vendor
 COPY hub ./hub
+COPY --from=web /build/web/dist ./web/dist
 RUN cargo build --locked --release -p portal-hub
 
 FROM debian:trixie-slim

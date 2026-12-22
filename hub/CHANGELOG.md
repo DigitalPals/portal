@@ -2,6 +2,48 @@
 
 ## Unreleased (shared Portal version, from 0.6.19)
 
+- The Hub serves a web client: open its address in a browser and sign in with your
+  passkey. The browser gets a session cookie, never a token, and a key without which
+  the cookie is worth nothing. You can sign out one browser or all of them.
+- The web client opens the key vault with the passkey alone, so the Hub needs no Portal
+  desktop. The Hub stores the vault's unlock key only as the passkey sealed it. A key
+  that Portal desktop added asks for its key file once; the desktop keeps its own copy.
+  This needs a passkey with the PRF extension; the common password managers and most
+  security keys have it. The setup page warns when a new passkey can't do this.
+- You can remove the vault in the web client and start a new one.
+- When Portal desktop can't open a vault key, for example one that the web client added,
+  it tries another entry of the same key and then the matching key file on its computer.
+  It now also recognises key files with a passphrase.
+- Signing out, expiry and a passkey reset disconnect the terminals and event streams
+  that were opened with that login. The sessions on the Hub go on.
+- The Hub stores only the SSH host key that you were shown. Before, it stored all keys
+  of the host. A host with a changed key of one stored type is no longer trusted
+  because another type still matches. An accepted key replaces the old one for that
+  host only, or it is not trusted; before, one unreadable line in `known_hosts` kept
+  the old key trusted. A revoked key gives a clear error.
+- Opening a session that is still running no longer asks its host for keys, so it
+  works while the host is unreachable or limits connections.
+- Host names, addresses and user names are checked before they reach SSH. User names
+  can be anything `ssh` accepts, such as `John Smith` or `DOMAIN\user`.
+- An ended session no longer starts again on another host, port or user. Before, it was
+  then listed under the wrong name.
+- A client can ask to open a session only when it is still running (`attach_only`), so
+  that it never starts a new one over the output of the old one by accident.
+- An image upload can be 48 MiB. Above about 12 MiB it broke the connection before.
+- Security limits: a terminal must send its start request within 25 seconds, targets
+  cannot fill the Hub's memory with command output, 16 MiB of input can wait for a
+  program that does not read, unfinished sign-ins and Android pairing codes are shared
+  out per device, failed sign-ins and pairing codes no longer pile up in the database,
+  only a page on the Hub's own port can ask for its passkey, and no site can show the
+  Hub's pages in a frame.
+- `GET /api/sessions/{id}/output` returns the end of a session's output as raw
+  bytes.
+- Terminal WebSocket: optional flow control (`flow_control` and `ack`) keeps Ctrl+C
+  quick during a flood of output, a single keystroke's echo no longer waits 4 ms,
+  a big paste no longer blocks the connection, and the last output before a
+  session ends is always delivered.
+- Two devices that save the same data at the same moment can no longer overwrite
+  each other: the second one gets a revision conflict.
 - The owner signs in with passkeys only. Password sign-up and sign-in
   (`/auth/register`, `/auth/login`) and `bootstrap-owner` are removed.
 - Added `portal-hub owner-setup --mode setup|add|reset`: one-time, single-use
