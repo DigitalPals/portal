@@ -12,8 +12,8 @@ Server, image and installer have one version. The installer of a release install
 
 ## Try an unreleased version
 
-The image of a version that is not released exists nowhere, so build it and hand it over. Build it in a lease of
-`agent-resource` when you do it on a managed host.
+The image of a version that is not released exists nowhere, so build it and hand it over. On The
+Dragon this needs `docker build --network=host`.
 
 ```sh
 VERSION=$(cargo pkgid -p portal | cut -d@ -f2)
@@ -105,11 +105,13 @@ checked on 6 November 2026 against the GitHub release and Docker Hub. v1.104.5 h
 
 ```sh
 python3 -m unittest discover -s deploy/tests          # no root, Docker or tailnet needed
-python3 scripts/test-container.py portal:dev --build  # the real image starts, restarts and keeps its data
+scripts/on-beast.sh "Portal container test" python3 scripts/test-container.py portal:dev --build
+                                                      # the real image starts, restarts and keeps its data
 python3 scripts/test-sidecar.py portal:dev            # the real Tailscale image, without a login
 python3 scripts/test-mounts.py                        # real mounts are refused
 python3 scripts/test-image-import.py IMAGE            # a real docker save goes through the importer
 ```
 
-The last four use a lease of `agent-resource`, or a GitHub runner. None of them joins a tailnet: signing in, HTTPS
+The last four use a lease of `agent-resource`, or a GitHub runner. The first of them runs on The Beast, because building
+the image needs the internet and The Dragon's firewall gives containers none. None of them joins a tailnet: signing in, HTTPS
 certificates and access from another device need a person.
