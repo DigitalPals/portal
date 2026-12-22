@@ -9,7 +9,7 @@
       "type": "object",
       "minProperties": 1,
       "propertyNames": {
-        "enum": ["hosts", "settings", "snippets", "vault"]
+        "enum": ["hosts", "snippets", "vault"]
       },
       "additionalProperties": {
         "type": "object",

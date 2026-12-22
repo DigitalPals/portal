@@ -2,10 +2,8 @@ import { createEffect, createMemo, createRoot } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { readStorage, writeStorage } from "../lib/util";
 import { textOn, themeById } from "../lib/themes";
-import { sync } from "./sync";
 
-// Appearance belongs to this browser. Until something is changed here it follows what
-// the old desktop app synced, if anything.
+// Appearance belongs to this browser.
 
 export interface Prefs {
   theme?: string;
@@ -32,15 +30,12 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
 }
 addEventListener("storage", (event) => { if (event.key === KEY) setPrefs(reconcile({ ...defaults, ...stored() })); });
 
-const settings = () => sync.services.settings.payload;
 export const FONT_SIZE = { min: 6, max: 20, fallback: 14 };
-/** Synced as lines per step; 2 is 100%. */
-const SCROLL_BASE = 2;
 
 export const { theme, fontSize, scrollSpeed } = createRoot(() => {
-  const theme = createMemo(() => themeById(prefs.theme ?? settings().theme ?? (sync.ready ? undefined : readStorage(localStorage, KEY + ".theme", undefined))));
-  const fontSize = createMemo(() => prefs.fontSize ?? settings().terminal_font_size ?? FONT_SIZE.fallback);
-  const scrollSpeed = createMemo(() => prefs.scrollSpeed ?? (settings().terminal_scroll_speed ?? SCROLL_BASE) / SCROLL_BASE);
+  const theme = createMemo(() => themeById(prefs.theme));
+  const fontSize = createMemo(() => prefs.fontSize ?? FONT_SIZE.fallback);
+  const scrollSpeed = createMemo(() => prefs.scrollSpeed ?? 1);
   createEffect(() => {
     const t = theme();
     const root = document.documentElement;
@@ -53,8 +48,6 @@ export const { theme, fontSize, scrollSpeed } = createRoot(() => {
     for (const name in vars) root.style.setProperty("--" + name, vars[name]!);
     root.style.colorScheme = t.dark ? "dark" : "light";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", t.frame);
-    // The next visit starts in the right theme before the first sync answers.
-    writeStorage(localStorage, KEY + ".theme", t.id);
   });
   return { theme, fontSize, scrollSpeed };
 });

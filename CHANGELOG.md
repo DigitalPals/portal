@@ -15,8 +15,11 @@ Portal is the web client and its server now.
   How to move a server is in `docs/manual-install.md`, "Coming from Portal Hub".
 - New: `portal-installer.py` installs Portal on a server, updates it, makes backups and
   passkey links. The desktop app did this before.
-- Hosts, snippets, keys and passkeys stay. A key that the desktop app added asks for its key
-  file once.
+- SSH hosts, snippets, vault keys and passkeys stay. What only the apps used is removed for
+  good at the first start: remote desktops and their passwords, port forwards, jump hosts,
+  agent forwarding, key files on a computer, and the synced settings. A vault key that the
+  desktop app encrypted is locked until you choose its key file, or delete it.
+- A key that is encrypted again after a passkey reset stays one key, with the same name.
 - The server has a web client: open its address in a browser and sign in with your
   passkey. The browser gets a session cookie, never a token, and a key without which
   the cookie is worth nothing. You can sign out one browser or all of them.

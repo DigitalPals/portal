@@ -12,7 +12,7 @@ vi.mock("../src/vault/vault", () => ({ vaultAccess: () => state.access, vaultSet
 vi.mock("../src/vault/closed", () => ({ opensKey: async (key: { id: string }) => { if (state.closed.includes("broken")) throw new Error("no memory"); return !state.closed.includes(key.id); } }));
 vi.mock("../src/shell/overlays", () => ({ openOverlay: (overlay: any) => { state.overlays.push(overlay); } }));
 vi.mock("../src/ui/toast", () => ({ toast: (text: string) => { state.toasts.push(text); } }));
-const profile = (hosts: any[], keys: any[], settings = {}) => set("services", { hosts: { payload: { hosts, groups: [] } }, vault: { payload: { keys } }, settings: { payload: settings }, snippets: { payload: { snippets: [] } } });
+const profile = (hosts: any[], keys: any[]) => set("services", { hosts: { payload: { hosts, groups: [] } }, vault: { payload: { keys } }, snippets: { payload: { snippets: [] } } });
 profile([], []);
 const { connect, defaultKeyId, keyFor, parseTarget, quickConnect, setDefaultKey, splitAddress } = await import("../src/data/connect");
 const { closeTab, tabs } = await import("../src/data/tabs");
@@ -70,7 +70,7 @@ describe("splitAddress", () => {
 });
 
 describe("keyFor", () => {
-  const withKey = (id?: string) => host(1, { auth: { type: "public_key", key_path: null, ...(id ? { vault_key_id: id } : {}) } });
+  const withKey = (id: string) => host(1, { auth: { type: "public_key", vault_key_id: id } });
   it("uses the host's own key", () => {
     profile([], [key("a"), key("b")]);
     expect(keyFor(withKey("b"))).toEqual({ id: "b", required: true });
@@ -90,13 +90,12 @@ describe("keyFor", () => {
   it("uses no key for password hosts", () => {
     profile([], [key("a")]);
     expect(keyFor(host(1, { auth: { type: "password" } }))).toEqual({ required: false });
-    expect(keyFor(host(1, { auth: { type: "keyboard_interactive" } }))).toEqual({ required: false });
   });
 });
 
 describe("connecting", () => {
   const settle = () => new Promise((resolve) => setTimeout(resolve));
-  const server = host(1, { auth: { type: "public_key", key_path: null, vault_key_id: "a" } });
+  const server = host(1, { auth: { type: "public_key", vault_key_id: "a" } });
   it("opens a tab with the key", async () => {
     profile([server], [key("a")]);
     connect(server, "uptime");
@@ -137,16 +136,9 @@ describe("connecting", () => {
     await settle();
     expect(tabs[0]!.keyId).toBe("a");
   });
-  it("sees two entries of one key as one", async () => {
-    profile([server], [{ ...key("a"), fingerprint: "SHA256:x" }, { ...key("b"), fingerprint: "SHA256:x" }]);
-    expect(defaultKeyId()).toBe("a");
-    expect(keyFor(host(1, { auth: { type: "public_key", key_path: null, vault_key_id: "b" } }))).toEqual({ id: "a", required: true });
-  });
-  it("asks for a username and refuses remote desktops", async () => {
+  it("asks for a username", async () => {
     connect({ ...server, username: " " });
     expect(state.overlays[0]).toMatchObject({ kind: "host", focus: "username" });
-    connect({ ...server, protocol: "vnc" });
-    expect(state.toasts[0]).toMatch(/can't open remote desktops/);
     await settle();
     expect(tabs).toHaveLength(0);
   });

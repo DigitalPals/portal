@@ -83,8 +83,15 @@ sudo -u portal portal prune --ended-older-than-days 14 --max-log-bytes 16777216
 
 ## Coming from Portal Hub
 
-Portal Hub is now called Portal, and so are its files and settings. Its data moves along: hosts, snippets, keys and
-passkeys. **Keep the server's address**, because passkeys belong to it. Open terminals close.
+Portal Hub is now called Portal, and so are its files and settings. **Keep the server's address**, because passkeys
+belong to it. Open terminals close.
+
+Your SSH hosts, groups, snippets, vault keys and passkeys move along. What only the desktop and Android apps used is
+removed for good at the first start: remote desktops (VNC) with their passwords, port forwards, jump hosts, agent
+forwarding, key files on a computer, and the theme and text size of the desktop app. Hosts that used a key file or an
+agent now use your default key.
+
+A vault key that the desktop app encrypted is marked *Locked* in the vault. Choose its key file once, or delete it.
 
 1. Stop the old service and make a copy of its data. The names can differ on your server:
 
@@ -107,7 +114,7 @@ passkeys. **Keep the server's address**, because passkeys belong to it. Open ter
 6. Remove what is left: `/usr/local/bin/portal-hub`, the old service files, the `portal-hub` user, and its lines in
    `authorized_keys` and `sshd_config`. Portal needs no SSH access to its own server any more.
 
-The first start renames the database, and removes the logins and devices of the old apps. When something goes wrong,
+When something goes wrong,
 put the copy back and start the old service again.
 
 ### An installation in `/opt/portal-hub`

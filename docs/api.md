@@ -21,8 +21,7 @@ Response:
 {
   "version": "0.7.0",
   "api_version": 1,
-  "metadata_schema_version": 2,
-  "min_portal_api_version": 1
+  "metadata_schema_version": 2
 }
 ```
 
@@ -153,7 +152,7 @@ POST /webauthn/setup/finish     {"flow_id": "...", "credential": {...}}  -> {"ok
 
 ## Sync
 
-`/api/sync/v2` stores independent service payloads for `hosts`, `settings`,
+`/api/sync/v2` stores independent service payloads for `hosts`,
 `snippets`, and `vault`. Each service has its own `revision`, `payload`, and
 `tombstones` array. `PUT /api/sync/v2` accepts a `services` object whose values
 contain `expected_revision`, `payload`, and optional `tombstones`; stale service
@@ -181,9 +180,8 @@ sign in and the vault is then unlocked with the first. A passkey reset removes t
 `DELETE /api/vault/passkeys` does so too, to start a new vault. It answers `409` while the vault holds any entry, because that
 could need the unlock key. The server never receives the PRF output or the unlock key.
 
-The old desktop app had an unlock key of its own, so the passkey does not open the entries it made. The web client then
-asks for the key file once and adds a second entry with the same `fingerprint`; it leaves the first as it is, because
-hosts name it. Entries with one fingerprint are one key.
+After a passkey reset the vault gets a new unlock key, which does not open the entries that are there. The web client
+then asks for the key file once and encrypts the key again, under the same ID, because hosts name that.
 
 ## Sessions
 

@@ -5,7 +5,7 @@ import { now } from "../lib/util";
 import { utf8 } from "./bytes";
 import { encryptInWorker } from "./client";
 import { cleanPrivateKey, keyDetails, type KeyDetails } from "./openssh";
-import { entriesOf, vaultKey, vaultKeys } from "./entries";
+import { vaultKey, vaultKeys } from "./entries";
 import { opensKey } from "./closed";
 import { confirmVault, currentSecret, renewVault } from "./vault";
 
@@ -39,24 +39,23 @@ export async function addVaultKey(name: string, privateKey: string): Promise<voi
   await edit("vault", ({ keys }) => addTo(keys, key));
 }
 
-/**
- * Make a key usable here that this vault secret does not open, from its key file.
- * The old entry stays as it is: hosts name it.
- */
+/** Encrypt a key again that this vault secret does not open, from its key file. Hosts go on using it. */
 export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise<void> {
   const { text, found } = await details(privateKey);
   if (!found) throw new Error("This key file has an older format, so Portal can't see whether it is the right key. Convert the file with ssh-keygen -p -f and its name, and try again.");
   if (key.fingerprint && found.fingerprint !== key.fingerprint) throw new Error(`This is another key. ${key.name} is ${key.fingerprint}.`);
   await confirmVault();
   const there = withPrint(found.fingerprint);
-  if (there && there.id !== vaultKey(key.id)?.id) throw new Error(`This is the file of ${there.name}, which is in the vault too. Choose the file of ${key.name}. When they are the same key, let your hosts use ${there.name} and delete ${key.name}.`);
+  if (there && there.id !== key.id) throw new Error(`This is the file of ${there.name}, which is in the vault too. Choose the file of ${key.name}. When they are the same key, let your hosts use ${there.name} and delete ${key.name}.`);
   // Another browser can have done it already.
-  const entry = there && await opensKey(there) ? undefined : await encrypted(`${key.name} (browser)`, text, found);
+  const current = vaultKey(key.id);
+  if (current && await opensKey(current)) return;
+  const { encryption } = await encrypted(key.name, text, found);
+  const at = now();
   await edit("vault", ({ keys }) => {
-    // The old desktop app left the fingerprint out for a key with a passphrase. It is what makes the entries one key.
-    const first = keys.find((item) => item.id === key.id);
-    if (first && !first.fingerprint) Object.assign(first, found, { updated_at: now() });
-    if (entry) addTo(keys, entry);
+    const entry = keys.find((item) => item.id === key.id);
+    if (!entry) throw new Error(`${key.name} is no longer in the vault.`);
+    Object.assign(entry, found, { encryption: plain(encryption), updated_at: at });
   });
 }
 
@@ -70,29 +69,23 @@ export async function renameVaultKey(id: string, name: string): Promise<void> {
   });
 }
 
-const idsOf = (id: string) => new Set<string | null | undefined>(entriesOf(id).map((entry) => entry.id));
-
 /**
  * Remove what is in the vault, for every device, and start with a new secret.
  * Only what is there now: what another device adds meanwhile stays, and stops it.
  */
 export async function startNewVault(): Promise<void> {
-  const { keys, secrets = [] } = plain(sync.services.vault.payload) as { keys: VaultKey[]; secrets?: { id?: string }[] };
-  const gone = new Set([...keys, ...secrets].map((entry) => entry.id));
+  const gone = new Set(vaultKeys().map((key) => key.id));
   await edit("vault", (draft) => {
     draft.keys = draft.keys.filter((key) => !gone.has(key.id));
-    if (draft.secrets) draft.secrets = draft.secrets.filter((entry) => !gone.has((entry as { id?: string }).id));
   });
   await renewVault();
 }
 
 /** Hosts that use the key keep their setting; see `hostsUsingKey`. */
 export async function deleteVaultKey(id: string): Promise<void> {
-  const ids = idsOf(id);
-  await edit("vault", (draft) => { draft.keys = draft.keys.filter((key) => !ids.has(key.id)); });
+  await edit("vault", (draft) => { draft.keys = draft.keys.filter((key) => key.id !== id); });
 }
 
 export function hostsUsingKey(id: string): Host[] {
-  const ids = idsOf(id);
-  return sync.services.hosts.payload.hosts.filter((host) => host.auth.type === "public_key" && ids.has(host.auth.vault_key_id));
+  return sync.services.hosts.payload.hosts.filter((host) => host.auth.type === "public_key" && host.auth.vault_key_id === id);
 }

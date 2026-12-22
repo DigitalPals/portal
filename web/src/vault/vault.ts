@@ -5,8 +5,8 @@ import { plain } from "../data/patch";
 import { errorText } from "../lib/util";
 import type { Bytes } from "./bytes";
 import type { Proof } from "./cipher";
-import { ClosedKey, decryptInWorker, stopWorker } from "./client";
-import { entriesOf } from "./entries";
+import { decryptInWorker, stopWorker } from "./client";
+import { vaultKey } from "./entries";
 import { askPasskey, CANNOT_OPEN, newSecret, seal, secretId, unseal, type PasskeyKey } from "./passkey";
 import { clearKeys, loadKey, saveKey } from "./store";
 
@@ -220,18 +220,12 @@ async function unlock(mine: number): Promise<void> {
   else await keep(asked);
 }
 
-/** Decrypt one private key. A `ClosedKey` error means that no entry of it was encrypted with this secret. */
+/** Decrypt one private key. A `ClosedKey` error means that it was encrypted with another secret. */
 export async function privateKey(id: string): Promise<string> {
   await unlockVault();
-  let failure: unknown;
-  for (const { encryption, fingerprint } of entriesOf(id)) {
-    try {
-      return await read(plain({ encryption, fingerprint }));
-    } catch (error) {
-      if (!failure || error instanceof ClosedKey) failure = error;
-    }
-  }
-  throw failure ?? new Error("This key is no longer in the vault.");
+  const key = vaultKey(id);
+  if (!key) throw new Error("This key is no longer in the vault.");
+  return read(plain({ encryption: key.encryption, fingerprint: key.fingerprint }));
 }
 
 async function read(entry: Proof): Promise<string> {

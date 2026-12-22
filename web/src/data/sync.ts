@@ -17,12 +17,11 @@ type Revisions = Partial<Record<ServiceName, string>>;
 type Edit = { service: ServiceName; apply: (draft: never) => void; done: () => void; fail: (error: unknown) => void };
 
 const URL = "/api/sync/v2";
-const names: ServiceName[] = ["hosts", "snippets", "vault", "settings"];
+const names: ServiceName[] = ["hosts", "snippets", "vault"];
 const empty = (): Services => ({
   hosts: { revision: "", payload: { hosts: [], groups: [] }, tombstones: [] },
   snippets: { revision: "", payload: { snippets: [] }, tombstones: [] },
   vault: { revision: "", payload: { keys: [] }, tombstones: [] },
-  settings: { revision: "", payload: {}, tombstones: [] },
 });
 
 const [sync, setStore] = createStore<{ ready: boolean; error?: string; services: Services }>({ ready: false, services: empty() });

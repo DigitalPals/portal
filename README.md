@@ -69,13 +69,10 @@ Updates and backups stop Portal for a moment and so close the terminals that are
 ## Coming from Portal Hub or the apps
 
 Portal used to be a Linux app and an Android app, with a server called Portal Hub. Since version 0.7 the web client is
-the only client, the server is called Portal, and the apps no longer connect to it. Your hosts, snippets and keys stay.
+the only client, the server is called Portal, and the apps no longer connect to it.
 
-- **Do this before you remove the desktop app:** sign in to the web client and look at **Vault**. Keys marked *Locked*
-  were encrypted by the desktop app. Choose their key file once, and your passkey opens them from then on.
-- To move a Portal Hub server, follow [Coming from Portal Hub](docs/manual-install.md#coming-from-portal-hub).
-
-The last version of the apps is [v0.6.19](https://github.com/DigitalPals/portal/releases/tag/v0.6.19). They get no
+To move a Portal Hub server, follow [Coming from Portal Hub](docs/manual-install.md#coming-from-portal-hub). It says what
+moves along and what goes. The last version of the apps is [v0.6.19](https://github.com/DigitalPals/portal/releases/tag/v0.6.19). They get no
 more updates.
 
 ## Develop

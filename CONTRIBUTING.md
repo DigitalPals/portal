@@ -19,4 +19,4 @@ Guidelines:
 - Add tests for command parsing, JSON output, state handling and log behaviour.
 - Document what users notice in `CHANGELOG.md`.
 - Treat session logs, private keys and sign-in as security-sensitive areas.
-- Data that older versions wrote must keep working, or be moved.
+- Data that older versions of Portal wrote must be moved when its form changes.

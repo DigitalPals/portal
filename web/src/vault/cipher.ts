@@ -4,7 +4,7 @@ import type { VaultEncryption } from "../api/types";
 import { fromBase64, MAX_KEY_BYTES, toBase64, type Bytes } from "./bytes";
 import { cleanPrivateKey, keyDetails } from "./openssh";
 
-// The vault format, which the old desktop app shared: Argon2id over the vault secret,
+// The vault format: Argon2id over the vault secret,
 // then XChaCha20-Poly1305 without associated data. Runs in the worker.
 
 const KDF = { algorithm: "Argon2id", memory_kib: 64 * 1024, iterations: 3, parallelism: 1 };
@@ -12,9 +12,9 @@ const CIPHER = "XChaCha20Poly1305";
 
 /** The message is safe to show. */
 export class VaultError extends Error {}
-/** Encrypted with another secret: by the old desktop app, or before a passkey reset. A damaged entry looks the same. */
+/** Encrypted with another secret, before a passkey reset. A damaged entry looks the same. */
 export class WrongSecret extends VaultError {}
-const wrongSecret = "Your passkey can't open this key. It was added in the old desktop app or before a passkey reset. Choose its key file once, and your passkey opens it in every browser.";
+const wrongSecret = "Your passkey can't open this key. It was added before a passkey reset. Choose its key file once, and your passkey opens it in every browser.";
 const unknownFormat = "This key was encrypted in a way this version does not support. Update Portal.";
 const damaged = "This key is damaged. Add it to the vault again.";
 

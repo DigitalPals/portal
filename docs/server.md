@@ -55,8 +55,8 @@ A generation ID ties the temporary files to this boot and this container. Sessio
 the server cleans up after them when it starts. Replacing the container therefore ends all sessions. A session that is
 just being started has five seconds of grace.
 
-The database moves itself to the current form at the start. It also takes over what Portal Hub left:
-[Coming from Portal Hub](manual-install.md#coming-from-portal-hub).
+The database moves itself to the current form at the start. The first start on the data of Portal Hub also removes what
+only its apps used (`server/src/web/cut_over.rs`): [Coming from Portal Hub](manual-install.md#coming-from-portal-hub).
 
 ## Operation
 

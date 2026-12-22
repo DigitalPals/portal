@@ -11,7 +11,7 @@ let stop: () => void;
 const saved = () => server.services.hosts.payload as { hosts: any[]; groups: any[] };
 beforeEach(async () => {
   FakeStream.all = [];
-  server = new FakeServer([host(1), host(2, { hub_routing: "server" } as never), host(3)]);
+  server = new FakeServer([host(1), host(2, { color: "blue" } as never), host(3)]);
   stop = startSync();
   await vi.waitFor(() => expect(sync.ready).toBe(true));
 });
@@ -19,12 +19,11 @@ afterEach(() => stop());
 const id = (n: number) => host(n).id;
 
 describe("hosts", () => {
-  it("writes a new host in the form that is synced", async () => {
-    await saveHost({ ...newHost(), updated_at: "2027-01-01T00:00:00Z", name: " web ", hostname: " example.net ", notes: "  ", tags: [" a ", ""], group_id: "", detected_os: "debian", last_connected: "x", auth: { type: "public_key" } });
+  it("writes a new host without what is empty", async () => {
+    await saveHost({ ...newHost(), updated_at: "2027-01-01T00:00:00Z", name: " web ", hostname: " example.net ", notes: "  ", tags: [" a ", ""], group_id: "", auth: { type: "public_key", vault_key_id: "k" } });
     const { id: _id, created_at, updated_at, ...rest } = saved().hosts[3];
     expect(rest).toEqual({
-      name: "web", hostname: "example.net", port: 22, username: "", protocol: "ssh", auth: { type: "public_key", key_path: null },
-      agent_forwarding: false, port_forwards: [], tags: ["a"],
+      name: "web", hostname: "example.net", port: 22, username: "", auth: { type: "public_key", vault_key_id: "k" }, tags: ["a"],
     });
     expect(updated_at).toBe(created_at);
   });
@@ -33,9 +32,12 @@ describe("hosts", () => {
     const base = structuredClone(host(2));
     const draft = { ...base, name: "renamed", notes: "hello" };
     server.announce = false;
-    server.change("hosts", (payload) => { payload.hosts[1].username = "root"; payload.hosts[1].port_forwards = []; });
+    server.change("hosts", (payload) => { payload.hosts[1].username = "root"; payload.hosts[1].tags = []; });
     await saveHost(draft, base);
-    expect(saved().hosts[1]).toEqual({ ...host(2), hub_routing: "server", name: "renamed", notes: "hello", username: "root", port_forwards: [] });
+    const { updated_at, ...rest } = saved().hosts[1];
+    const { updated_at: before, ...same } = host(2);
+    expect(rest).toEqual({ ...same, color: "blue", name: "renamed", notes: "hello", username: "root", tags: [] });
+    expect(Date.parse(updated_at)).toBeGreaterThan(Date.parse(before));
     await saveHost({ ...findHost(id(2))!, notes: "" });
     expect("notes" in saved().hosts[1]).toBe(false);
   });
@@ -70,8 +72,7 @@ describe("hosts", () => {
     const copy = await duplicateHost(id(2));
     expect(copy.name).toBe("host-2 copy");
     expect(copy.id).not.toBe(id(2));
-    expect(saved().hosts[3]).toMatchObject({ hub_routing: "server", hostname: "h2.example.net" });
-    expect(saved().hosts[3].port_forwards[0].id).not.toBe("f1");
+    expect(saved().hosts[3]).toMatchObject({ color: "blue", hostname: "h2.example.net" });
     expect((await duplicateHost(id(2))).name).toBe("host-2 copy 2");
   });
 
@@ -92,7 +93,7 @@ describe("hosts", () => {
     noteHost(id(1), { connected: "2026-12-21T10:00:00Z" });
     expect(hostOs(findHost(id(1)))).toBe("debian");
     expect(lastConnected(findHost(id(1))!)).toBe("2026-12-21T10:00:00Z");
-    expect(lastConnected({ ...host(1), last_connected: "2026-12-22T10:00:00.123456789Z" })).toBe("2026-12-22T10:00:00.123456789Z");
+    expect(lastConnected(host(2))).toBeUndefined();
     expect(server.requests).toHaveLength(0);
   });
 });
@@ -114,7 +115,7 @@ it("saves, deletes and restores snippets", async () => {
   expect(snippets().map((item: any) => item.name)).toEqual(["disk", "second"]);
 });
 
-describe("validation follows src/validation.rs", () => {
+describe("validation", () => {
   const check = (patch: object) => validateHost({ name: "x", hostname: "example.com", port: 22, username: "john", ...patch });
   it.each(["192.168.1.1", "::1", "2001:db8::1", "::ffff:192.168.1.1", "[2001:db8::1]", "fe80::1%eth0", "example.com", "my-host", "a", "a1", "example.com.", " a.b "])(
     "accepts the address %s", (hostname) => expect(check({ hostname })).toEqual({}));

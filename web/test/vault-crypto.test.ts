@@ -12,20 +12,17 @@ const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 describe("the vault format", () => {
-  for (const name of ["vault-key-desktop", "vault-key-web"]) {
-    it(`decrypts ${name}`, async () => {
-      const { vault_secret, private_key_sha256, key } = fixture(name);
-      const privateKey = text(await decrypt(key.encryption, utf8(vault_secret)));
-      expect(sha256(privateKey)).toBe(private_key_sha256);
-      expect(cleanPrivateKey(privateKey)).toBe(privateKey);
-      // Written by Rust in the first fixture, so this also checks our reading of the key file.
-      expect(await keyDetails(privateKey)).toEqual({ public_key: key.public_key, fingerprint: key.fingerprint, algorithm: key.algorithm });
-    });
-  }
+  it("reads what is stored", async () => {
+    const { vault_secret, private_key_sha256, key } = fixture("vault-key");
+    const privateKey = text(await decrypt(key.encryption, utf8(vault_secret)));
+    expect(sha256(privateKey)).toBe(private_key_sha256);
+    expect(cleanPrivateKey(privateKey)).toBe(privateKey);
+    expect(await keyDetails(privateKey)).toEqual({ public_key: key.public_key, fingerprint: key.fingerprint, algorithm: key.algorithm });
+  });
 
   it("writes the same fields and parameters", async () => {
     const written = await encrypt(utf8("key"), utf8("secret"));
-    const { key } = fixture("vault-key-desktop");
+    const { key } = fixture("vault-key");
     expect(Object.keys(written).sort()).toEqual(Object.keys(key.encryption).sort());
     expect(written).toMatchObject({ kdf: key.encryption.kdf, cipher: key.encryption.cipher });
     expect(fromBase64(written.salt_base64)).toHaveLength(16);
@@ -58,7 +55,7 @@ describe("sealing with a passkey", () => {
 });
 
 describe("a vault entry that cannot be used", () => {
-  const { key: { encryption }, vault_secret } = fixture("vault-key-desktop");
+  const { key: { encryption }, vault_secret } = fixture("vault-key");
   const secret = utf8(vault_secret);
   it("says when the secret is wrong", async () => {
     await expect(decrypt(encryption, utf8("other"))).rejects.toThrow("Your passkey can't open this key");

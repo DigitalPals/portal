@@ -1,13 +1,12 @@
 import { createMemo, createSignal, For, Show, untrack, type JSX } from "solid-js";
 import { createStore } from "solid-js/store";
 import type { AuthMethod, Host } from "../api/types";
-import { connect, splitAddress } from "../data/connect";
+import { connect, defaultKeyId, splitAddress } from "../data/connect";
 import { findHost, newGroup, newHost, saveGroup, saveHost, validateHost, type HostErrors, type HostField } from "../data/hosts";
 import { plain, same } from "../data/patch";
 import { sync } from "../data/sync";
 import { sections } from "../lib/hostlist";
 import { go } from "../lib/router";
-import { plural } from "../lib/text";
 import { errorText, isMac } from "../lib/util";
 import { Button, Dialog, Field, Icon, TagInput, toast } from "../ui";
 import { removeHost } from "./remove";
@@ -15,34 +14,27 @@ import { vaultKey, vaultKeys } from "../vault/entries";
 import { openOverlay } from "./overlays";
 import "../styles/overlays.css";
 
-/** "vault" and "file" are both public_key. "file" and "prompts" only show for a host that has them. */
-type SignIn = "vault" | "agent" | "password" | "file" | "prompts";
-const signInOf = (auth: AuthMethod): SignIn =>
-  auth.type === "public_key" ? (auth.vault_key_id ? "vault" : "file") : auth.type === "keyboard_interactive" ? "prompts" : auth.type;
+type SignIn = AuthMethod["type"];
 const NEW_GROUP = "new";
 
 const keys = vaultKeys;
-/** The key for hosts without one of their own; the same choice as `keyFor` in data/connect.ts. */
-const defaultKey = () => vaultKey(sync.services.settings.payload.portal_hub?.default_vault_key_id ?? undefined) ?? (keys().length === 1 ? keys()[0] : undefined);
+/** The key for hosts without one of their own. */
+const defaultKey = () => vaultKey(defaultKeyId());
 const firstAuth = (): AuthMethod => {
   const key = defaultKey() ?? keys()[0];
-  return key ? { type: "public_key", key_path: null, vault_key_id: key.id } : { type: "agent" };
+  return key ? { type: "public_key", vault_key_id: key.id } : { type: "agent" };
 };
 
-type Vnc = Host & { vnc_port?: number };
-
 /**
- * Create or change a host. Fields this browser cannot use (port forwards, jump
- * host, VNC settings) stay in the draft untouched. `focus: "username"` is for a
- * host that cannot connect because it has no username yet.
+ * Create or change a host. `focus: "username"` is for a host that cannot connect
+ * because it has no username yet.
  */
 export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: "username"; left?: string; onClose: () => void }): JSX.Element {
   const saved = untrack(() => findHost(props.host?.id));
   const base = saved && plain(saved);
-  const start: Vnc = untrack(() => ({ ...(base ?? newHost({ auth: firstAuth() })), ...plain(props.draft ?? (base ? {} : props.host) ?? {}) }));
-  const vnc = start.protocol === "vnc";
-  const [draft, setDraft] = createStore<Vnc>(plain(start));
-  const [port, setPort] = createSignal(String(vnc ? start.vnc_port ?? 5900 : start.port));
+  const start: Host = untrack(() => ({ ...(base ?? newHost({ auth: firstAuth() })), ...plain(props.draft ?? (base ? {} : props.host) ?? {}) }));
+  const [draft, setDraft] = createStore<Host>(plain(start));
+  const [port, setPort] = createSignal(String(start.port));
   const [errors, setErrors] = createStore<HostErrors & { key?: string }>({});
   const [groupName, setGroupName] = createSignal<string>();
   /** What a pasted command said and this host does not keep. */
@@ -51,23 +43,19 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   let done = false;
 
   // Going back to the first choice gives the original setting back, field for field.
-  const signIn = () => signInOf(draft.auth);
+  const signIn = () => draft.auth.type;
   const chooseSignIn = (next: SignIn) => {
     setErrors("key", undefined);
-    setDraft("auth", () => plain<AuthMethod>(next === signInOf(start.auth) ? start.auth
-      : next === "vault" ? { type: "public_key", key_path: null, vault_key_id: (defaultKey() ?? keys()[0])?.id ?? "" }
-      : next === "file" ? { type: "public_key", key_path: null } : { type: next === "prompts" ? "keyboard_interactive" : next }));
+    setDraft("auth", () => plain<AuthMethod>(next === start.auth.type ? start.auth
+      : next === "public_key" ? { type: next, vault_key_id: (defaultKey() ?? keys()[0])?.id ?? "" } : { type: next }));
   };
   // An empty id means "vault key" is chosen while the vault has none.
-  const chosenKey = () => { const id = draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined; return vaultKey(id ?? undefined)?.id ?? id; };
+  const chosenKey = () => (draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined);
   const signInHint = (): string => {
-    const here = defaultKey() ? `The vault key ${defaultKey()!.name} signs in.` : "The server asks for a password in the terminal.";
     switch (signIn()) {
-      case "vault": return "";
+      case "public_key": return "";
       case "password": return "You type it in the terminal. Portal does not store it.";
-      case "prompts": return "The server asks its questions in the terminal, for example for a code.";
-      case "agent": return here;
-      case "file": return `A browser can't use ${(draft.auth as { key_path?: string | null }).key_path ?? "the key files on your computer"}. ${here}`;
+      case "agent": return defaultKey() ? `The vault key ${defaultKey()!.name} signs in.` : "The server asks for a password in the terminal.";
     }
   };
 
@@ -75,20 +63,18 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   const knownTags = createMemo(() => [...new Set(sync.services.hosts.payload.hosts.flatMap((host) => host.tags))].sort());
 
   /** The draft as it would be saved. A host without a name is called after its address. */
-  const result = (): Vnc => {
-    const next = plain<Vnc>(draft);
+  const result = (): Host => {
+    const next = plain<Host>(draft);
     for (const field of ["name", "hostname", "username"] as const) next[field] = next[field].trim();
     next.name ||= next.hostname;
-    if (!vnc) next.port = Number(port());
-    else if (Number(port()) !== (start.vnc_port ?? 5900)) next.vnc_port = Number(port());
+    next.port = Number(port());
     return next;
   };
   const check = (connecting = false): HostErrors & { key?: string } => {
     const found: HostErrors & { key?: string } = validateHost({ ...result(), port: port() });
     if (found.hostname) delete found.name; // the name follows the address
-    if (vnc) delete found.username;
-    else if (connecting && !draft.username.trim() && !found.username) found.username = "Enter the username to sign in with.";
-    if (!vnc && signIn() === "vault" && !keys().some((key) => key.id === chosenKey()) && !(base && same(base.auth, draft.auth))) found.key = "Choose a key.";
+    if (connecting && !draft.username.trim() && !found.username) found.username = "Enter the username to sign in with.";
+    if (signIn() === "public_key" && !keys().some((key) => key.id === chosenKey()) && !(base && same(base.auth, draft.auth))) found.key = "Choose a key.";
     return found;
   };
   const blur = (field: HostField) => { if (String(field === "port" ? port() : draft[field]).trim()) setErrors(field, check()[field]); };
@@ -98,7 +84,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   };
   /** Take a pasted "ssh john@web -p 2222" apart. */
   const spread = (text: string): boolean => {
-    const parts = vnc ? undefined : splitAddress(text);
+    const parts = splitAddress(text);
     if (!parts) return false;
     setLeft(parts.left);
     setDraft("hostname", parts.hostname);
@@ -137,22 +123,14 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
     if (changed) toast("Your changes are not saved.", { action: { label: "Continue editing", run: () => openOverlay({ kind: "host", host: base, draft: next }) } });
   };
 
-  const kept = () => {
-    const parts = [
-      ...(draft.port_forwards.length ? [plural(draft.port_forwards.length, "port forward")] : []),
-      ...(draft.jump_host_id ? [`the jump host ${findHost(draft.jump_host_id)?.name ?? ""}`.trim()] : []),
-      ...(draft.agent_forwarding ? ["agent forwarding"] : []),
-    ];
-    return parts.length ? new Intl.ListFormat("en", { type: "conjunction" }).format(parts) : undefined;
-  };
   const connectFirst = props.focus === "username";
   /** With the address filled in, the username is what comes next. */
-  const atUsername = connectFirst || (!base && !vnc && Boolean(start.hostname) && !start.username);
+  const atUsername = connectFirst || (!base && Boolean(start.hostname) && !start.username);
   // The main button is the last one.
   const buttons = () => {
     const connects = <Button type={connectFirst ? "submit" : "button"} variant={connectFirst ? "primary" : undefined} onClick={() => { if (!connectFirst) save(true); }}>Save and connect</Button>;
     const saves = <Button type={connectFirst ? "button" : "submit"} variant={connectFirst ? undefined : "primary"} onClick={() => { if (connectFirst) save(); }}>Save host</Button>;
-    return vnc || (base && !connectFirst) ? saves : connectFirst ? [saves, connects] : [connects, saves];
+    return base && !connectFirst ? saves : connectFirst ? [saves, connects] : [connects, saves];
   };
 
   return (
@@ -170,53 +148,47 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
           </Field>
         </div>
         <div class="third">
-          <Field label={vnc ? "VNC port" : "Port"} error={errors.port}>
+          <Field label="Port" error={errors.port}>
             {(id) => <input id={id} class="input code" type="text" inputmode="numeric" autocomplete="off" maxlength={5} value={port()} onInput={(event) => { setPort(event.currentTarget.value); setErrors("port", undefined); }} onBlur={() => blur("port")} />}
           </Field>
         </div>
-        <Show when={!vnc}>
-          <div class="half">
-            <Field label="Username" error={errors.username} hint={connectFirst ? "Portal needs a username to sign in." : undefined}>
-              {(id) => <input id={id} class="input code" type="text" autofocus={atUsername} autocomplete="off" autocapitalize="off" spellcheck={false} value={draft.username} onInput={set("username")} onBlur={() => blur("username")} />}
-            </Field>
-          </div>
-        </Show>
-        <div classList={{ half: !vnc }}>
+        <div class="half">
+          <Field label="Username" error={errors.username} hint={connectFirst ? "Portal needs a username to sign in." : undefined}>
+            {(id) => <input id={id} class="input code" type="text" autofocus={atUsername} autocomplete="off" autocapitalize="off" spellcheck={false} value={draft.username} onInput={set("username")} onBlur={() => blur("username")} />}
+          </Field>
+        </div>
+        <div class="half">
           <Field label="Name" optional error={errors.name}>
             {(id) => <input id={id} class="input" type="text" autocomplete="off" spellcheck={false} placeholder={draft.hostname.trim()} value={draft.name} onInput={set("name")} />}
           </Field>
         </div>
-        <Show when={!vnc}>
-          <div class="half">
-            <Field label="Sign in with">
-              {(id) => (
-                <select id={id} class="select" value={signIn()} onChange={(event) => chooseSignIn(event.currentTarget.value as SignIn)}>
-                  <option value="vault">Vault key</option>
-                  <option value="agent">Default key</option>
-                  <option value="password">Password</option>
-                  <Show when={signInOf(start.auth) === "file"}><option value="file">Key file on your computer</option></Show>
-                  <Show when={signInOf(start.auth) === "prompts"}><option value="prompts">Questions from the server</option></Show>
-                </select>
-              )}
-            </Field>
-          </div>
-          <div class="half">
-            <Show when={signIn() === "vault"} fallback={<p class="field-hint sign-in-hint">{signInHint()}</p>}>
-              <Show when={keys().length} fallback={
-                <p class="field-hint sign-in-hint">Your vault has no keys yet. <button type="button" class="link" onClick={() => { close(); go({ page: "vault" }); }}>Open the vault</button></p>
-              }>
-                <Field label="Key" error={errors.key}>
-                  {(id) => (
-                    <select id={id} class="select" value={chosenKey() ?? ""} onChange={(event) => { setErrors("key", undefined); setDraft("auth", (auth) => ({ ...auth, vault_key_id: event.currentTarget.value }) as AuthMethod); }}>
-                      <Show when={!keys().some((key) => key.id === chosenKey())}><option value={chosenKey() ?? ""}>{chosenKey() ? "A key that was deleted" : "Choose a key"}</option></Show>
-                      <For each={keys()}>{(key) => <option value={key.id}>{key.name}</option>}</For>
-                    </select>
-                  )}
-                </Field>
-              </Show>
+        <div class="half">
+          <Field label="Sign in with">
+            {(id) => (
+              <select id={id} class="select" value={signIn()} onChange={(event) => chooseSignIn(event.currentTarget.value as SignIn)}>
+                <option value="public_key">Vault key</option>
+                <option value="agent">Default key</option>
+                <option value="password">Password</option>
+              </select>
+            )}
+          </Field>
+        </div>
+        <div class="half">
+          <Show when={signIn() === "public_key"} fallback={<p class="field-hint sign-in-hint">{signInHint()}</p>}>
+            <Show when={keys().length} fallback={
+              <p class="field-hint sign-in-hint">Your vault has no keys yet. <button type="button" class="link" onClick={() => { close(); go({ page: "vault" }); }}>Open the vault</button></p>
+            }>
+              <Field label="Key" error={errors.key}>
+                {(id) => (
+                  <select id={id} class="select" value={chosenKey() ?? ""} onChange={(event) => { setErrors("key", undefined); setDraft("auth", (auth) => ({ ...auth, vault_key_id: event.currentTarget.value }) as AuthMethod); }}>
+                    <Show when={!keys().some((key) => key.id === chosenKey())}><option value={chosenKey() ?? ""}>{chosenKey() ? "A key that was deleted" : "Choose a key"}</option></Show>
+                    <For each={keys()}>{(key) => <option value={key.id}>{key.name}</option>}</For>
+                  </select>
+                )}
+              </Field>
             </Show>
-          </div>
-        </Show>
+          </Show>
+        </div>
         <div class="half">
           <Field label="Group">
             {(id) => (
@@ -242,8 +214,6 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
         <Field label="Notes" optional>
           {(id) => <textarea id={id} class="input notes" rows={2} aria-keyshortcuts={isMac ? "Meta+Enter" : "Control+Enter"} value={draft.notes ?? ""} onInput={(event) => setDraft("notes", event.currentTarget.value)} />}
         </Field>
-        <Show when={vnc}><p class="kept"><Icon name="info" size={14} /><span>This is a remote desktop. Portal can't open it, but keeps its details.</span></p></Show>
-        <Show when={!vnc && kept()}>{(text) => <p class="kept"><Icon name="info" size={14} /><span>Kept, but Portal doesn't use it: {text()}.</span></p>}</Show>
       </div>
     </Dialog>
   );

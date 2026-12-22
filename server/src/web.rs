@@ -43,6 +43,7 @@ use uuid::Uuid;
 
 mod browser;
 mod client;
+mod cut_over;
 mod known_hosts;
 mod login;
 mod output;
@@ -56,7 +57,7 @@ pub use owner::{SetupMode, owner_setup_cli};
 const DATABASE: &str = "portal.db";
 const OLD_DATABASE: &str = "hub.db";
 const OLD_STATE_DIR: &str = "/var/lib/portal-hub";
-const SYNC_SERVICES: [&str; 4] = ["hosts", "settings", "snippets", "vault"];
+const SYNC_SERVICES: [&str; 3] = ["hosts", "snippets", "vault"];
 const MAX_SESSION_DISPLAY_NAME_CHARS: usize = 80;
 const MAX_WEB_SESSION_PREVIEW_BYTES: u64 = 64 * 1024;
 const WEB_TERMINAL_OUTPUT_COALESCE_DELAY: Duration = Duration::from_millis(4);
@@ -507,16 +508,10 @@ fn init_db(db: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
-        -- What the retired desktop and Android apps signed in and paired with.
-        DROP TABLE IF EXISTS auth_codes;
-        DROP TABLE IF EXISTS access_tokens;
-        DROP TABLE IF EXISTS refresh_tokens;
-        DROP TABLE IF EXISTS vault_enrollments;
-        DROP TABLE IF EXISTS android_pairing_sessions;
         "#,
     )?;
     ensure_password_hash_column(&tx)?;
-    move_old_profiles(&tx)?;
+    cut_over::from_portal_hub(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -2066,60 +2061,11 @@ fn error_event(message: String) -> Event {
     Event::default().event("error").data(message)
 }
 
-/// Servers before 0.7 also kept everything in one row, and very old ones only there.
-/// Move what has no row of its own yet, with its revision.
-fn move_old_profiles(db: &Connection) -> Result<()> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profiles')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Ok(());
-    }
-    let profiles = db
-        .prepare("SELECT user_id, revision, profile, vault, updated_at FROM profiles")?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (user_id, revision, profile, vault, updated_at) in profiles {
-        let mut payloads: HashMap<String, Value> = serde_json::from_str(&profile)?;
-        payloads.insert("vault".to_string(), serde_json::from_str(&vault)?);
-        for service in SYNC_SERVICES {
-            let Some(payload) = payloads.get(service) else {
-                continue;
-            };
-            db.execute(
-                "INSERT OR IGNORE INTO sync_services (user_id, service, revision, payload, tombstones, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    user_id,
-                    service,
-                    revision,
-                    serde_json::to_string(payload)?,
-                    serde_json::to_string(&default_tombstones())?,
-                    updated_at
-                ],
-            )?;
-        }
-    }
-    db.execute("DROP TABLE profiles", [])?;
-    Ok(())
-}
-
 fn default_service_state(service: &str) -> SyncServiceState {
     SyncServiceState {
         revision: "0".to_string(),
         payload: match service {
             "hosts" => json!({"hosts": [], "groups": []}),
-            "settings" => json!({}),
             "snippets" => json!({"snippets": []}),
             "vault" => json!({"keys": []}),
             _ => json!(null),
@@ -3205,7 +3151,7 @@ mod tests {
                 .get("hosts")
                 .is_some()
         );
-        assert!(services.get("settings").unwrap().payload.is_object());
+        assert!(!services.contains_key("settings"));
         assert!(
             services
                 .get("snippets")
@@ -3301,7 +3247,7 @@ mod tests {
         };
         let services = HashMap::from([
             ("hosts".to_string(), put("0")),
-            ("settings".to_string(), put("0")),
+            ("vault".to_string(), put("0")),
             ("snippets".to_string(), put("stale")),
         ]);
         assert!(save_sync_v2(&state, "user-1", SyncV2PutRequest { services }).is_err());
@@ -3331,12 +3277,12 @@ mod tests {
     #[test]
     fn sync_event_serializes_revision_payload() {
         let mut revisions = HashMap::new();
-        revisions.insert("settings".to_string(), "rev-settings".to_string());
+        revisions.insert("vault".to_string(), "rev-vault".to_string());
 
         let event = sync_event(revisions).unwrap();
         let debug = format!("{event:?}");
 
         assert!(debug.contains("sync"));
-        assert!(debug.contains("rev-settings"));
+        assert!(debug.contains("rev-vault"));
     }
 }

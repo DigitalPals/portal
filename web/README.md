@@ -32,9 +32,9 @@ server still builds and says that the web client is missing.
 
 ## Rules
 
-- **Never rebuild a synced object.** Payloads can hold fields this client does not know (port forwards and VNC settings from the old desktop app).
+- **Never rebuild a synced object.** Payloads can hold fields this version does not know, from a newer one in another browser.
   Edit in place through `edit()` in `src/data/sync.ts`, and leave optional fields out instead of writing `null`.
-- **The settings payload is read-only.** The old desktop app filled it. Appearance is stored per browser.
+- **Appearance belongs to the browser.** It is not synced.
 - **Secrets stay in memory.** No private key, vault secret or terminal text in storage, URLs, logs or errors. Two things
   are stored until the sign-in ends, and neither opens anything alone. The session key in `localStorage` is half of the sign-in;
   scripts cannot read the other half, a cookie. The key made from the passkey is in IndexedDB, where scripts can use it
@@ -47,10 +47,8 @@ server still builds and says that the web client is missing.
 - **The passkey opens the vault, nothing else does.** Its PRF answer becomes a key, that key opens the vault secret that
   the server keeps sealed, and that secret opens the entries. The answer and the secret never go to the server. The first
   sign-in makes the secret, and nobody has to approve anything.
-- **Old entries have secrets of their own.** An entry from the old desktop app, or from before a passkey reset, does not open
-  with the passkey. That is normal, not an error: ask for the key file once and add an entry of our own. Never touch the
-  other entry. Entries with the same fingerprint are one key (`vault/entries.ts`);
-  hosts name the oldest.
+- **A passkey reset leaves locked keys.** The vault has a new secret then, and does not open the keys that are there. That
+  is normal, not an error: ask for the key file once and encrypt the key again under the same ID, because hosts name it.
 - **Check before encrypting.** A passkey reset in another browser leaves a dead secret in a page that stayed open, so
   `confirmVault()` comes before anything is encrypted.
 - **First load stays small:** JavaScript under 40 KB and CSS under 10 KB, compressed. Load anything big lazily.

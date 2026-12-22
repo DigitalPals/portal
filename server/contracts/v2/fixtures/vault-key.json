@@ -1,5 +1,5 @@
 {
-  "about": "A vault key encrypted by the web client (web/src/vault/cipher.ts). The key and the secret are throwaways made for this test.",
+  "about": "A vault key as the web client encrypts it (web/src/vault/cipher.ts). The key and the secret are throwaways made for this test.",
   "vault_secret": "6s21XY+Rb/lBwnxwv5yfYbLdH3RwEKTYL/zP+S/z8ZU=",
   "private_key_sha256": "26d2b14dd920e156396ac54fd6158261271eaa91e7c4e97a3707e0986a078bc1",
   "key": {

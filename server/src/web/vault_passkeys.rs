@@ -139,11 +139,9 @@ fn forget_when_empty(state: &AppState, user_id: &str) -> Result<bool> {
 }
 
 fn holds_entries(vault: &Value) -> bool {
-    ["keys", "secrets"].iter().any(|kind| {
-        vault
-            .get(kind)
-            .is_some_and(|entries| entries.as_array().is_none_or(|list| !list.is_empty()))
-    })
+    vault
+        .get("keys")
+        .is_some_and(|keys| keys.as_array().is_none_or(|list| !list.is_empty()))
 }
 
 fn is_short_base64(value: &str, limit: usize) -> bool {
@@ -319,17 +317,13 @@ mod tests {
             save_sync_v2(&state, &user, SyncV2PutRequest { services }).unwrap();
         };
         // The secret stays as long as anything can need it.
-        for payload in [
-            json!({"keys": [{"id": "a"}]}),
-            json!({"keys": [], "secrets": [{"id": "tv"}]}),
-            json!({"keys": "damaged"}),
-        ] {
+        for payload in [json!({"keys": [{"id": "a"}]}), json!({"keys": "damaged"})] {
             fill(payload);
             assert!(!forget_when_empty(&state, &user).unwrap());
             assert!(sealed(&state)[0].sealed_secret.is_some());
         }
 
-        fill(json!({"keys": [], "secrets": []}));
+        fill(json!({"keys": []}));
         assert!(forget_when_empty(&state, &user).unwrap());
         assert_eq!(sealed(&state)[0].sealed_secret, None);
         assert_eq!(put(&state, &passkey, "BBBB", "two"), Stored::Yes);

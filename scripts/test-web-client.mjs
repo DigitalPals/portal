@@ -1,6 +1,6 @@
 // End-to-end check of the web client in a real Chromium browser against a real
 // Portal server and a real SSH server: passkey sign-in, which also opens the vault, a new
-// host, a key that the old desktop app locked, signing in with a vault key, the host key
+// host, a key that the passkey does not open, signing in with a vault key, the host key
 // question, typing, resuming after a reload and after a server restart, an edit made
 // while the server is away, signing out and back in. A service on another port of the
 // server's host tries to use the session cookie.
@@ -22,10 +22,10 @@ import { join } from "node:path";
 import { openChromium, sleep } from "./chromium.mjs";
 
 const PORTAL = process.argv[2] || "target/debug/portal";
-const fixture = JSON.parse(readFileSync(new URL("../server/contracts/v2/fixtures/vault-key-desktop.json", import.meta.url)));
+const fixture = JSON.parse(readFileSync(new URL("../server/contracts/v2/fixtures/vault-key.json", import.meta.url)));
 const web = createRequire(new URL("../web/package.json", import.meta.url));
 const [{ argon2id }, { xchacha20poly1305 }] = await Promise.all(["hash-wasm", "@noble/ciphers/chacha.js"].map((name) => import(web.resolve(name))));
-/** What the old desktop app did with its own vault secret. */
+/** What the client does in the browser, to look at its work from outside. */
 async function open({ kdf, salt_base64, nonce_base64, ciphertext_base64 }, password) {
   const [salt, nonce, ciphertext] = [salt_base64, nonce_base64, ciphertext_base64].map((text) => new Uint8Array(Buffer.from(text, "base64")));
   const key = await argon2id({ password, salt, parallelism: kdf.parallelism, iterations: kdf.iterations, memorySize: kdf.memory_kib, hashLength: 32, outputType: "binary" });
@@ -106,7 +106,7 @@ try {
   const device = await anotherDevice(origin);
   const elsewhere = async (method, path, body) => { const response = await fetch(local + path, { method, headers: { ...device, "content-type": "application/json" }, body: body && js(body) }); if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`); return response.json(); };
   const profile = async () => (await elsewhere("GET", "/api/sync/v2")).services;
-  await elsewhere("PUT", "/api/sync/v2", { services: { vault: { expected_revision: (await profile()).vault.revision, payload: { keys: [fixture.key], secrets: [] }, tombstones: [] } } });
+  await elsewhere("PUT", "/api/sync/v2", { services: { vault: { expected_revision: (await profile()).vault.revision, payload: { keys: [fixture.key] }, tombstones: [] } } });
 
   // 2. The client signs in with the same passkey and never sees a token.
   problems.length = 0;
@@ -142,12 +142,12 @@ try {
   await click("New host");
   await field("Address", `ssh ${user}@127.0.0.1 -p ${sshPort}`);
   await field("Name", "test server");
-  await waitFor("(() => { const select = [...document.querySelectorAll('select')].find((node) => node.querySelector('option[value=vault]')); select.value = 'vault'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()", "the sign-in choice");
+  await waitFor("(() => { const select = [...document.querySelectorAll('select')].find((node) => node.querySelector('option[value=public_key]')); select.value = 'public_key'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()", "the sign-in choice");
   await waitFor(`(() => { const select = [...document.querySelectorAll('select')].find((node) => node.querySelector('option[value="${fixture.key.id}"]')); if (!select) return; select.value = ${js(fixture.key.id)}; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`, "the vault key in the list");
   await shot("2-new-host");
   await click("Save and connect");
 
-  // 4. The old desktop app locked its key with a secret of its own. The key file opens it, once.
+  // 4. The key was encrypted with another secret, like before a passkey reset. Its key file opens it, once.
   await see("Your passkey can't open this key");
   await shot("3-locked-key");
   const saved = (await profile()).hosts.payload.hosts;
@@ -162,8 +162,8 @@ try {
   await click("Trust and connect");
   await connected();
   check(passkeys.used === 1, "the browser signs in with the vault key, without another question");
-  const [theirs, ours] = (await profile()).vault.payload.keys;
-  check(js(theirs) === js(fixture.key) && ours.fingerprint === fixture.key.fingerprint && await open(ours.encryption, fixture.vault_secret).then(() => false, () => true), "the old entry stays, and the browser's has another secret");
+  const [ours, ...others] = (await profile()).vault.payload.keys;
+  check(!others.length && ours.id === fixture.key.id && ours.fingerprint === fixture.key.fingerprint && await open(ours.encryption, fixture.vault_secret).then(() => false, () => true), "the same key is encrypted with the browser's own secret now");
   const kept = await evaluate(`fetch("/api/vault/passkeys", { headers: { "X-Portal-Key": ${js(key)} } }).then((response) => response.json())`);
   check(kept.passkeys.length === 1 && kept.passkeys[0].sealed_secret && js(Object.keys(kept.passkeys[0]).sort()) === js(["credential_id", "sealed_secret"]), "the server has the vault's secret only as the passkey sealed it");
   await type("echo $((6 * 7))-first");
@@ -211,7 +211,7 @@ try {
   await waitFor("!document.querySelector('dialog[open]')", "the closed editor");
   await click("test server", ".tab, [role=tab]");
   await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the session after a restart", 25000);
-  check(!(await profile()).hosts.payload.hosts.some((host) => host.last_connected || host.detected_os), "connecting leaves the synced profile alone");
+  check(!(await profile()).hosts.payload.hosts.some((host) => host.last_connected || host.os), "connecting leaves the synced profile alone");
   check((await output()) === "", "no new shell is started behind the user's back");
   await shot("8-after-restart");
   await enter();
@@ -235,7 +235,7 @@ try {
   await see("Your passkey opens these keys");
   await sleep(1000); // the keys are tried one by one
   check(passkeys.used === 2 && await evaluate("!document.querySelector('.vault-status') && !document.querySelector('.vault-key .badge[data-tone=warn]')"), "signing in again opens the vault");
-  check(await evaluate("document.querySelectorAll('.vault-key').length") === 1, "the two entries show as one key");
+  check(await evaluate("document.querySelectorAll('.vault-key').length") === 1, "there is still one key");
   await shot("10-vault");
   await page("Page.reload");
   await see("Your passkey opens these keys");
@@ -252,8 +252,8 @@ try {
   await field("Private key", readFileSync(join(state, "ssh", "second"), "utf8"));
   await click("Add key", "dialog button");
   await see("second key");
-  for (let i = 0; i < 50 && (await profile()).vault.payload.keys.length < 3; i++) await sleep(100);
-  const [, , second] = (await profile()).vault.payload.keys;
+  for (let i = 0; i < 50 && (await profile()).vault.payload.keys.length < 2; i++) await sleep(100);
+  const [, second] = (await profile()).vault.payload.keys;
   check(second.name === "second key" && second.public_key === readFileSync(join(state, "ssh", "second.pub"), "utf8").trim().split(" ").slice(0, 2).join(" "), "a key added in the browser reaches the vault");
 
   // 10. A new vault: everything goes, on every device, and the passkey opens the new one.

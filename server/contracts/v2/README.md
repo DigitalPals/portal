@@ -14,5 +14,4 @@ Requests are stricter than answers: answers use `additionalProperties: true`.
 
 Signing in (`/api/web/session`), the raw output of a session and the web client's pages have no schema.
 
-`fixtures/vault-key-desktop.json` was made by the old desktop app and `fixtures/vault-key-web.json` by the web client.
-Vaults still hold entries of both kinds, so both must stay readable.
+`fixtures/vault-key.json` is a vault key as it is stored. Vaults hold such entries, so they must stay readable.
