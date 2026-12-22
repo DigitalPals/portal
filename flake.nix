@@ -22,6 +22,7 @@
             pkgs.cargo-audit
             pkgs.pkg-config
             pkgs.dtach
+            pkgs.fish
             pkgs.openssh
             pkgs.util-linux
             pkgs.python3

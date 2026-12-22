@@ -1153,12 +1153,19 @@ fn target_os_detection_ssh_command(target: &WebTerminalUploadTarget) -> TokioCom
         .arg("ControlMaster=no")
         .arg("--")
         .arg(&target.target_host)
-        .arg(concat!(
-            "uname -s 2>/dev/null; ",
-            "printf '__PORTAL_OS_RELEASE__\\n'; ",
-            "if [ -r /etc/os-release ]; then cat /etc/os-release; fi"
-        ));
+        .arg(target_os_shell_command());
     command
+}
+
+/// The login shell of the target runs this, and that can be one like fish, which does
+/// not know the language of `sh`.
+fn target_os_shell_command() -> String {
+    let script = concat!(
+        "uname -s 2>/dev/null; ",
+        "printf \"__PORTAL_OS_RELEASE__\\n\"; ",
+        "if [ -r /etc/os-release ]; then cat /etc/os-release; fi"
+    );
+    format!("/bin/sh -c {}", super::shell_quote(script))
 }
 
 fn parse_target_os_output(output: &[u8]) -> Result<TargetOsDetection> {
@@ -2851,6 +2858,23 @@ mod tests {
         assert!(command.contains("umask 077"));
         assert!(command.contains("chmod 600"));
         assert!(command.contains("cat > \"$path\""));
+    }
+
+    #[test]
+    fn target_os_detection_works_in_the_login_shell_of_the_target() {
+        let command = target_os_shell_command();
+        assert!(command.starts_with("/bin/sh -c '"), "{command}");
+        // Like sshd: the login shell gets the whole command as one argument.
+        for shell in ["sh", "bash", "fish"] {
+            let Ok(output) = Command::new(shell).arg("-c").arg(&command).output() else {
+                eprintln!("skipping {shell}; it is not installed");
+                continue;
+            };
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{shell}: {error}");
+            let found = parse_target_os_output(&output.stdout).unwrap();
+            assert_eq!(found.uname, "Linux", "{shell}");
+        }
     }
 
     #[test]
