@@ -2,7 +2,7 @@
 
 Versions before 0.7.0 are of Portal Hub, as the server was called then.
 
-## 0.7.0 (not released yet)
+## 0.7.0 - 2026-12-22
 
 Portal is the web client and its server now.
 

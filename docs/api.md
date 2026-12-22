@@ -221,7 +221,7 @@ instead of a question, and SSH itself deals with `@cert-authority`.
 (`fe80::1%eth0` with a zone). `target_user` is any name that `ssh` accepts, such as
 `John Smith` or `DOMAIN\user`, up to 256 characters: no `-` at the start or after a
 space, no `\` at the end, no control characters and none of ``'`";&<>|(){}``.
-Anything else is refused.
+Anything else is refused. Some versions of `ssh`, such as Ubuntu's, also refuse `\` and `$` and say so in the terminal.
 
 Binary WebSocket messages carry terminal input and output. Resize control
 messages use `{"type":"resize","cols":120,"rows":30}`. The server keeps up to 16 MiB of input

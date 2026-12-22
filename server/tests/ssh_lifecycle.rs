@@ -522,18 +522,29 @@ fn a_user_name_with_a_space_reaches_the_server() {
     }
     let fixture = SshFixture::start().expect("start local sshd fixture");
     let server = WebServer::start();
-    let mut start = fixture.start_request();
-    start["target_user"] = "CORP\\John  $HOME".into();
-    let mut terminal = server.connect();
-    terminal.send_json(&start);
-    terminal.accept_host_key();
-    // Only one account can sign in to the test server.
-    let output = terminal.read_to_end();
-    let output = String::from_utf8_lossy(&output);
-    assert!(
-        output.contains("John  $HOME@127.0.0.1: Permission denied"),
-        "{output}"
-    );
+    let mut asked = false;
+    for (user, shown, some_refuse) in [
+        ("John  * Smith", "John  * Smith", false),
+        ("CORP\\John  $HOME", "John  $HOME", true),
+    ] {
+        let mut start = fixture.start_request();
+        start["session_id"] = uuid::Uuid::new_v4().to_string().into();
+        start["target_user"] = user.into();
+        let mut terminal = server.connect();
+        terminal.send_json(&start);
+        if std::mem::replace(&mut asked, true) {
+            assert_eq!(terminal.read_json()["type"], "started");
+        } else {
+            terminal.accept_host_key();
+        }
+        // Only one account can sign in to the test server.
+        let output = terminal.read_to_end();
+        let output = String::from_utf8_lossy(&output);
+        let reached = output.contains(&format!("{shown}@127.0.0.1: Permission denied"));
+        // Ubuntu's ssh does not take a `$` or a backslash from anybody, and says so.
+        let refused = some_refuse && output.contains("remote username contains invalid characters");
+        assert!(reached || refused, "{user}: {output}");
+    }
 }
 
 #[test]
