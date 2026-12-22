@@ -8,7 +8,8 @@
 //! What is stored first stays, so a stolen login cannot replace the secret that
 //! entries are encrypted with. If it stores something before the owner's first
 //! sign-in, the owner needs a passkey reset. Nothing is lost then: no entry uses a
-//! secret that was never made. Only a passkey reset starts over.
+//! secret that was never made. Only a passkey reset, or the owner who emptied the
+//! vault, starts over.
 use super::*;
 use webauthn_rs::prelude::Passkey;
 
@@ -17,7 +18,7 @@ const MAX_SECRET_ID_CHARS: usize = 64;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/vault/passkeys", get(list))
+        .route("/api/vault/passkeys", get(list).delete(start_over))
         .route("/api/vault/passkeys/:credential_id", put(store))
 }
 
@@ -99,6 +100,56 @@ async fn store(
         ),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
+}
+
+/// Forget the secret of an empty vault, so that the next browser makes a new one.
+async fn start_over(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (user_id, _) = match authenticated_user(&state, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    match forget_when_empty(&state, &user_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_error(
+            StatusCode::CONFLICT,
+            anyhow!("the vault is not empty; another device may have added something"),
+        ),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+/// False while the vault holds anything: some entry may need the secret.
+fn forget_when_empty(state: &AppState, user_id: &str) -> Result<bool> {
+    {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| anyhow!("database lock poisoned"))?;
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        let services = load_sync_v2_db(&tx, user_id)?;
+        if services
+            .get("vault")
+            .is_some_and(|vault| holds_entries(&vault.payload))
+        {
+            return Ok(false);
+        }
+        forget(&tx, user_id)?;
+        audit_db(&tx, "vault_started_over", Some(user_id), json!({}))?;
+        tx.commit()?;
+    }
+    // These devices hold the old secret, which opens nothing any more.
+    for device in list_vault_enrollments(state, user_id, Some("all"))? {
+        revoke_vault_enrollment(state, user_id, &device.id)?;
+    }
+    Ok(true)
+}
+
+fn holds_entries(vault: &Value) -> bool {
+    ["keys", "secrets"].iter().any(|kind| {
+        vault
+            .get(kind)
+            .is_some_and(|entries| entries.as_array().is_none_or(|list| !list.is_empty()))
+    })
 }
 
 fn is_short_base64(value: &str, limit: usize) -> bool {
@@ -254,6 +305,58 @@ mod tests {
             put(&state, &fresh[0].credential_id, "DDDD", "two"),
             Stored::Yes
         );
+    }
+
+    #[test]
+    fn an_empty_vault_can_start_over() {
+        let state = hub();
+        enroll(&state, SetupMode::Setup);
+        let user = user_id(&state);
+        let passkey = sealed(&state).remove(0).credential_id;
+        assert_eq!(put(&state, &passkey, "AAAA", "one"), Stored::Yes);
+        let ask = |name: &str| {
+            let request = VaultEnrollmentCreateRequest {
+                device_name: name.into(),
+                public_key_algorithm: "RSA-OAEP-SHA256".into(),
+                public_key_der_base64: "AAAA".into(),
+                pairing_id: None,
+            };
+            create_vault_enrollment(&state, &user, request).unwrap();
+        };
+        ask("phone");
+        ask("tablet");
+        let fill = |payload: Value| {
+            let current = load_sync_v2(&state, &user).unwrap()["vault"].clone();
+            let put = SyncV2ServicePut {
+                expected_revision: current.revision,
+                payload,
+                tombstones: json!([]),
+            };
+            let services = HashMap::from([("vault".to_string(), put)]);
+            save_sync_v2(&state, &user, SyncV2PutRequest { services }).unwrap();
+        };
+        let waiting = || {
+            let pending = list_vault_enrollments(&state, &user, None).unwrap();
+            pending.len()
+        };
+
+        // The secret stays as long as anything can need it.
+        for payload in [
+            json!({"keys": [{"id": "a"}]}),
+            json!({"keys": [], "secrets": [{"id": "tv"}]}),
+            json!({"keys": "damaged"}),
+        ] {
+            fill(payload);
+            assert!(!forget_when_empty(&state, &user).unwrap());
+            assert!(sealed(&state)[0].sealed_secret.is_some());
+            assert_eq!(waiting(), 2);
+        }
+
+        fill(json!({"keys": [], "secrets": []}));
+        assert!(forget_when_empty(&state, &user).unwrap());
+        assert_eq!(sealed(&state)[0].sealed_secret, None);
+        assert_eq!(waiting(), 0);
+        assert_eq!(put(&state, &passkey, "BBBB", "two"), Stored::Yes);
     }
 
     #[test]

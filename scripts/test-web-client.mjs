@@ -265,6 +265,24 @@ try {
   const [, , second] = (await profile()).vault.payload.keys;
   check(second.name === "second key" && second.public_key === readFileSync(join(state, "ssh", "second.pub"), "utf8").trim().split(" ").slice(0, 2).join(" "), "a key added in the browser reaches the vault");
 
+  // 10. A new vault: everything goes, on every device, and the passkey opens the new one.
+  const copyOf = () => evaluate(`fetch("/api/vault/passkeys", { headers: { "X-Portal-Key": localStorage.getItem("portal.key") } }).then((response) => response.json()).then(({ passkeys }) => passkeys[0].sealed_secret)`);
+  const old = await copyOf();
+  await click("Remove this vault");
+  await see("Start a new vault?");
+  await shot("11-new-vault");
+  await click("Remove and start new", "dialog button");
+  await see("Your new vault is ready");
+  check(await evaluate("document.body.innerText.includes('No keys yet')"), "the page shows an empty vault");
+  check((await profile()).vault.payload.keys.length === 0 && await copyOf() !== old && passkeys.used === 2, "a new vault replaces the old one without another question");
+  check((await profile()).hosts.payload.hosts.length === 1, "the hosts stay");
+  await click("Add key");
+  await field("Name", "fresh start");
+  await field("Private key", keyFile);
+  await click("Add key", "dialog button");
+  await see("fresh start");
+  check(true, "the new vault takes keys");
+
   // Broken connections and 401s are part of this test; anything else is not.
   const unexpected = problems.filter((text) => !/WebSocket connection to|status of 401|ERR_CONNECTION_REFUSED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|ERR_CONNECTION_RESET/.test(text));
   check(unexpected.length === 0, `no errors in the console${unexpected.length ? ": " + unexpected.join("\n") : ""}`);

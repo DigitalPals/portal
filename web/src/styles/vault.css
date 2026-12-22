@@ -3,7 +3,8 @@
 .vault-text { flex: 1; min-width: 0; }
 .vault-text h2 { font-size: 15px; line-height: 20px; }
 .vault-text p { margin-top: 3px; max-width: 76ch; color: var(--text-2); font-size: 13.5px; }
-.vault-side { flex: none; margin-top: 2px; }
+.vault-side { display: flex; flex: none; gap: 4px; margin-top: 2px; }
+.vault-restart { margin-top: 26px; }
 .vault-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; color: var(--text-2); background: color-mix(in srgb, var(--text-3) 13%, transparent); }
 .vault-icon[data-tone="warn"] { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); }
 
@@ -33,6 +34,7 @@
 .vault-sure input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
 .dialog .callout + .muted { margin-top: 12px; }
 .dialog .muted + .muted { margin-top: 8px; }
+.dialog .muted + .callout { margin-top: 14px; }
 
 /* Add key */
 .key-drop { position: relative; border-radius: var(--r); }
@@ -51,7 +53,7 @@
   .vault-request .lines > span { white-space: normal; }
   .vault-text { flex-basis: 220px; }
   .vault-side { width: 100%; }
-  .vault-side .btn { width: 100%; }
+  .vault-side .btn { flex: 1; }
 }
 .key-print { overflow-wrap: anywhere; }
 .key-ok { display: inline-flex; gap: 6px; color: var(--text); }

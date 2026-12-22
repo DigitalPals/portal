@@ -14,6 +14,9 @@ export interface PasskeyKey {
   key: CryptoKey;
 }
 
+/** Such a passkey was saved somewhere that can't do this, or made before the Hub asked for it. */
+export const CANNOT_OPEN = "Your passkey can sign in, but it can't open a vault. You need a new passkey: choose Reset owner passkey in Portal's Hub setup, or run portal-hub owner-setup --mode reset on the server. Save it in Google Password Manager, iCloud Keychain, 1Password or on a security key.";
+
 /** The key behind the answer of a passkey. Undefined when the passkey or the browser cannot do this. */
 export async function keyOf(credential: PublicKeyCredential): Promise<PasskeyKey | undefined> {
   const answer = credential.getClientExtensionResults().prf?.results?.first;
@@ -37,7 +40,7 @@ export async function askPasskey(ids: string[]): Promise<PasskeyKey> {
     extensions: PRF,
   } }) as PublicKeyCredential;
   const key = await keyOf(credential);
-  if (!key) throw new Error("This passkey can sign in, but it can't open your vault. Passkeys in Google Password Manager, iCloud Keychain and 1Password can, and so can most security keys.");
+  if (!key) throw new Error(CANNOT_OPEN);
   return key;
 }
 

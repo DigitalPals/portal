@@ -64,8 +64,9 @@ export async function openChromium(...flags) {
       await sleep(100);
       await waitFor("document.readyState === 'complete'", url);
     };
-    const addAuthenticator = async () => (await page("WebAuthn.addVirtualAuthenticator", { options: {
-      protocol: "ctap2", ctap2Version: "ctap2_1", hasPrf: true, transport: "internal", hasResidentKey: true, hasUserVerification: true,
+    /** `hasPrf: false` is a passkey that can sign in but not open the vault. */
+    const addAuthenticator = async (hasPrf = true) => (await page("WebAuthn.addVirtualAuthenticator", { options: {
+      protocol: "ctap2", ctap2Version: "ctap2_1", hasPrf, transport: "internal", hasResidentKey: true, hasUserVerification: true,
       isUserVerified: true, automaticPresenceSimulation: true } })).authenticatorId;
     return { page, evaluate, waitFor, navigate, addAuthenticator, passkeys, problems, close };
   } catch (error) {

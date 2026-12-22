@@ -9,7 +9,8 @@
   desktop. The Hub stores the vault's unlock key only as the passkey sealed it. A key
   that Portal desktop added asks for its key file once; the desktop keeps its own copy.
   This needs a passkey with the PRF extension; the common password managers and most
-  security keys have it.
+  security keys have it. The setup page warns when a new passkey can't do this.
+- You can remove the vault in the web client and start a new one.
 - When Portal desktop can't open a vault key, for example one that the web client added,
   it tries another entry of the same key and then the matching key file on its computer.
   It now also recognises key files with a passphrase.

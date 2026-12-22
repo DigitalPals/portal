@@ -7,9 +7,9 @@ import { utf8 } from "./bytes";
 import { encryptInWorker } from "./client";
 import { cleanPrivateKey, keyDetails, type KeyDetails } from "./openssh";
 import { entriesOf, vaultKey, vaultKeys } from "./entries";
-import { ENROLLMENTS, replaceDevice } from "./devices";
+import { ENROLLMENTS, refreshVaultDevices, replaceDevice } from "./devices";
 import { opensKey } from "./closed";
-import { confirmVault, currentSecret } from "./vault";
+import { confirmVault, currentSecret, renewVault } from "./vault";
 import { wrapSecret } from "./wrap";
 
 // What the vault page and its dialogs change: keys and the access of other devices.
@@ -88,6 +88,21 @@ export async function renameVaultKey(id: string, name: string): Promise<void> {
 }
 
 const idsOf = (id: string) => new Set<string | null | undefined>(entriesOf(id).map((entry) => entry.id));
+
+/**
+ * Remove what is in the vault, for every device, and start with a new secret.
+ * Only what is there now: what another device adds meanwhile stays, and stops it.
+ */
+export async function startNewVault(): Promise<void> {
+  const { keys, secrets = [] } = plain(sync.services.vault.payload) as { keys: VaultKey[]; secrets?: { id?: string }[] };
+  const gone = new Set([...keys, ...secrets].map((entry) => entry.id));
+  await edit("vault", (draft) => {
+    draft.keys = draft.keys.filter((key) => !gone.has(key.id));
+    if (draft.secrets) draft.secrets = draft.secrets.filter((entry) => !gone.has((entry as { id?: string }).id));
+  });
+  await renewVault();
+  await refreshVaultDevices().catch(() => {});
+}
 
 /** Hosts that use the key keep their setting; see `hostsUsingKey`. */
 export async function deleteVaultKey(id: string): Promise<void> {

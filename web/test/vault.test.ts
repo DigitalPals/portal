@@ -34,7 +34,7 @@ vi.mock("../src/vault/client", async () => {
   };
 });
 const user = "00000000-0000-4000-8000-0000000000aa";
-let fresh: PasskeyKey | undefined;
+let fresh: PasskeyKey | null | undefined;
 vi.mock("../src/api/session", () => ({
   session: () => ({ state: "signed-in", user: { id: user, username: "john" } }),
   takePasskeyKey: () => { const key = fresh; fresh = undefined; return key; },
@@ -67,7 +67,7 @@ const begin = async () => {
   stops = [startSync(), vault.startVault(), vault.startDevices()];
   await until(() => vault.vaultAccess() !== "loading" && Boolean(sync.ready));
 };
-const signIn = async (passkey: FakePasskey) => { fresh = passkey.opens ? await passkey.key() : undefined; await begin(); };
+const signIn = async (passkey: FakePasskey) => { fresh = passkey.opens ? await passkey.key() : null; await begin(); };
 const signOut = () => { stops.forEach((stop) => stop()); stops = []; };
 /** The page goes without its cleanup, so what is stored stays. */
 const reload = async () => { const kept = new Map(stored); signOut(); for (const [name, key] of kept) stored.set(name, key); await begin(); };
@@ -86,8 +86,14 @@ beforeEach(() => {
   Object.assign(wallet, { passkeys: [phone], asked: [], wait: undefined });
   copies = new Map([[phone.id, undefined]]);
   hub = new FakeHub([host(1, { auth: { type: "public_key", key_path: null, vault_key_id: desktop.key.id } }), host(2)]);
-  hub.other = (_, path, body) => {
+  hub.other = (method, path, body) => {
     const passkey = /^\/api\/vault\/passkeys(?:\/(.+))?$/.exec(path);
+    if (passkey && method === "DELETE") {
+      const { keys, secrets = [] } = hub.services.vault.payload;
+      if (keys.length || secrets.length) return json({ error: "the vault is not empty" }, 409);
+      for (const id of copies.keys()) copies.set(id, undefined);
+      return new Response(null, { status: 204 });
+    }
     if (passkey) return passkey[1] ? put(passkey[1], body) : json({ passkeys: [...copies].map(([credential_id, copy]) => ({ credential_id, sealed_secret: copy?.sealed_secret ?? null })) });
     const [, id, action] = /^\/api\/vault\/enrollments(?:\/([^/?]+))?(?:\/(\w+))?/.exec(path) ?? [];
     if (!id) return json({ enrollments });
@@ -336,7 +342,15 @@ describe("a passkey that does not open the vault", () => {
     wallet.passkeys = [old];
     await signIn(old);
     expect(vault.vaultAccess()).toBe("locked");
-    await expect(vault.addVaultKey("work", pem)).rejects.toThrow(/can sign in, but it can't open your vault/);
+    // The page says so before anyone tries.
+    expect(vault.passkeyCannotOpen()).toBe(true);
+    expect(vault.vaultProblem()).toMatch(/You need a new passkey/);
+    await expect(vault.addVaultKey("work", pem)).rejects.toThrow(/can sign in, but it can't open a vault/);
+    // Also after a reload, once it was tried.
+    await reload();
+    expect(vault.passkeyCannotOpen()).toBe(false);
+    await expect(vault.unlockVault()).rejects.toThrow();
+    expect(vault.passkeyCannotOpen()).toBe(true);
     expect(hub.services.vault.payload.keys).toHaveLength(0);
     expect(copies.get(phone.id)).toBeUndefined();
   });
@@ -455,6 +469,71 @@ describe("a key that Portal desktop locked", () => {
     const error = await vault.privateKey("damaged").catch((error) => error);
     expect(error).not.toBeInstanceOf(ClosedKey);
     expect(error.message).toMatch(/is damaged/);
+  });
+});
+
+describe("a new vault", () => {
+  const tv = { id: "tv", name: "tv", kind: "vnc_password" };
+  beforeEach(() => { hub.services.vault.payload = { keys: [structuredClone(desktop.key)], secrets: [tv] }; });
+
+  it("removes everything and gets a new secret, without a question", async () => {
+    await signIn(phone);
+    await vault.addVaultKey("work", pem);
+    const before = copies.get(phone.id)!;
+    await vault.startNewVault();
+    expect(hub.services.vault.payload).toEqual({ keys: [], secrets: [] });
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(copies.get(phone.id)!.secret_id).not.toBe(before.secret_id);
+    expect(secrets[0]!.every((byte) => byte === 0)).toBe(true);
+    await vault.addVaultKey("again", keyFile);
+    const [key] = hub.services.vault.payload.keys;
+    expect(key.name).toBe("again");
+    await reload();
+    expect(await vault.privateKey(key.id)).toBe(keyFile);
+    expect(wallet.asked).toHaveLength(0);
+  });
+
+  it("helps when the passkey no longer fits", async () => {
+    await signIn(phone);
+    signOut();
+    const replaced = new FakePasskey(phone.id);
+    wallet.passkeys = [replaced];
+    await signIn(replaced);
+    expect(vault.vaultProblem()).toMatch(/start a new vault/);
+    await vault.startNewVault();
+    expect(vault.vaultAccess()).toBe("unlocked");
+    expect(vault.vaultProblem()).toBeUndefined();
+  });
+
+  it("can be started while the vault is locked, and opens when the passkey is asked", async () => {
+    await begin();
+    await vault.startNewVault();
+    expect(hub.services.vault.payload.keys).toHaveLength(0);
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(wallet.asked).toHaveLength(0);
+    await vault.unlockVault();
+    expect(vault.vaultAccess()).toBe("unlocked");
+  });
+
+  it("does not take what another device adds at that moment", async () => {
+    await signIn(phone);
+    const before = copies.get(phone.id);
+    const late = { ...structuredClone(desktop.key), id: "late", name: "late", fingerprint: "SHA256:late" };
+    let added = false;
+    hub.before = (method, path) => { if (method === "PUT" && path === "/api/sync/v2" && !added) { added = true; hub.change("vault", (draft) => { draft.keys.push(late); }); } return undefined; };
+    await expect(vault.startNewVault()).rejects.toThrow(/not empty/);
+    expect(hub.services.vault.payload.keys.map((key: any) => key.id)).toEqual(["late"]);
+    expect(copies.get(phone.id)).toBe(before);
+    expect(vault.vaultAccess()).toBe("unlocked");
+  });
+
+  it("still says that the passkey can't open it", async () => {
+    const old = new FakePasskey(phone.id, false);
+    await signIn(old);
+    await vault.startNewVault();
+    expect(hub.services.vault.payload.keys).toHaveLength(0);
+    expect(vault.vaultAccess()).toBe("locked");
+    expect(vault.passkeyCannotOpen()).toBe(true);
   });
 });
 

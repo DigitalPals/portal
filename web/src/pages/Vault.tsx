@@ -13,8 +13,8 @@ import { Button, createMenu, Dialog, EmptyState, Icon, IconButton, PageHeader, R
 import { findClosedKeys, isClosed, isForeign } from "../vault/closed";
 import { refreshVaultDevices, revokeDevice, vaultDevices } from "../vault/devices";
 import { vaultKeys } from "../vault/entries";
-import { approveDevice, deleteVaultKey, hostsUsingKey, renameVaultKey } from "../vault/manage";
-import { checkVault, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
+import { approveDevice, deleteVaultKey, hostsUsingKey, renameVaultKey, startNewVault } from "../vault/manage";
+import { checkVault, passkeyCannotOpen, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
 import "../styles/overlays.css";
 import "../styles/vault.css";
 
@@ -33,6 +33,8 @@ const refocus = (...selectors: string[]) => setTimeout(() => {
 export default function Vault(): JSX.Element {
   const keys = createMemo(() => vaultKeys().toSorted(byName));
   const passwords = () => sync.services.vault.payload.secrets?.length ?? 0;
+
+  const [restarting, setRestarting] = createSignal(false);
 
   // Requests come from other devices, and nothing pushes the list.
   const [listError, setListError] = createSignal<string>();
@@ -53,7 +55,7 @@ export default function Vault(): JSX.Element {
             <EmptyState icon="alert" title="Can't load your vault" actions={<Button icon="refresh" onClick={() => void refresh()}>Try again</Button>}>{sync.error}</EmptyState>
           </Show>
         }>
-          <Locked />
+          <Locked onRestart={() => setRestarting(true)} />
           <Requests />
           <Show when={keys().length > 0} fallback={
             <EmptyState icon="key" title="No keys yet" actions={<Button variant="primary" icon="plus" onClick={add}>Add key</Button>}>
@@ -64,7 +66,7 @@ export default function Vault(): JSX.Element {
               <h2 class="section-title">Keys<span class="muted">{keys().length}</span></h2>
               <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
               <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added in Portal desktop or before a passkey reset. Choose their key file once.</p></Show>
-              <p class="vault-note">{keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} The Hub can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
+              <p class="vault-note">{vaultAccess() === "locked" ? "" : keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} The Hub can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
               <Show when={unreadyPasskeys() > 0}>
                 <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. Sign in with it once, and choose Unlock here with the passkey you use now.</span></p>
               </Show>
@@ -73,6 +75,10 @@ export default function Vault(): JSX.Element {
           <Show when={passwords()}><p class="vault-note">The vault also holds {plural(passwords(), "remote desktop password")} for the desktop app.</p></Show>
           <Show when={listError() && !vaultDevices().length}><p class="vault-note" role="status">The list of devices is not available. {listError()}</p></Show>
           <Devices />
+          <Show when={vaultAccess() === "unlocked" && keys().length + passwords() > 0}>
+            <p class="vault-note vault-restart"><button type="button" class="link" onClick={() => setRestarting(true)}>Remove this vault and start a new one</button></p>
+          </Show>
+          <Show when={restarting()}><Restart keys={keys()} passwords={passwords()} onClose={() => setRestarting(false)} /></Show>
         </Show>
       </div>
     </div>
@@ -80,7 +86,7 @@ export default function Vault(): JSX.Element {
 }
 
 /** Signing in opens the vault, so this only shows when that did not work. */
-function Locked(): JSX.Element {
+function Locked(props: { onRestart: () => void }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const unlock = async () => {
@@ -97,7 +103,10 @@ function Locked(): JSX.Element {
           <h2>Your vault is locked</h2>
           <p>{error() ?? vaultProblem() ?? "Your passkey opens it. Portal also asks when you connect to a host that needs a key."}</p>
         </div>
-        <div class="vault-side"><Button variant="primary" icon="passkey" busy={busy()} onClick={unlock}>Unlock</Button></div>
+        <div class="vault-side">
+          <Button variant="ghost" onClick={props.onRestart}>Start a new vault</Button>
+          <Button variant="primary" icon="passkey" busy={busy()} onClick={unlock}>Unlock</Button>
+        </div>
       </section>
     </Show>
   );
@@ -168,6 +177,39 @@ function DeleteKey(props: { key: VaultKey; hosts: Host[]; onDelete: () => () => 
         <p class="callout" data-tone="warn"><Icon name="alert" /><span>{plural(props.hosts.length, "host signs", "hosts sign")} in with this key: <strong>{names(props.hosts)}</strong>. Without it the server asks for a password.</span></p>
       </Show>
       <p class="muted">The key disappears from the vault on all your devices. You can't undo this, so keep a copy of the private key if you still need it.</p>
+    </Dialog>
+  );
+}
+
+function Restart(props: { keys: VaultKey[]; passwords: number; onClose: () => void }): JSX.Element {
+  const [busy, setBusy] = createSignal(false);
+  const hosts = createMemo(() => props.keys.flatMap((key) => hostsUsingKey(key.id)));
+  const approved = () => devicesWith("approved").length;
+  const what = () => [
+    ...(props.keys.length ? [plural(props.keys.length, "key")] : []), ...(props.passwords ? [plural(props.passwords, "remote desktop password")] : []),
+  ].join(" and ");
+  const restart = async () => {
+    setBusy(true);
+    try {
+      await startNewVault();
+      props.onClose();
+      toast(vaultAccess() === "unlocked" ? "Your new vault is ready" : "The old vault is gone", { kind: "ok" });
+      refocus(".vault-side .btn:last-child");
+    } catch (error) {
+      setBusy(false);
+      toast(`No new vault yet. ${errorText(error)}`, { kind: "error" });
+    }
+  };
+  return (
+    <Dialog title="Start a new vault?" width={500} onClose={props.onClose} footer={<>
+      <Button autofocus onClick={props.onClose}>Cancel</Button>
+      <Button variant="danger" icon="trash" busy={busy()} onClick={restart}>{what() ? "Remove and start new" : "Start new"}</Button>
+    </>}>
+      <Show when={what()} fallback={<p class="muted">Your vault is empty. A new one gets a new secret, which your passkey opens.</p>}>
+        <p class="callout" data-tone="warn"><Icon name="alert" /><span>This removes {what()} from all your devices, Portal desktop too<Show when={props.keys.length}>: <strong>{props.keys.slice(0, 6).map((key) => key.name).join(", ")}{props.keys.length > 6 ? ` and ${props.keys.length - 6} more` : ""}</strong></Show>. You can't undo this, so make sure that you have the key files.</span></p>
+        <p class="muted">Your hosts, snippets and sessions stay.<Show when={hosts().length}> {plural(hosts().length, "host needs", "hosts need")} a key again: {names(hosts())}.</Show><Show when={approved()}> {plural(approved(), "device loses", "devices lose")} access.</Show></p>
+      </Show>
+      <Show when={passkeyCannotOpen()}><p class="callout" data-tone="warn"><Icon name="passkey" /><span>Your passkey can't open the new vault either. You also need a new passkey.</span></p></Show>
     </Dialog>
   );
 }

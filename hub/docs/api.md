@@ -165,6 +165,7 @@ PUT /api/sync/v2
 GET /api/sync/v2/events
 GET /api/vault/passkeys
 PUT /api/vault/passkeys/{credential_id}
+DELETE /api/vault/passkeys
 GET /api/vault/enrollments
 POST /api/vault/enrollments
 GET /api/vault/enrollments/{id}
@@ -230,8 +231,10 @@ of the owner; `sealed_secret` is `null` for one that cannot open the vault yet.
 passkeys hold the same unlock key. The first copy stays: the answer is `204`, or
 `409` when this passkey has its copy or `secret_id` differs from the one in use,
 and `404` for an unknown passkey. A second passkey gets its copy when it is used to
-sign in and the vault is then unlocked with the first. Only a passkey reset removes the copies. Hub
-never receives the PRF output or the unlock key.
+sign in and the vault is then unlocked with the first. A passkey reset removes the copies.
+`DELETE /api/vault/passkeys` does so too, to start a new vault, and it revokes all
+vault enrollments. It answers `409` while the vault holds any entry, because that
+could need the unlock key. Hub never receives the PRF output or the unlock key.
 
 Portal desktop makes an unlock key of its own, so the two can't open each other's
 entries. The web client then asks for the key file once and adds a second entry with

@@ -32,9 +32,9 @@ export async function checkSession(): Promise<void> {
   }
 }
 
-let passkeyKey: PasskeyKey | undefined;
-/** What the passkey of the last sign-in opens the vault with. Only the first to ask gets it. */
-export function takePasskeyKey(): PasskeyKey | undefined {
+let passkeyKey: PasskeyKey | null | undefined;
+/** What the passkey of the last sign-in opens the vault with, or null when it can't. Only the first to ask gets it. */
+export function takePasskeyKey(): PasskeyKey | null | undefined {
   const key = passkeyKey;
   passkeyKey = undefined;
   return key;
@@ -76,7 +76,7 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
       },
     },
   });
-  passkeyKey = opens;
+  passkeyKey = opens ?? null;
   setSessionKey(key);
   setSession({ state: "signed-in", user });
 }

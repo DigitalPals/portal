@@ -168,6 +168,12 @@ createServer(async (req, res) => {
     if (req.method === "PATCH") { found.display_name = body.display_name ?? undefined; return send(200, { api_version: 2, session_id: id, display_name: body.display_name, updated_at: ago(0) }); }
   }
   if (route === "GET /api/vault/passkeys") return send(200, { passkeys: [...passkeys].map(([credential_id, copy]) => ({ credential_id, sealed_secret: copy?.sealed_secret ?? null })) });
+  if (route === "DELETE /api/vault/passkeys") {
+    if (services.vault.payload.keys.length) return send(409, { error: "the vault is not empty" });
+    for (const id of passkeys.keys()) passkeys.set(id, undefined);
+    for (const item of enrollments) if (item.status !== "revoked") decide(item, { status: "revoked", encrypted_secret_base64: null, revoked_at: ago(0) });
+    return send(204);
+  }
   if (url.pathname.startsWith("/api/vault/passkeys/")) {
     const credential = url.pathname.split("/").at(-1);
     if (!passkeys.has(credential)) return send(404, { error: "passkey was not found" });

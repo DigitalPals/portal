@@ -107,18 +107,37 @@ try {
   // 4. Recovery over SSH: a reset link replaces the passkey on a new device.
   const reset = hubCli("owner-setup", "--json", "--mode", "reset");
   await page("WebAuthn.removeVirtualAuthenticator", { authenticatorId: authenticator });
-  authenticator = await addAuthenticator();
+  authenticator = await addAuthenticator(false);
   const third = oauth();
   await navigate(`${origin}/setup?${third.params}#token=${reset.token}`);
   await waitFor("!document.getElementById('setup-form').hidden", "reset form");
   check((await evaluate("document.getElementById('setup-title').textContent")).includes("Replace"), "reset page explains the replacement");
   await evaluate("document.getElementById('setup-button').click()");
+  // This one cannot open the vault. The page says so before the old passkey goes.
+  await waitFor("!document.getElementById('setup-weak').hidden", "the warning about the vault");
+  check(callbacks.length === 2 && hubCli("bootstrap-status", "--json").owner_ready === true, "a passkey that can't open the vault is not used without asking");
+  await page("WebAuthn.removeVirtualAuthenticator", { authenticatorId: authenticator });
+  authenticator = await addAuthenticator();
+  await evaluate("document.getElementById('setup-again').click()");
   callback = await waitForCallback(3);
   check((await exchange(callback.searchParams.get("code"), third.verifier)).username === "e2e-owner", "reset signs Portal in with the new passkey");
   const fourth = oauth();
   await navigate(`${origin}/oauth/authorize?${fourth.params}`);
   callback = await waitForCallback(4);
   check((await exchange(callback.searchParams.get("code"), fourth.verifier)).username === "e2e-owner", "new passkey signs in after reset");
+
+  // 5. Someone who does not use the vault can keep such a passkey.
+  const again = hubCli("owner-setup", "--json", "--mode", "reset");
+  await page("WebAuthn.removeVirtualAuthenticator", { authenticatorId: authenticator });
+  await addAuthenticator(false);
+  const fifth = oauth();
+  await navigate(`${origin}/setup?${fifth.params}#token=${again.token}`);
+  await waitFor("!document.getElementById('setup-form').hidden", "reset form");
+  await evaluate("document.getElementById('setup-button').click()");
+  await waitFor("!document.getElementById('setup-weak').hidden", "the warning about the vault");
+  await evaluate("document.getElementById('setup-anyway').click()");
+  callback = await waitForCallback(5);
+  check((await exchange(callback.searchParams.get("code"), fifth.verifier)).username === "e2e-owner", "it can be used without the vault");
   console.log("PASS: passkey setup, sign-in and recovery in Chromium");
 } finally {
   await browser?.close();

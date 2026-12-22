@@ -163,6 +163,7 @@ describe("signing in", () => {
     Object.assign(wallet, { passkeys: [new FakePasskey("b2xk", false)], asked: [] });
     await signIn();
     expect(session().state).toBe("signed-in");
+    expect(takePasskeyKey()).toBeNull();
     expect(takePasskeyKey()).toBeUndefined();
   });
 });

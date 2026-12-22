@@ -27,8 +27,8 @@ maintainer with:
   receive the vault passphrase, derived key, or decrypted private key material.
 - In the web client the owner's passkey opens the vault. The Hub stores the vault's
   unlock key only as each passkey sealed it (WebAuthn PRF), so its database opens
-  nothing. A stolen login cannot replace what is stored; it can delete vault entries,
-  like any client. If it gets there before your first sign-in in a browser, your
+  nothing. A stolen login can delete vault entries, like any client, and start a new
+  vault once it is empty. It cannot replace the unlock key of entries that are there. If it gets there before your first sign-in in a browser, your
   passkey can't open the vault until you reset it; nothing is lost then. Someone who can use the passkey can use every key in the vault.
 - The web client keeps the key made from the passkey in the browser until you sign out,
   or until the page next opens after the login ended. A reload then needs no question.

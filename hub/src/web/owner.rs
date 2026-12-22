@@ -729,6 +729,11 @@ pub(super) async fn setup_page() -> Response {
               <p class="account-line">Account: <strong id="setup-account"></strong></p>
               <button type="submit" id="setup-button">Create passkey</button>
             </form>
+            <div id="setup-weak" class="flow" hidden>
+              <div class="error" role="alert">This passkey can sign in, but it can't open your key vault in the browser. Save a new one somewhere else, for example in Google Password Manager, iCloud Keychain, 1Password or on a security key.</div>
+              <button type="button" id="setup-again">Create another passkey</button>
+              <button type="button" class="secondary" id="setup-anyway">Use it without the vault</button>
+            </div>
             {}
           </section>"#,
             sync_callout()
@@ -907,27 +912,54 @@ pub(super) fn passkey_script() -> &'static str {
         }
         form.hidden = false;
         submit.focus();
+        const weak = document.getElementById("setup-weak");
+        let useAnyway;
+        const finishSetup = async (start, credential) => {
+          const finish = await postJSON("/webauthn/setup/finish", {
+            flow_id: start.flow_id,
+            credential: credentialToJSON(credential),
+            oauth: oauthQuery(),
+          });
+          if (finish.redirect_uri) {
+            document.querySelector(".setup-panel").innerHTML =
+              '<p class="eyebrow">Passkey saved</p><h1>You are signed in.</h1><p class="lead">Return to Portal. You can close this tab.</p>';
+            window.location.assign(finish.redirect_uri);
+            return;
+          }
+          document.querySelector(".setup-panel").innerHTML =
+            '<p class="eyebrow">Passkey saved</p><h1>Your passkey is ready.</h1><p class="lead">Sign in with it <a href="/">in this browser</a> or from Portal. You can close this tab.</p>';
+        };
+        document.getElementById("setup-again").addEventListener("click", () => form.requestSubmit());
+        document.getElementById("setup-anyway").addEventListener("click", async () => {
+          weak.hidden = true;
+          form.hidden = false;
+          try {
+            await useAnyway();
+          } catch (error) {
+            showError("setup-error", friendly(error));
+          }
+        });
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
           clearError("setup-error");
+          weak.hidden = true;
+          form.hidden = false;
           submit.disabled = true;
           submit.textContent = "Waiting for passkey...";
           try {
             const start = await postJSON("/webauthn/setup/start", { token });
             const credential = await navigator.credentials.create({ publicKey: creationOptionsFromJSON(start.public_key) });
-            const finish = await postJSON("/webauthn/setup/finish", {
-              flow_id: start.flow_id,
-              credential: credentialToJSON(credential),
-              oauth: oauthQuery(),
-            });
-            if (finish.redirect_uri) {
-              document.querySelector(".setup-panel").innerHTML =
-                '<p class="eyebrow">Passkey saved</p><h1>You are signed in.</h1><p class="lead">Return to Portal. You can close this tab.</p>';
-              window.location.assign(finish.redirect_uri);
+            if (credential.getClientExtensionResults().prf?.enabled) {
+              await finishSetup(start, credential);
               return;
             }
-            document.querySelector(".setup-panel").innerHTML =
-              '<p class="eyebrow">Passkey saved</p><h1>Your passkey is ready.</h1><p class="lead">Sign in from Portal with this passkey. You can close this tab.</p>';
+            // Nothing is saved on the Hub yet, so the link still works for another one.
+            useAnyway = () => finishSetup(start, credential);
+            submit.disabled = false;
+            submit.textContent = "Create passkey";
+            form.hidden = true;
+            weak.hidden = false;
+            document.getElementById("setup-again").focus();
           } catch (error) {
             showError("setup-error", friendly(error));
             submit.disabled = false;

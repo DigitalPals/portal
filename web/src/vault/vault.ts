@@ -7,7 +7,7 @@ import type { Bytes } from "./bytes";
 import type { Proof } from "./cipher";
 import { ClosedKey, decryptInWorker, stopWorker } from "./client";
 import { entriesOf } from "./entries";
-import { askPasskey, newSecret, seal, secretId, unseal, type PasskeyKey } from "./passkey";
+import { askPasskey, CANNOT_OPEN, newSecret, seal, secretId, unseal, type PasskeyKey } from "./passkey";
 import { clearKeys, loadKey, saveKey } from "./store";
 
 // One random secret encrypts everything this client puts in the vault. The Hub has
@@ -26,6 +26,8 @@ export const vaultProblem = problem;
 const [unready, setUnready] = createSignal(0);
 /** How many of the owner's other passkeys do not open the vault yet. */
 export const unreadyPasskeys = unready;
+/** The passkey can only sign in, so a new vault would not open either. */
+export const passkeyCannotOpen = (): boolean => problem() === CANNOT_OPEN;
 
 /** Resolves once the first try is done. A slow or missing answer does not hold anything up for long. */
 export const vaultSettled = (): Promise<void> => new Promise((resolve) => createRoot((dispose) => {
@@ -56,7 +58,7 @@ export const currentSecret = (): Bytes => {
 };
 
 const GONE = "You signed out while the vault was opening.";
-const BROKEN = "Your passkey no longer fits your vault. This happens when a password manager replaced it. Sign in with another passkey, or reset your passkeys: your hosts stay, and you add your key files again.";
+const BROKEN = "Your passkey no longer fits your vault. This happens when a password manager replaced it. Sign in with another passkey, or start a new vault and add your key files again.";
 const OTHER = "This passkey is new and can't open your vault yet. Unlock it once with the passkey you used before.";
 
 export function startVault(): () => void {
@@ -98,7 +100,7 @@ async function resume(mine: number): Promise<void> {
     else own = await loadKey(user).catch(() => undefined);
     if (mine !== generation) return;
     if (own && await openWith(own, mine)) return;
-    if (own && mine === generation) setProblem(OTHER);
+    if (mine === generation && (own || fresh === null)) setProblem(own ? OTHER : CANNOT_OPEN);
   } catch (error) {
     if (mine === generation) setProblem(errorText(error));
   }
@@ -182,7 +184,24 @@ export async function confirmVault(): Promise<void> {
 /** Asks for the passkey when the vault is not open yet. Call it when the owner does something that needs a key. */
 export function unlockVault(): Promise<void> {
   if (secret) return Promise.resolve();
-  return asking ??= unlock(generation).finally(() => { asking = undefined; });
+  const mine = generation;
+  return asking ??= unlock(mine).catch((error) => {
+    if (mine === generation && errorText(error) === CANNOT_OPEN) setProblem(CANNOT_OPEN);
+    throw error;
+  }).finally(() => { asking = undefined; });
+}
+
+/** Forget the secret of the vault, which has to be empty, and make a new one. Asks for the passkey only when its key is not here. */
+export async function renewVault(): Promise<void> {
+  const mine = generation;
+  await request("DELETE", PASSKEYS);
+  if (mine !== generation) return;
+  secret?.fill(0);
+  secret = undefined;
+  setProblem((now) => (now === CANNOT_OPEN ? now : undefined));
+  setAccess("locked");
+  channel?.postMessage("changed");
+  if (own) await openWith(own, mine);
 }
 
 async function unlock(mine: number): Promise<void> {
