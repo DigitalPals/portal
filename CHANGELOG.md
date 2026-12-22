@@ -20,6 +20,8 @@ Portal is the web client and its server now.
   agent forwarding, key files on a computer, and the synced settings. A vault key that the
   desktop app encrypted is locked until you choose its key file, or delete it.
 - A key that is encrypted again after a passkey reset stays one key, with the same name.
+- Terminals no longer depend on the login shell of the account that runs Portal. With
+  `nologin`, as in the container, they only said "This account is currently not available".
 - The server has a web client: open its address in a browser and sign in with your
   passkey. The browser gets a session cookie, never a token, and a key without which
   the cookie is worth nothing. You can sign out one browser or all of them.

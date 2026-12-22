@@ -700,8 +700,11 @@ impl PreparedAttach {
         }
     }
 
-    fn env(&self) -> [(&'static OsStr, OsString); 4] {
+    fn env(&self) -> [(&'static OsStr, OsString); 5] {
         [
+            // `script` runs its command with this. Without it, that is the shell of the account,
+            // and an account for a service often has one that only says no (nologin).
+            (OsStr::new("SHELL"), OsString::from("/bin/sh")),
             (OsStr::new("TERM"), OsString::from("xterm-256color")),
             (OsStr::new("COLORTERM"), OsString::from("truecolor")),
             (OsStr::new("COLUMNS"), OsString::from(self.cols.to_string())),
@@ -1896,6 +1899,39 @@ mod tests {
         assert_eq!(
             argv.last().and_then(|arg| arg.to_str()),
             Some("ssh example.com")
+        );
+    }
+
+    /// The account of a service often has a shell that only says no.
+    #[test]
+    fn a_terminal_does_not_use_the_shell_of_the_account() {
+        let state = temp_state();
+        let id = Uuid::new_v4();
+        let prepared = PreparedAttach {
+            session_id: id,
+            target_host: "example.com".into(),
+            target_port: 22,
+            target_user: "john".into(),
+            cols: 80,
+            rows: 24,
+            max_log_bytes: 16,
+            logging_mode: LoggingMode::Full,
+            socket_path: state.session_socket_path(id),
+            log_path: state.session_log_path(id),
+            metadata: metadata(id, None),
+            should_replay: false,
+            replay_bytes: 0,
+            argv: vec!["dtach".into()],
+        };
+        for controlling_tty in [true, false] {
+            let command = prepared.command_builder(controlling_tty);
+            assert_eq!(command.get_env("SHELL"), Some(OsStr::new("/bin/sh")));
+        }
+        let command = prepared.command();
+        assert!(
+            command
+                .get_envs()
+                .any(|entry| entry == (OsStr::new("SHELL"), Some(OsStr::new("/bin/sh"))))
         );
     }
 
