@@ -52,7 +52,7 @@ def add_terminals(compose, folder):
               "network_mode": "service:host", "depends_on": {"host": {"condition": "service_started"}}, "tmpfs": portal["tmpfs"][1:],
               "volumes": ["kept:/var/lib/portal", {"type": "volume", "source": "run", "target": RUN_DIR, "volume": {"nocopy": True}}]}
     compose["services"].update({
-        "host": {"image": "portal-smoke-host:dev", "build": {"context": str(folder / "host"), "network": "host"}, "init": True,
+        "host": {"image": "portal-smoke-host:dev", "build": {"context": str(folder / "host")}, "init": True,
                  "ports": ["127.0.0.1::8080"], "volumes": ["kept:/kept"]},
         "sessions": {**beside, "command": ["keep"], "environment": {"PORTAL_RUN_DIR": RUN_DIR}},
         "web": {**beside, "command": ["web", "--bind", "0.0.0.0:8080", "--public-url", ORIGIN],

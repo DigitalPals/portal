@@ -29,7 +29,7 @@ COPY --from=web /build/web/dist ./web/dist
 RUN cargo build --locked --release -p portal && cp target/*-unknown-linux-gnu/release/portal /portal
 
 FROM debian:trixie-slim
-ARG PORTAL_VERSION=0.7.0
+ARG PORTAL_VERSION=0.8.0
 LABEL org.opencontainers.image.title="Portal" \
       org.opencontainers.image.source="https://github.com/digitalpals/portal" \
       org.opencontainers.image.version="${PORTAL_VERSION}" \

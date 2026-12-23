@@ -547,6 +547,37 @@ fn locking_closes_what_this_browser_opened_and_its_session_goes_on() {
 }
 
 #[test]
+fn ending_a_session_ends_its_program_on_the_host() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping end of session test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let mut terminal = server.open_terminal(&fixture, false);
+    // This one does not care that its input ends.
+    let number = fixture.root.path.join("program");
+    terminal.type_text(&format!(
+        "echo $$ > '{}'; exec sleep 60\n",
+        number.display()
+    ));
+    let program = || fs::read_to_string(&number).unwrap_or_default();
+    wait_until("the program", || program().ends_with('\n'));
+    let command = format!("/proc/{}/cmdline", program().trim());
+    // One that has ended has no command line, also when nobody has asked how it ended.
+    let runs = || fs::read(&command).is_ok_and(|line| !line.is_empty());
+    assert!(runs());
+
+    let session = server.sessions().remove(0);
+    let path = format!("/api/sessions/{}", session["session_id"].as_str().unwrap());
+    let mut reply = String::new();
+    let mut end = server.request("DELETE", &path);
+    end.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    wait_until("the end of the program", || !runs());
+}
+
+#[test]
 fn a_program_that_needs_the_owner_is_noticed_without_a_browser() {
     if missing_any(&WEB_TERMINAL_TOOLS) {
         eprintln!("skipping activity test; required system dependencies are missing");
@@ -559,8 +590,9 @@ fn a_program_that_needs_the_owner_is_noticed_without_a_browser() {
     terminal.send_json(&start);
     terminal.accept_host_key();
     terminal.wait_for_shell(false);
+    // The prompt of the account's own shell may have set a title.
     let session = server.sessions().remove(0);
-    assert_eq!(session["activity"], serde_json::Value::Null);
+    assert_eq!(session["activity"]["state"], serde_json::Value::Null);
 
     // It asks when nobody is there any more.
     let ask = r"\033]7501;state=blocked:kind=permission:app=claude-code:msg=UnVuIGl0Pw==\033\\";
@@ -592,7 +624,7 @@ fn a_program_that_needs_the_owner_is_noticed_without_a_browser() {
     let seen = server.wait_for_session(|session| session["activity"]["needs_you"].is_null());
     assert_eq!(seen["activity"]["state"], "blocked");
     terminal.type_text("printf '\\033]7501;state=clear\\033\\\\'\n");
-    server.wait_for_session(|session| session["activity"].is_null());
+    server.wait_for_session(|session| session["activity"]["state"].is_null());
 
     // The shell ends while nobody has it open.
     terminal.type_text("sleep 1; exit\n");

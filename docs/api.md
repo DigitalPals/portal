@@ -19,7 +19,7 @@ Response:
 
 ```json
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "api_version": 1,
   "metadata_schema_version": 2
 }
@@ -153,7 +153,7 @@ POST /webauthn/setup/finish     {"flow_id": "...", "credential": {...}}  -> {"ok
 ```json
 {
   "api_version": 2,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "public_url": "https://portal.example.ts.net",
   "capabilities": {
     "sync_v2": true,

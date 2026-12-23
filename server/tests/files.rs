@@ -455,19 +455,25 @@ fn a_download_link_is_worth_nothing_to_anybody_else() {
 fn downloads_that_nobody_reads_take_no_more_than_their_places() {
     let Some(host) = Host::start() else { return };
     let files = host.folder("files");
-    let path = files.join("large");
-    fs::write(&path, noise(30_000_000)).unwrap();
-    let start = || {
-        let asked = host.ask_download(&path).json();
+    let large = files.join("large");
+    fs::write(&large, noise(30_000_000)).unwrap();
+    // Nobody reads this one. The kernel takes some of it all the same, on new versions 32 MB, so
+    // it has to be far larger to be still under way at the end. It is empty and needs no disk.
+    const ENDLESS: usize = 1_000_000_000;
+    let endless = files.join("endless");
+    let file = fs::File::create(&endless).unwrap();
+    file.set_len(ENDLESS as u64).unwrap();
+    let start = |path: &Path| {
+        let asked = host.ask_download(path).json();
         host.connect("GET", asked["url"].as_str().unwrap(), Some(BROWSER), "")
     };
-    let mut open: Vec<_> = (0..5).map(|_| start()).collect();
+    let mut open: Vec<_> = (0..5).map(|_| start(&endless)).collect();
     for stream in &mut open {
         stream.read_exact(&mut [0; 1000]).unwrap();
     }
     // sshd allows ten sessions over a connection. The sixth download waits for its turn,
     // and looking around goes on.
-    let waiting = start();
+    let waiting = start(&large);
     waiting
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
@@ -494,7 +500,7 @@ fn downloads_that_nobody_reads_take_no_more_than_their_places() {
     assert_eq!(host.request("DELETE", &end, Some(BROWSER), b"").status, 200);
     let mut rest = Vec::new();
     let _ = open[0].read_to_end(&mut rest);
-    assert!(rest.len() < 30_000_000 - 1000, "{} bytes", rest.len());
+    assert!(rest.len() < ENDLESS - 1000, "{} bytes", rest.len());
     drop(open);
     wait_until("the end of ssh", || host.side_commands() == 0);
 }
