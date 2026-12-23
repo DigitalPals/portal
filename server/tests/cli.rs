@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn portal() -> &'static str {
     env!("CARGO_BIN_EXE_portal")
@@ -59,6 +59,47 @@ fn prune_dry_run_returns_report() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["api_version"], 1);
     assert_eq!(json["dry_run"], true);
+}
+
+/// Not every `script` notices that its terminal is gone. This one never does.
+#[test]
+fn what_records_a_session_ends_with_its_recorder() {
+    let dir = std::path::PathBuf::from("/tmp").join(format!("portal-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let [text, script, number] = ["text", "script", "script.pid"].map(|name| dir.join(name));
+    let deaf = "#!/bin/sh\ntrap '' HUP\necho $$ > \"$0.pid\"\nexec sleep 60\n";
+    std::fs::write(&text, deaf).unwrap();
+    // A program that this process wrote itself can still be open in another one when it starts.
+    let installed = Command::new("install").args([&text, &script]).status();
+    assert!(installed.expect("run install").success());
+    let path = std::env::var("PATH").unwrap();
+    let mut recorder = Command::new(portal())
+        .args(["record", "--max-log-bytes", "0", "--command", "true"])
+        .arg("--log-path")
+        .arg(dir.join("log"))
+        .env("PATH", format!("{}:{path}", dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run portal record");
+    let wait_until = |what: &str, happens: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !happens() {
+            assert!(start.elapsed().as_secs() < 20, "no {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let written = || std::fs::read_to_string(&number).unwrap_or_default();
+    wait_until("recording", &|| written().ends_with('\n'));
+    let command = format!("/proc/{}/cmdline", written().trim());
+    // One that has ended has no command line, also when nobody has asked how it ended.
+    let runs = || std::fs::read(&command).is_ok_and(|line| !line.is_empty());
+    assert!(runs());
+    recorder.kill().unwrap();
+    recorder.wait().unwrap();
+    wait_until("end of the recording", &|| !runs());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

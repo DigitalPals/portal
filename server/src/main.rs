@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -890,6 +890,8 @@ fn record_with(
     max_log_bytes: u64,
     target_command: &str,
 ) -> Result<()> {
+    let recorder = std::process::id();
+    unsafe { script.pre_exec(move || end_with(recorder)) };
     let mut child = script
         .arg("-q")
         .arg("-f")
@@ -920,6 +922,22 @@ fn record_with(
         Some(code) => std::process::exit(code),
         None => std::process::exit(128 + status.signal().unwrap_or(1)),
     }
+}
+
+/// Whoever ends a session takes its terminal away, and with that this process. `script` may stay:
+/// up to util-linux 2.39 it does not notice, and waits for its program. Then the connection to
+/// the host would stay too. So the kernel tells it to stop, and it passes that on.
+///
+/// Runs in the new process before `script` does, so it can do nothing but system calls.
+fn end_with(parent: u32) -> io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Too late for a parent that is gone already.
+    if parent_id() != parent {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
 }
 
 fn configured_max_log_bytes() -> u64 {

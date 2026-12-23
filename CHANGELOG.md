@@ -47,6 +47,8 @@ Versions before 0.7.0 are of Portal Hub, as the server was called then.
 - A host that crashed or left the network is noticed after about two minutes. Before,
   its terminal could look connected for two hours. A session that ended says why, and one
   that ends while nobody has it open shows as ended at once.
+- Ending a session always ends what runs in it. On a server with Debian 12 or Ubuntu 22.04
+  or 24.04, installed by hand, the connection and its program could go on unseen.
 - Opening a host with a running session offers to continue it.
 - The icon of a host and when you last connected are the same in every browser.
 - A link to `localhost` in a terminal opens on the host, not on your own computer.
