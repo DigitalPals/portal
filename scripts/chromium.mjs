@@ -26,6 +26,10 @@ export async function openChromium(...flags) {
     await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     let nextId = 1;
     const pending = new Map();
+    /** Who waits for an event. */
+    const waiting = new Map();
+    /** The first answer of `pick` to such an event that is something. */
+    const once = (method, pick) => new Promise((resolve) => waiting.set(method, (params) => { const found = pick(params); if (found) { waiting.delete(method); resolve(found); } }));
     /** What a user would find in the console: exceptions, errors, blocked by the CSP. */
     const problems = [];
     /** Counts how often a passkey was used. */
@@ -35,6 +39,7 @@ export async function openChromium(...flags) {
       const call = pending.get(message.id);
       pending.delete(message.id);
       if (call) message.error ? call.reject(new Error(JSON.stringify(message.error))) : call.resolve(message.result);
+      else if (waiting.has(message.method)) waiting.get(message.method)(message.params);
       else if (message.method === "WebAuthn.credentialAsserted") passkeys.used++;
       else if (message.method === "Runtime.exceptionThrown") problems.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
       else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") problems.push(message.params.args.map((arg) => arg.value ?? arg.description).join(" "));
@@ -86,7 +91,7 @@ export async function openChromium(...flags) {
       await page("Network.clearBrowserCookies");
       return { cookie: cookies.map(({ name, value }) => `${name}=${value}`).join("; "), "x-portal-key": key, origin };
     };
-    return { page, evaluate, waitFor, navigate, addAuthenticator, anotherDevice, passkeys, problems, close };
+    return { send, once, page, evaluate, waitFor, navigate, addAuthenticator, anotherDevice, passkeys, problems, close };
   } catch (error) {
     await close();
     throw error;

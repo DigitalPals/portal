@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js";
-import type { Host, VaultKey } from "../api/types";
+import type { Host, VaultKey, VaultPassword } from "../api/types";
 import { defaultKeyId, setDefaultKey } from "../data/connect";
 import { refresh, sync } from "../data/sync";
 import { focusBeside } from "../lib/arrows";
@@ -8,16 +8,20 @@ import { errorText } from "../lib/util";
 import { report } from "../shell/actions";
 import { openOverlay } from "../shell/overlays";
 import { Button, createMenu, Dialog, EmptyState, Icon, IconButton, PageHeader, RenameInput, toast, type MenuItem } from "../ui";
-import { findClosedKeys, isClosed } from "../vault/closed";
+import { findClosed, isClosed } from "../vault/closed";
 import { vaultKeys } from "../vault/entries";
-import { deleteVaultKey, hostsUsingKey, renameVaultKey, startNewVault } from "../vault/manage";
-import { checkVault, passkeyCannotOpen, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
+import { deleteVaultKey, FIRST_600, hostsUsingKey, KEEP_SAFE, renameVaultKey, saveKeyFile, startNewVault } from "../vault/manage";
+import { hostsUsingPassword, proofOf, vaultPasswords } from "../vault/passwords";
+import { checkVault, passkeyCannotOpen, privateKey, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
+import { goToSetting } from "./settings/jump";
+import { names } from "./vault/parts";
+import { Passwords } from "./vault/Passwords";
 import "../styles/overlays.css";
 import "../styles/vault.css";
 
-const names = (hosts: Host[], most = 6) => hosts.slice(0, most).map((host) => host.name).join(", ") + (hosts.length > most ? ` and ${hosts.length - most} more` : "");
 const copy = (text: string, what: string) => report(navigator.clipboard.writeText(text).then(() => toast(`Copied the ${what}`, { kind: "ok" })));
 const add = () => openOverlay({ kind: "vault-key" });
+const addPassword = () => openOverlay({ kind: "vault-password" });
 /** What had the focus can go away with its row. The first of these that is there takes over. */
 const refocus = (...selectors: string[]) => setTimeout(() => {
   if (document.activeElement !== document.body) return;
@@ -29,42 +33,46 @@ const refocus = (...selectors: string[]) => setTimeout(() => {
 
 export default function Vault(): JSX.Element {
   const keys = createMemo(() => vaultKeys().toSorted(byName));
+  const passwords = createMemo(() => vaultPasswords().toSorted(byName));
+  const filled = () => keys().length > 0 || passwords().length > 0;
 
   const [restarting, setRestarting] = createSignal(false);
 
   checkVault().catch(() => {});
-  // Which keys the passkey does not open. It is only a hint, so a failure waits for the next visit.
-  createEffect(() => { if (vaultAccess() === "unlocked" && sync.services.vault.revision) findClosedKeys().catch(() => {}); });
+  // What the passkey does not open. It is only a hint, so a failure waits for the next visit.
+  createEffect(() => { if (vaultAccess() === "unlocked" && sync.services.vault.revision) findClosed([...vaultKeys(), ...vaultPasswords().map(proofOf)]).catch(() => {}); });
 
   return (
     <div class="page">
       <div class="page-inner narrow">
-        <PageHeader title="Vault"><Show when={sync.ready && keys().length > 0}><Button variant="primary" icon="plus" onClick={add}>Add key</Button></Show></PageHeader>
+        <PageHeader title="Vault"><Show when={sync.ready && filled()}><Button icon="plus" onClick={addPassword}>Add password</Button><Button variant="primary" icon="plus" onClick={add}>Add key</Button></Show></PageHeader>
         <Show when={sync.ready && vaultAccess() !== "loading"} fallback={
           <Show when={sync.error && !sync.ready} fallback={<div class="loading" aria-busy="true"><div class="section"><div class="section-title">Keys</div><div class="skeleton vault-rows-skeleton" /></div></div>}>
             <EmptyState icon="alert" title="Can't load your vault" actions={<Button icon="refresh" onClick={() => void refresh()}>Try again</Button>}>{sync.error}</EmptyState>
           </Show>
         }>
           <Locked onRestart={() => setRestarting(true)} />
-          <Show when={keys().length > 0} fallback={
-            <EmptyState icon="key" title="No keys yet" actions={<Button variant="primary" icon="plus" onClick={add}>Add key</Button>}>
-              Add an SSH key, and your hosts can sign in with it from every browser. Your passkey opens it. Portal only stores it, encrypted.
+          <Show when={!filled()}>
+            <EmptyState icon="key" title="No keys yet" actions={<><Button icon="plus" onClick={addPassword}>Add password</Button><Button variant="primary" icon="plus" onClick={add}>Add key</Button></>}>
+              Make an SSH key or add one. You sign in to your hosts with it, from every browser. Passwords for hosts and for sudo fit in here too. Your passkey opens them. Portal only stores them, encrypted.
             </EmptyState>
-          }>
+          </Show>
+          <Show when={keys().length > 0}>
             <section class="section">
               <h2 class="section-title">Keys<span class="muted">{keys().length}</span></h2>
               <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
-              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added before a passkey reset. Choose their key file once.</p></Show>
+              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open every key yet: some were added before a passkey reset. Choose the key file of each of them once.</p></Show>
               <p class="vault-note">{vaultAccess() === "locked" ? "" : keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} Portal can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
-              <Show when={unreadyPasskeys() > 0}>
-                <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. Sign in with it once, and choose Unlock here with the passkey you use now.</span></p>
-              </Show>
             </section>
           </Show>
-          <Show when={vaultAccess() === "unlocked" && keys().length > 0}>
+          <Show when={passwords().length > 0}><Passwords entries={passwords()} /></Show>
+          <Show when={filled() && unreadyPasskeys() > 0}>
+            <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on {unreadyPasskeys() === 1 ? "it as a spare" : "them as spares"}. <button type="button" class="link" onClick={() => goToSetting("passkeys")}>Let {unreadyPasskeys() === 1 ? "it" : "them"} open the vault</button> in Settings.</span></p>
+          </Show>
+          <Show when={vaultAccess() === "unlocked" && filled()}>
             <p class="vault-note vault-restart"><button type="button" class="link" onClick={() => setRestarting(true)}>Remove this vault and start a new one</button></p>
           </Show>
-          <Show when={restarting()}><Restart keys={keys()} onClose={() => setRestarting(false)} /></Show>
+          <Show when={restarting()}><Restart keys={keys()} passwords={passwords()} onClose={() => setRestarting(false)} /></Show>
         </Show>
       </div>
     </div>
@@ -115,8 +123,18 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
     setNewName(undefined);
   };
   const reopen = () => openOverlay({ kind: "vault-key", reopen: props.key });
+  const saveCopy = () => {
+    const { id, name } = props.key;
+    openOverlay({
+      kind: "ask", title: `Save a copy of ${name}?`, text: KEEP_SAFE, no: "Cancel", yes: "Save key file", icon: "download", safe: true,
+      run: async () => { saveKeyFile(name, await privateKey(id)); toast(FIRST_600); },
+    });
+  };
   const items = (): MenuItem[] => [
     ...(isClosed(props.key) ? [{ label: "Choose key file", icon: "folder" as const, onSelect: reopen }] : []),
+    { label: "Put on a host…", icon: "server", disabled: !props.key.public_key || isClosed(props.key), onSelect: () => openOverlay({ kind: "palette", scope: { ask: "put", key: props.key } }) },
+    { label: "Save a copy of the key file", icon: "download", disabled: isClosed(props.key), onSelect: saveCopy },
+    "separator",
     { label: "Copy public key", icon: "copy", disabled: !props.key.public_key, onSelect: () => copy(props.key.public_key!, "public key") },
     { label: "Copy fingerprint", icon: "passkey", disabled: !props.key.fingerprint, onSelect: () => copy(props.key.fingerprint!, "fingerprint") },
     { label: "Use as default here", icon: "key", disabled: isDefault(), onSelect: () => { setDefaultKey(props.key.id); toast(`${props.key.name} is the default key in this browser`, { kind: "ok" }); } },
@@ -129,7 +147,7 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
       <span class="vault-icon"><Icon name="key" size={16} /></span>
       <div class="lines">
         <Show when={mode() === "rename"} fallback={
-          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show><Show when={isClosed(props.key)}><span class="badge" data-tone="warn" title="Your passkey can't open this key yet. Choose its key file once.">Locked</span></Show></span>
+          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show><Show when={isClosed(props.key)}><span class="badge" data-tone="warn" title="Your passkey can't open this key yet. Choose its key file once.">Needs its key file</span></Show></span>
         }>
           <RenameInput label="Key name" value={props.key.name} maxLength={120} onSave={rename} onCancel={() => { setMode(undefined); more.focus({ preventScroll: true }); }} />
         </Show>
@@ -167,10 +185,11 @@ function DeleteKey(props: { key: VaultKey; hosts: Host[]; onDelete: () => () => 
   );
 }
 
-function Restart(props: { keys: VaultKey[]; onClose: () => void }): JSX.Element {
+function Restart(props: { keys: VaultKey[]; passwords: VaultPassword[]; onClose: () => void }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
-  const hosts = createMemo(() => props.keys.flatMap((key) => hostsUsingKey(key.id)));
-  const what = () => (props.keys.length ? plural(props.keys.length, "key") : "");
+  const hosts = createMemo(() => [...props.keys.flatMap((key) => hostsUsingKey(key.id)), ...props.passwords.flatMap((entry) => hostsUsingPassword(entry.id))]);
+  const what = () => [props.keys.length && plural(props.keys.length, "key"), props.passwords.length && plural(props.passwords.length, "password")].filter(Boolean).join(" and ");
+  const all = () => [...props.keys, ...props.passwords].map((entry) => entry.name);
   const restart = async () => {
     setBusy(true);
     try {
@@ -189,8 +208,8 @@ function Restart(props: { keys: VaultKey[]; onClose: () => void }): JSX.Element 
       <Button variant="danger" icon="trash" busy={busy()} onClick={restart}>{what() ? "Remove and start new" : "Start new"}</Button>
     </>}>
       <Show when={what()} fallback={<p class="muted">Your vault is empty. A new one gets a new secret, which your passkey opens.</p>}>
-        <p class="callout" data-tone="warn"><Icon name="alert" /><span>This removes {what()} on all your devices<Show when={props.keys.length}>: <strong>{props.keys.slice(0, 6).map((key) => key.name).join(", ")}{props.keys.length > 6 ? ` and ${props.keys.length - 6} more` : ""}</strong></Show>. You can't undo this, so make sure that you have the key files.</span></p>
-        <p class="muted">Your hosts, snippets and sessions stay.<Show when={hosts().length}> {plural(hosts().length, "host needs", "hosts need")} a key again: {names(hosts())}.</Show></p>
+        <p class="callout" data-tone="warn"><Icon name="alert" /><span>This removes {what()} on all your devices: <strong>{all().slice(0, 6).join(", ")}{all().length > 6 ? ` and ${all().length - 6} more` : ""}</strong>. You can't undo this, so make sure that you have {[props.keys.length && "the key files", props.passwords.length && "the passwords"].filter(Boolean).join(" and ")} somewhere else.</span></p>
+        <p class="muted">Your hosts, snippets and sessions stay.<Show when={hosts().length}> {plural(hosts().length, "host needs", "hosts need")} a key or a password again: {names(hosts())}.</Show></p>
       </Show>
       <Show when={passkeyCannotOpen()}><p class="callout" data-tone="warn"><Icon name="passkey" /><span>Your passkey can't open the new vault either. You also need a new passkey.</span></p></Show>
     </Dialog>

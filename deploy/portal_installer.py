@@ -11,6 +11,7 @@ account secrets and installs no service of its own on the server.
 import argparse
 import contextlib
 import copy
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -44,7 +45,15 @@ MIN_VERSION = "0.7.0"
 OWNER_SETUP_MODES = {"setup", "add", "reset"}
 # Verified release AND Docker Hub multiarch manifest, 2026-11-06. See README.
 TAILSCALE_IMAGE = "tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c"
+# An installation can still have the one of an older installer.
+TAILSCALE = re.compile(r"tailscale/tailscale:v(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}\Z")
 SERVER_USER = "10001:10001"
+# Sockets and keys, shared by Portal and the container that keeps the terminals. In memory: Docker mounts it
+# when the first of the two starts, and it is gone when the last one stops. Compose doesn't change a volume that
+# is there, so other options need a way to replace it.
+RUN_DIR = "/run/portal"
+RUN_VOLUME = {"driver": "local", "driver_opts": {"type": "tmpfs", "device": "tmpfs",
+                                                 "o": "uid=10001,gid=10001,mode=0700,size=64m,nosuid,nodev,noexec"}}
 MANAGER = "portal-installer-v1"
 LABEL = "io.portal."
 OUTPUT_LIMIT = 65536
@@ -525,6 +534,25 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 
+@contextlib.contextmanager
+def opened(path, flags=0, folder=None):
+    """A descriptor for reading, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=folder)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class Opened:
+    """As much of a file object as tarfile wants for the details of something that is open already."""
+    def __init__(self, fd, name):
+        self.fd, self.name = fd, name
+
+    def fileno(self):
+        return self.fd
+
+
 def fsync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -533,9 +561,18 @@ def fsync_directory(path):
         os.close(fd)
 
 
+def own_keeper(record):
+    """The container that keeps the terminals, from the same image as Portal. Older images have no `portal keep`:
+    there the terminals run in Portal's own container and end with it."""
+    if not record.get("keeper_protocols"):
+        return None
+    return {"image_id": record["image_id"], "version": record["version"], "protocols": record["keeper_protocols"]}
+
+
 def compose_spec(record, directory):
     """JSON is a YAML subset, so the installer needs no other files."""
     directory = str(directory)
+    keeper = record.get("keeper")
     labels = {LABEL + "manager": MANAGER, LABEL + "deployment": record["deployment_id"], LABEL + "owner": record["owner_token"]}
     logging = {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
     common = {"init": True, "restart": "unless-stopped", "labels": labels,
@@ -559,19 +596,38 @@ def compose_spec(record, directory):
         del tail["cap_add"], tail["devices"]
         tail["environment"]["TS_USERSPACE"] = "true"
         tail["environment"]["TS_SOCKS5_SERVER"] = USERSPACE_SOCKS
+    data = {"type": "bind", "source": directory + "/data", "target": "/var/lib/portal", "bind": {"create_host_path": False}}
     server = {**copy.deepcopy(common), "image": record["image_id"], "pull_policy": "never",
            "user": SERVER_USER, "read_only": True, "network_mode": "service:tailscale",
            "depends_on": {"tailscale": {"condition": "service_started", "restart": True}},
            "command": ["web", "--bind", "127.0.0.1:8080"],
-           "environment": {"PORTAL_STATE_DIR": "/var/lib/portal", "PORTAL_RUN_DIR": "/run/portal",
+           "environment": {"PORTAL_STATE_DIR": "/var/lib/portal", "PORTAL_RUN_DIR": RUN_DIR,
                            "PORTAL_REQUIRE_BOOTSTRAP": "true", "PORTAL_NETWORK_MODE": "sidecar",
                            "PORTAL_PUBLIC_URL": record.get("public_url") or "http://127.0.0.1:8080",
                            "PORTAL_MAX_LOG_BYTES": "16777216", "PORTAL_LOGGING_MODE": "full", "HOME": "/var/lib/portal"},
-           "volumes": [{"type": "bind", "source": directory + "/data", "target": "/var/lib/portal", "bind": {"create_host_path": False}}],
-           "tmpfs": ["/run/portal:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=64m", "/tmp:rw,nosuid,nodev,mode=1777,size=64m"],
+           "volumes": [data],
+           "tmpfs": [RUN_DIR + ":rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=64m", "/tmp:rw,nosuid,nodev,mode=1777,size=64m"],
            "healthcheck": {"test": ["CMD", "curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "5", "http://127.0.0.1:8080/api/info"], "interval": "15s", "timeout": "8s", "start_period": "30s", "retries": 4},
            "stop_grace_period": "30s"}
-    return {"name": record["project"], "services": {"tailscale": tail, "portal": server}, "networks": {"default": {"labels": labels}}}
+    spec = {"name": record["project"], "services": {"tailscale": tail, "portal": server}, "networks": {"default": {"labels": labels}}}
+    if keeper:
+        # Terminals run in a container of their own, so that Portal can be replaced without ending them.
+        run = {"type": "volume", "source": "run", "target": RUN_DIR, "volume": {"nocopy": True}}
+        sessions = {**copy.deepcopy(server), "image": keeper["image_id"], "command": ["keep"],
+                    "environment": {key: server["environment"][key] for key in ("PORTAL_STATE_DIR", "PORTAL_RUN_DIR", "HOME")},
+                    "healthcheck": {**server["healthcheck"], "test": ["CMD", "portal", "keep", "--check"]}}
+        server["environment"]["PORTAL_KEEPER"] = "required"
+        server["depends_on"]["sessions"] = {"condition": "service_started"}
+        # Portal without its keeper can't open a terminal, so it is not healthy either.
+        server["healthcheck"]["test"] = ["CMD-SHELL", "curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:8080/api/info | grep -q '\"terminals\":true'"]
+        for service in (sessions, server):
+            service["volumes"], service["tmpfs"] = [data, run], service["tmpfs"][1:]
+        spec["services"]["sessions"] = sessions
+        spec["volumes"] = {"run": {**copy.deepcopy(RUN_VOLUME), "labels": labels}}
+        for service in spec["services"].values():
+            # Tells an update whether a container that runs is still what it should be.
+            service["labels"] = {**labels, LABEL + "settings": hashlib.sha256(json.dumps(service, sort_keys=True).encode()).hexdigest()}
+    return spec
 
 
 def private_serve_config(name):
@@ -587,6 +643,7 @@ class Manager:
         self.runner = runner or Runner()
         self.record = None
         self.containers = {}
+        self.run_volume = None
 
     def run(self, args, **kwargs):
         return self.runner.run(args, **kwargs)
@@ -606,8 +663,11 @@ class Manager:
                 or record.get("project") != "portal-" + self.id or not re.fullmatch(r"[0-9a-f]{64}", record.get("owner_token", ""))):
             fail("ownership_mismatch", "Deployment ownership record does not match")
         validate_image(record["image"])
-        if not DIGEST.fullmatch(record.get("image_id", "")) or record.get("tailscale_image") != TAILSCALE_IMAGE:
+        if not DIGEST.fullmatch(record.get("image_id", "")) or not TAILSCALE.fullmatch(record.get("tailscale_image", "")):
             fail("invalid_record", "Deployment image identity is invalid")
+        keeper = record.get("keeper")
+        if keeper is not None and not (DIGEST.fullmatch(keeper.get("image_id", "")) and SEMVER.fullmatch(keeper.get("version", "")) and keeper.get("protocols")):
+            fail("invalid_record", "The recorded container for terminals is invalid")
         if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", record.get("hostname", "")):
             fail("invalid_record", "Invalid recorded hostname")
         if record.get("tailscale_mode", "kernel") not in {"kernel", "userspace"}:
@@ -691,9 +751,18 @@ class Manager:
                     fail("ownership_mismatch", "Foreign resource uses this deployment's Compose project")
                 if kind == "container":
                     service = actual.get("com.docker.compose.service")
-                    if service not in {"portal", "tailscale"} or service in containers:
+                    if service not in {"portal", "tailscale", "sessions"} or service in containers:
                         fail("ownership_mismatch", "Unexpected deployment service")
                     containers[service] = value
+        # By its name: Compose would use a volume that somebody else made under it, and also remove it.
+        self.run_volume = None
+        result = self.run(["docker", "volume", "inspect", project + "_run"], check=False)
+        for value in parse_json(result, list) or []:
+            if any((value.get("Labels") or {}).get(k) != v for k, v in labels.items()):
+                fail("ownership_mismatch", "Foreign volume uses the name of this deployment's volume")
+            if value.get("Driver") != "local" or (value.get("Options") or {}).get("type") != "tmpfs":
+                fail("ownership_mismatch", "The volume for keys and sockets is not in memory")
+            self.run_volume = value["Name"]
         self.containers = containers
         return containers
 
@@ -701,7 +770,7 @@ class Manager:
         value = self.containers.get(service)
         if not value or not value.get("State", {}).get("Running"):
             return Result(125)
-        user = SERVER_USER if service == "portal" else "0:0"
+        user = "0:0" if service == "tailscale" else SERVER_USER
         argv = ["docker", "exec", "--user", user]
         if stdin is not None:
             argv.append("-i")
@@ -841,7 +910,9 @@ class Manager:
         if image.get("Os") != "linux" or image.get("Architecture") != host_arch:
             fail("incompatible_image", "Portal image does not match this Linux host's architecture")
         digests = image.get("RepoDigests") or []
-        return {"image": selected, "image_id": image["Id"], "image_digest": next((x for x in digests if isinstance(x, str) and re.fullmatch(r"[a-z0-9./_:-]+@sha256:[0-9a-f]{64}", x)), None),
+        protocols = labels.get(LABEL + "keeper-protocols", "")
+        return {"keeper_protocols": [int(x) for x in protocols.split()] if re.fullmatch(r"[1-9]\d{0,3}( [1-9]\d{0,3})*", protocols) else None,
+                "image": selected, "image_id": image["Id"], "image_digest": next((x for x in digests if isinstance(x, str) and re.fullmatch(r"[a-z0-9./_:-]+@sha256:[0-9a-f]{64}", x)), None),
                 "version": version, "image_source": "archive" if archive else "registry_or_local"}
 
     def load_archive(self, name, selected):
@@ -957,28 +1028,43 @@ class Manager:
         else:
             ensure_path(serve)
 
-    def start(self, recreate=False):
-        if "portal" in self.running_services():
-            # Compose may replace a container for ANY configuration-hash change,
-            # including one left between record save and a cancelled up call.
-            # Idempotent install skips up entirely when its stack matches.
-            self.maintenance_guard()
-            if not self.namespace_consistent() or recreate or set(self.running_services()) != {"portal", "tailscale"}:
-                recreate = True
+    def start(self, recreate=False, everything=False):
+        """Bring up what the record says. While the container with the terminals and Tailscale are as they should be, only
+        Portal itself is replaced, and the terminals stay open."""
+        keep = not everything and self.terminals_can_stay()
+        if not keep:
+            if {"portal", "sessions"} & set(self.running_services()):
+                # Compose may replace a container for ANY configuration-hash change,
+                # including one left between record save and a cancelled up call.
+                # Idempotent install skips up entirely when its stack matches.
+                self.maintenance_guard()
+                recreate = recreate or everything or not self.namespace_consistent()
+            # Everything starts anew, so nothing has to stay behind on an older version.
+            self.record["keeper"] = own_keeper(self.record)
+            self.save()
         self.write_config()
         self.compose("config", "--quiet")
-        if recreate or "portal" not in self.running_services():
+        if keep or recreate or "portal" not in self.running_services():
             # A persisted Serve config must never race owner verification after
             # a replacement, failed bootstrap, or a restored/empty data volume.
             atomic_json(self.directory / "serve" / "serve.json", {})
-        if recreate:
-            # The server shares the sidecar's network namespace. Always stop both and
-            # replace both; --no-deps or replacing only tailscale is unsafe.
-            self.compose("stop", "--timeout", "30", "portal", "tailscale", timeout=90)
-        args = ["up", "--detach", "--no-build", "--pull", "never"]
-        if recreate:
-            args.append("--force-recreate")
-        self.compose(*args, timeout=120)
+        if keep:
+            # Compose leaves the other two alone, also when it would make them differently now.
+            what = ["--no-deps", "--force-recreate", "portal"]
+        else:
+            if recreate:
+                # The others share the sidecar's network namespace. Always stop and
+                # replace all of them; replacing only tailscale is unsafe.
+                self.stop(*self.containers)
+            what = ["--remove-orphans", *(["--force-recreate"] if recreate else [])]
+        self.compose("up", "--detach", "--no-build", "--pull", "never", *what, timeout=120)
+        self.ownership()
+
+    def stop(self, *services):
+        """Stop containers of ours. Not through Compose: after an interrupted update its file can name others."""
+        stopping = [self.containers[name]["Id"] for name in services if name in self.containers]
+        if stopping:
+            self.run(["docker", "stop", "-t", "30", *stopping], timeout=90)
         self.ownership()
 
     def ensure_images(self):
@@ -993,32 +1079,66 @@ class Manager:
                 candidate = self.image_info(selected, archive)
                 if candidate["image_id"] != self.record["image_id"]:
                     fail("image_identity_changed", "Recorded image content is unavailable; use update to change its selection")
-        tail = self.run(["docker", "image", "inspect", self.record["tailscale_image"]], check=False)
-        if tail.returncode:
-            self.run(["docker", "pull", self.record["tailscale_image"]], timeout=900)
+        self.ensure_tailscale(self.record["tailscale_image"])
+
+    def ensure_tailscale(self, image):
+        if self.run(["docker", "image", "inspect", image], check=False).returncode:
+            self.run(["docker", "pull", image], timeout=900)
+
+    def services(self):
+        """What has to run. An installation of before `portal keep` has two containers until its next update."""
+        return {"tailscale", "sessions", "portal"} if self.record.get("keeper") else {"tailscale", "portal"}
 
     def running_services(self):
         return [key for key, value in self.containers.items() if value.get("State", {}).get("Running")]
 
     def namespace_consistent(self):
-        if set(self.running_services()) != {"portal", "tailscale"}:
-            return False
-        values = [self.exec_service(name, "readlink", "/proc/self/ns/net", check=False) for name in ("portal", "tailscale")]
+        return set(self.running_services()) == self.services() and self.one_network(self.services())
+
+    def one_network(self, services):
+        values = [self.exec_service(name, "readlink", "/proc/self/ns/net", check=False) for name in sorted(services)]
         return bool(all(value.returncode == 0 and re.fullmatch(r"net:\[[0-9]+\]\s*", value.stdout) for value in values)
-                    and values[0].stdout.strip() == values[1].stdout.strip())
+                    and len({value.stdout.strip() for value in values}) == 1)
 
     def configuration_current(self):
         server = self.containers.get("portal", {})
         config = server.get("Config", {})
         environment = dict(value.split("=", 1) for value in config.get("Env", []) if "=" in value)
         expected = compose_spec(self.record, self.directory)["services"]["portal"]["environment"]
+        keeper = self.record.get("keeper")
         return bool(server.get("Image") == self.record["image_id"]
+                    and (not keeper or self.containers.get("sessions", {}).get("Image") == keeper["image_id"])
                     and all(environment.get(key) == value for key, value in expected.items()))
 
+    def terminals_can_stay(self):
+        """Their container and Tailscale run as the record says, so Portal can be stopped or replaced next to them."""
+        keeper, beside = self.record.get("keeper"), {"tailscale", "sessions"}
+        return bool(keeper and beside <= set(self.running_services())
+                    and self.containers["sessions"].get("Image") == keeper["image_id"]
+                    and self.containers["tailscale"].get("Config", {}).get("Image") == self.record["tailscale_image"]
+                    and self.one_network(beside))
+
+    def terminals_fit(self, target):
+        """Whether they can also stay next to another version of Portal: it has to know how to talk to the `portal keep`
+        that runs, and nothing about Tailscale may have to change."""
+        return bool(self.terminals_can_stay() and self.record["keeper"]["protocols"][-1] in (target.get("keeper_protocols") or [])
+                    and not self.differs(target, "tailscale"))
+
+    def differs(self, target, *services):
+        """Whether one of these containers is not what `target` would make: another image or other settings."""
+        wanted = compose_spec({**target, "keeper": own_keeper(target)}, self.directory)["services"]
+        for name in services:
+            labels = self.containers.get(name, {}).get("Config", {}).get("Labels") or {}
+            if labels.get(LABEL + "settings") != wanted.get(name, {}).get("labels", {}).get(LABEL + "settings"):
+                return True
+        return False
+
     def active_sessions(self):
-        if "portal" not in self.running_services():
+        # Asked where the terminals are, so that it doesn't matter how Portal itself is doing.
+        service = "sessions" if self.record.get("keeper") else "portal"
+        if service not in self.running_services():
             return 0
-        value = parse_json(self.portal("list", "--active", "--format", "v1", check=False))
+        value = parse_json(self.exec_service(service, "portal", "list", "--active", "--format", "v1", check=False))
         if not value or not isinstance(value.get("sessions"), list):
             return None
         if any(not isinstance(item, dict) or item.get("active") is not True for item in value["sessions"]):
@@ -1036,7 +1156,7 @@ class Manager:
         while True:
             result = parse_json(self.portal("bootstrap-status", "--json", check=False))
             api = self.local_api()
-            if result is not None and type(result.get("owner_exists")) is bool and api:
+            if result is not None and type(result.get("owner_exists")) is bool and api and self.opens_terminals(api):
                 version = parse_json(self.portal("version", "--json", check=False))
                 if not version or version.get("version") != self.record["version"] or version.get("metadata_schema_version") != 2:
                     fail("incompatible_image", "Runtime version or metadata schema does not match the managed image contract")
@@ -1050,8 +1170,27 @@ class Manager:
                 atomic_json(self.directory / "serve" / "serve.json", config)
                 return result
             if time.monotonic() >= deadline:
-                fail("server_not_ready", "Portal's bootstrap CLI or local HTTP API is not ready; inspect doctor/logs")
+                fail("server_not_ready", "Portal can't reach the container that keeps the terminals; inspect doctor/logs" if api
+                     else "Portal's bootstrap CLI or local HTTP API is not ready; inspect doctor/logs")
             time.sleep(1)
+
+    def opens_terminals(self, api):
+        """Portal says whether it gets along with the `portal keep` that runs."""
+        return not self.record.get("keeper") or (api.get("capabilities") or {}).get("terminals") is True
+
+    def close_https(self, seconds=30):
+        """While a new version is on trial, nobody may save anything that the way back would lose. Tailscale goes on
+        running then, and follows the file with a delay. So look whether it has closed."""
+        deadline = time.monotonic() + seconds
+        atomic_json(self.directory / "serve" / "serve.json", {})
+        while True:
+            result = self.tailscale("serve", "status", "--json", check=False)
+            with contextlib.suppress(ValueError):
+                if result.returncode == 0 and not (json.loads(result.stdout) or {}).get("TCP"):
+                    return
+            if time.monotonic() >= deadline:
+                fail("https_not_closed", "Tailscale does not close Portal's address for the update, so nothing was changed. Try again when no terminal is open")
+            time.sleep(0.5)
 
     def local_api(self):
         value = parse_json(self.exec_service("portal", "curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "5", "http://127.0.0.1:8080/api/info", check=False, timeout=8))
@@ -1128,6 +1267,9 @@ class Manager:
                 "tailscale_mode": self.record.get("tailscale_mode", "kernel"),
                 "tailscale_version": network.get("Version"), "running_services": self.running_services(),
                 "recovery_required": bool(self.record.get("operation")), "last_error": self.record.get("last_error")}
+        keeper = self.record.get("keeper") or {}
+        data["sessions_version"] = keeper.get("version")
+        data["sessions_behind"] = bool(keeper and keeper["image_id"] != self.record["image_id"])
         local = self.local_api()
         data["application_ready"] = bool(local)
         data["network_namespace_consistent"] = self.namespace_consistent()
@@ -1147,6 +1289,8 @@ class Manager:
             phase, message = "awaiting_https", "Enable tailnet HTTPS and configure private Serve"
         elif not data["https_ready"] or not local or not data["network_namespace_consistent"] or not data["configuration_current"]:
             phase, message = "awaiting_https", "Private HTTPS endpoint is not ready; configure HTTPS or inspect doctor"
+        elif not self.opens_terminals(local):
+            phase, message = "awaiting_https", "Portal can't open terminals; inspect doctor"
         elif self.record.get("operation"):
             phase, message = "awaiting_https", "An interrupted maintenance operation needs recovery; retry the operation"
         elif owner_ready is not True:
@@ -1170,16 +1314,19 @@ class Manager:
             if phase not in {"candidate", "rollback_restoring", "rollback_committed", "update_committed"}:
                 fail("invalid_record", "Unknown update recovery phase")
             if phase not in {"rollback_committed", "update_committed"}:
-                self.maintenance_guard()
+                # The terminals stayed open next to the new version, and stay open on the way back.
+                keep = bool(operation.get("keep"))
+                stopping = {"portal"} if keep else set(self.containers)
+                if not keep:
+                    self.maintenance_guard()
                 operation["phase"] = "rollback_restoring"
                 self.save()
                 atomic_json(self.directory / "serve" / "serve.json", {})
-                self.compose("stop", "--timeout", "30", "portal", "tailscale", timeout=90)
-                self.ownership()
-                if self.running_services():
+                self.stop(*stopping)
+                if stopping & set(self.running_services()):
                     fail("rollback_failed", "Services must be stopped before restoring application data")
                 if operation.get("snapshot_complete"):
-                    self.restore_snapshot(operation["backup_path"])
+                    self.restore_snapshot(operation["backup_path"], in_place=keep)
                 self.record.update(operation["previous"])
                 # restore_snapshot fsyncs files, directories and the final rename.
                 # Commit this phase BEFORE any service can resume or Serve reopen.
@@ -1195,7 +1342,7 @@ class Manager:
         elif kind == "install":
             self.prepare_dirs()
             self.ensure_images()
-            if set(self.running_services()) != {"portal", "tailscale"} or not self.namespace_consistent() or not self.configuration_current():
+            if not self.namespace_consistent() or not self.configuration_current():
                 self.start()
             self.wait_server()
         elif kind == "uninstall":
@@ -1210,9 +1357,12 @@ class Manager:
         self.save()
 
     def resume_services(self, services):
-        if services:
+        """Start what ran before, without touching what still runs."""
+        self.ownership()
+        missing = [name for name in services if name not in self.running_services()]
+        if missing:
             self.write_config()
-            self.compose("up", "--detach", "--no-build", "--pull", "never", *services, timeout=120)
+            self.compose("up", "--detach", "--no-build", "--pull", "never", "--no-deps", *missing, timeout=120)
             self.ownership()
 
     def do_install(self):
@@ -1232,8 +1382,11 @@ class Manager:
                 self.save()
             self.prepare_dirs()
             self.ensure_images()
-            if set(self.running_services()) != {"portal", "tailscale"} or not self.namespace_consistent() or not self.configuration_current():
+            if not self.namespace_consistent() or not self.configuration_current():
                 self.start()
+            elif self.record.get("keeper") != own_keeper(self.record) and self.active_sessions() == 0:
+                # The last update left this container alone, because terminals were open.
+                self.start(everything=True)
             self.wait_server()
             self.record.pop("operation", None)
             self.save()
@@ -1265,12 +1418,13 @@ class Manager:
             fail("tailscale_not_ready", "Tailscale has not returned an actual MagicDNS FQDN")
         url = "https://" + name
         if self.record.get("public_url") != url or not self.namespace_consistent() or not self.configuration_current():
-            self.maintenance_guard()
+            if not self.terminals_can_stay():
+                self.maintenance_guard()
             if self.record.get("public_url") != url:
                 self.record["public_url"] = url
                 self.record["https_verified"] = False
             self.save()
-            # Changing environment requires replacing the server. Replacing both also
+            # Changing environment requires replacing the server. Replacing all also
             # handles a sidecar replaced outside this invocation consistently.
             self.start(recreate=True)
             self.wait_server()
@@ -1322,27 +1476,49 @@ class Manager:
         return response
 
     def do_update(self):
-        self.maintenance_guard()
+        if not self.terminals_can_stay():
+            self.maintenance_guard()
         selected = self.request.get("image", self.record["image"])
         if "image" not in self.request and "image_archive" not in self.request:
             fail("invalid_request", "update requires image or image_archive")
         image = self.image_info(selected, self.request.get("image_archive"), self.record)
-        if image["image_id"] == self.record["image_id"]:
+        # A newer installer may have updated Tailscale before. Never go back.
+        tailscale = max(self.record["tailscale_image"], TAILSCALE_IMAGE, key=lambda name: tuple(map(int, TAILSCALE.fullmatch(name).groups())))
+        target = {**self.record, **image, "tailscale_image": tailscale}
+        # Pull/load may have taken several minutes, so count again. Without terminals everything is
+        # replaced, because ssh and Tailscale get their security updates that way.
+        keep = self.terminals_fit(target) and self.active_sessions() != 0
+        if not keep:
+            self.maintenance_guard()
+        if image["image_id"] == self.record["image_id"] and (keep or not self.differs(target, "tailscale", "sessions")):
             if not self.namespace_consistent() or not self.configuration_current():
                 self.start(recreate=True)
                 self.wait_server()
             return self.status()
-        self.maintenance_guard()  # Pull/load may have taken several minutes.
-        previous = {key: self.record.get(key) for key in image}
+        changes = image if keep else {**image, "tailscale_image": tailscale}
+        previous = {key: self.record.get(key) for key in [*changes, "keeper"]}
         snapshot = self.backup_path("pre-update")
-        self.record["operation"] = {"kind": "update", "phase": "candidate", "previous": previous, "backup_path": str(snapshot), "snapshot_complete": False}
+        if not keep:
+            self.ensure_tailscale(tailscale)
+        # Written down before anything changes: whatever stops this from here on, the next command puts it right.
+        self.record["operation"] = {"kind": "update", "phase": "candidate", "keep": keep, "previous": previous, "backup_path": str(snapshot), "snapshot_complete": False}
         self.save()
+        if keep:
+            serve = self.directory / "serve" / "serve.json"
+            before = json.loads(serve.read_text())
+            try:
+                self.close_https()
+            except BaseException:
+                # Also after Ctrl+C or a docker that hangs. Nothing else has changed, so there is nothing to put right.
+                atomic_json(serve, before)
+                self.record.pop("operation")
+                self.save()
+                raise
         try:
-            self.compose("stop", "--timeout", "30", "portal", "tailscale", timeout=90)
-            self.ownership()
+            self.stop(*(["portal"] if keep else self.containers))
             self.create_snapshot(snapshot)
             self.record["operation"]["snapshot_complete"] = True
-            self.record.update(image)
+            self.record.update(changes)
             self.save()
             self.start(recreate=True)
             self.wait_server()
@@ -1406,15 +1582,10 @@ class Manager:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 with tarfile.open(fileobj=stream, mode="w:gz") as archive:
-                    def include(info):
-                        if info.issym() or info.islnk():
-                            fail("unsafe_path", "Backups refuse links inside durable data")
-                        # Runtime sockets/device files are never durable state.
-                        if not (info.isfile() or info.isdir()):
-                            return None
-                        return info
-                    for name in ("data", "tailscale-state", "serve", "compose.yaml", "deployment.json"):
-                        archive.add(self.directory / name, arcname=name, recursive=True, filter=include)
+                    with opened(self.directory, os.O_DIRECTORY) as folder:
+                        for name in ("data", "tailscale-state", "serve", "compose.yaml", "deployment.json"):
+                            if not self.pack(archive, name, name, folder):
+                                fail("unsafe_path", "The folder of this installation is incomplete: " + name)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, backup)
@@ -1423,7 +1594,40 @@ class Manager:
             with contextlib.suppress(FileNotFoundError):
                 temporary.unlink()
 
-    def restore_snapshot(self, name):
+    def pack(self, archive, name, path, folder):
+        """Add a file or folder as it is now, by its name in an open folder. False when it is gone.
+
+        Terminals can be open next to this. A log grows or gets shorter while this reads it, and Tailscale replaces files,
+        so the size is what was read. Nor may a link that somebody puts there now lead this anywhere else."""
+        try:
+            with opened(name, os.O_NONBLOCK, folder) as fd:
+                info = archive.gettarinfo(arcname=path, fileobj=Opened(fd, name))
+                if info.islnk():
+                    fail("unsafe_path", "Backups refuse links inside durable data")
+                if info.isdir():
+                    archive.addfile(info)
+                    for child in sorted(os.listdir(fd)):
+                        self.pack(archive, child, path + "/" + child, fd)
+                elif info.isfile():
+                    with tempfile.SpooledTemporaryFile(max_size=32 * 1024**2, dir=self.root) as copied:
+                        while copied.tell() < info.size:
+                            chunk = os.read(fd, min(1024 * 1024, info.size - copied.tell()))
+                            if not chunk:
+                                break
+                            copied.write(chunk)
+                        info.size = copied.tell()
+                        copied.seek(0)
+                        archive.addfile(info, copied)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                fail("unsafe_path", "Backups refuse links inside durable data")
+            if error.errno != errno.ENXIO:  # A socket. Those and device files are never durable state.
+                raise
+        return True
+
+    def restore_snapshot(self, name, in_place=False):
         backup = Path(name)
         if backup.parent != self.directory / "backups" or not re.fullmatch(r"pre-update-[0-9TZ]+-[0-9a-f]{8}\.tar\.gz", backup.name):
             fail("invalid_record", "Rollback backup path does not match the owned deployment")
@@ -1461,24 +1665,56 @@ class Manager:
             current = self.directory / "data"
             if current.exists():
                 ensure_path(current, directory=True, uid=10001)
-                shutil.rmtree(current)
-            os.replace(restored, current)
+            if in_place:
+                self.put_back(restored, current)
+            else:
+                if current.exists():
+                    shutil.rmtree(current)
+                os.replace(restored, current)
             fsync_directory(stage)
             fsync_directory(self.directory)
 
+    def put_back(self, restored, current):
+        """Restore next to open terminals. Their container has this folder mounted and writes to its logs, so the folder
+        itself and the logs that are there stay. Everything else becomes what it was."""
+        logs = current / "logs"
+        keep_logs = logs.is_dir() and not logs.is_symlink()
+        for path in list(current.iterdir()):
+            if path == logs and keep_logs:
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        for path in list(restored.iterdir()):
+            if path.name != "logs" or not keep_logs:
+                os.replace(path, current / path.name)
+                continue
+            # What the new version may have removed. Never through a link that is put there just now.
+            with opened(logs, os.O_DIRECTORY) as folder:
+                there = set(os.listdir(folder))
+                for log in path.iterdir():
+                    if log.name not in there:
+                        os.replace(log, log.name, dst_dir_fd=folder)
+                os.fsync(folder)
+        fsync_directory(current)
+
     def do_backup(self):
-        self.maintenance_guard()
+        # The database must stand still, and only Portal writes to it.
+        keep = self.terminals_can_stay()
+        if not keep:
+            self.maintenance_guard()
         running = self.running_services()
         self.record["operation"] = {"kind": "backup", "running_services": running}
         self.save()
         backup = self.backup_path()
         try:
-            self.compose("stop", "--timeout", "30", "portal", "tailscale", timeout=90)
+            self.stop(*(["portal"] if keep else self.containers))
             self.create_snapshot(backup)
         finally:
             self.resume_services(running)
-        self.record.pop("operation", None)
-        self.save()
+            self.record.pop("operation", None)
+            self.save()
         return self.response("backed_up", "Private consistent backup created; it contains vault and Tailscale identity secrets", {"backup_path": str(backup), "service_interruption": bool(running)})
 
     def do_uninstall(self):
@@ -1488,10 +1724,12 @@ class Manager:
         self.record["operation"] = {"kind": "uninstall"}
         self.save()
         self.write_config()
-        self.compose("down", "--timeout", "30", timeout=120)
+        self.compose("down", "--timeout", "30", "--remove-orphans", timeout=120)
         self.ownership()
         if self.containers:
             fail("cleanup_failed", "Owned containers remain; retry uninstall")
+        if self.run_volume:
+            self.run(["docker", "volume", "rm", self.run_volume])
         if self.request.get("delete_data", False):
             # rmtree does not follow symlinks; refuse any mount point so durable
             # data on an operator's mounted filesystem cannot be crossed.
@@ -1738,6 +1976,7 @@ class Installer:
         for label, key in (("Address", "public_url"), ("Version", "version"), ("Open terminals", "active_sessions")):
             if data.get(key) is not None:
                 self.say(label + ": " + str(data[key]))
+        self.behind(data)
         checks = data["checks"]
         failing = [name.replace("_", " ") for name in ("application", "private_https", "network_namespace", "configuration", "recovery") if not checks[name]["ok"]]
         failing += [check["message"] for check in (checks["runtime"] or {}).get("checks", []) if not check["ok"]]
@@ -1756,6 +1995,13 @@ class Installer:
             self.say("Portal " + before + " is up to date.")
         else:
             self.say("Portal is now " + data["version"] + ".")
+            if data["sessions_behind"] and data["active_sessions"]:
+                self.say("%d terminal%s open." % (data["active_sessions"], " stays" if data["active_sessions"] == 1 else "s stay"))
+        self.behind(data)
+
+    def behind(self, data):
+        if data.get("sessions_behind"):
+            self.say("Terminals still use version " + data["sessions_version"] + ". Run \"update\" again when none is open to change that.")
 
     def backup(self):
         self.find()
@@ -1796,7 +2042,7 @@ def parse(argv):
     for command in (install, update):
         command.add_argument("--image", help="another Portal image, with an exact version or digest")
         command.add_argument("--image-archive", metavar="FILE", help="a file made with docker save that holds the image")
-    add("backup", "Make a backup; Portal stops for a moment")
+    add("backup", "Make a backup; Portal stops for a moment and terminals stay open")
     add("logs", "Show the latest messages").add_argument("--lines", type=int, default=200, help="1 to 500 (default: 200)")
     add("uninstall", "Remove Portal and keep its data").add_argument("--delete-data", action="store_true", help="delete the data and the backups too")
     return parser.parse_args(argv)
@@ -1806,6 +2052,9 @@ def main(argv=None):
     options = parse(argv)
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancelled)
+    # The SSH connection to this server broke. Who started this with nohup wants it to go on.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, cancelled)
     try:
         if os.geteuid() != 0:
             fail("root_required", "Run this with sudo")

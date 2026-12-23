@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 mod common;
+#[path = "ssh_lifecycle/keeper.rs"]
+mod keeper;
 
 fn portal() -> &'static str {
     env!("CARGO_BIN_EXE_portal")
@@ -209,6 +211,24 @@ fn terminal_without_flow_control_is_never_paused() {
     assert!(output.len() >= 3_000_000);
     terminal.type_text("exit\n");
     terminal.read_to_end();
+}
+
+#[test]
+fn every_key_reaches_the_program() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping key test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let mut terminal = server.open_terminal(&fixture, false);
+    terminal.type_text("stty raw -echo; printf 'RE%s' ADS; od -An -v -tx1 -w1\n");
+    terminal.read_until(b"READS", false);
+    // Ctrl+Z and Ctrl+\ mean something to dtach, when they arrive on their own.
+    for (key, shown) in [("\u{1a}", "1a"), ("\u{1c}", "1c"), ("\u{3}", "03")] {
+        terminal.type_text(key);
+        terminal.read_until(shown.as_bytes(), false);
+    }
 }
 
 #[test]
@@ -473,6 +493,140 @@ fn signing_out_closes_what_this_browser_opened_and_nothing_else() {
 }
 
 #[test]
+fn locking_closes_what_this_browser_opened_and_its_session_goes_on() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping lock test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let start = fixture.start_request();
+    let mut browser = server.connect();
+    browser.send_json(&start);
+    browser.accept_host_key();
+    browser.wait_for_shell(false);
+    browser.type_text("KEEP=still-here\n");
+    let mut other = server.connect_as(WebServer::OTHER);
+    other.send_json(&start);
+    assert_eq!(other.read_json()["type"], "started");
+    let mut waiting = server.connect();
+    let mut events = server.request("GET", "/api/sync/v2/events");
+    let mut head = [0; 12];
+    events.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+
+    // Its time is over. The next request notices, and with it everything that is open.
+    let change = |set: &str| {
+        let db = rusqlite::Connection::open(server.root.path.join("data/portal.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let sql = format!("UPDATE web_sessions SET {set} WHERE token_hash = ?1");
+        let hash = WebServer::hash(WebServer::BROWSER.0);
+        assert_eq!(db.execute(&sql, [hash]).unwrap(), 1);
+    };
+    change("lock_after_minutes = 15, active_at = 'long ago'");
+    let locked = Instant::now();
+    let mut reply = String::new();
+    let mut request = server.request("GET", "/api/sessions");
+    request.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 423"), "{reply}");
+    browser.assert_dropped();
+    events.read_to_end(&mut Vec::new()).unwrap();
+    assert!(locked.elapsed() < Duration::from_secs(3));
+    waiting.send_json(&fixture.start_request());
+    waiting.assert_dropped();
+
+    // The session itself and the other browser that shows it do not notice.
+    other.assert_answers_ping();
+    // Open again, this browser finds the same shell.
+    change("lock_after_minutes = NULL");
+    let mut back = server.connect();
+    back.send_json(&start);
+    assert_eq!(back.read_json()["type"], "started");
+    back.type_text("echo $KEEP-1\n");
+    back.read_until(b"still-here-1", false);
+}
+
+#[test]
+fn a_program_that_needs_the_owner_is_noticed_without_a_browser() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping activity test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let mut start = fixture.start_request();
+    let mut terminal = server.connect();
+    terminal.send_json(&start);
+    terminal.accept_host_key();
+    terminal.wait_for_shell(false);
+    let session = server.sessions().remove(0);
+    assert_eq!(session["activity"], serde_json::Value::Null);
+
+    // It asks when nobody is there any more.
+    let ask = r"\033]7501;state=blocked:kind=permission:app=claude-code:msg=UnVuIGl0Pw==\033\\";
+    terminal.type_text(&format!("sleep 1; printf '{ask}'\n"));
+    terminal.read_until(b"printf", false);
+    drop(terminal);
+    let mut events = server.request("GET", "/api/sync/v2/events");
+    let activity = server.wait_for_session(|session| session["activity"]["needs_you"] == true);
+    let activity = &activity["activity"];
+    assert_eq!(activity["state"], "blocked");
+    assert_eq!(activity["kind"], "permission");
+    assert_eq!(activity["app"], "claude-code");
+    assert_eq!(activity["message"], "Run it?");
+    // Every open browser hears that at once.
+    let (mut heard, mut piece) = (String::new(), [0; 1024]);
+    while !heard.contains("event: sessions") {
+        let size = events.read(&mut piece).unwrap();
+        heard += &String::from_utf8_lossy(&piece[..size]);
+    }
+
+    // Open is not enough. The owner has to look.
+    start["attach_only"] = true.into();
+    let mut terminal = server.connect_as(WebServer::OTHER);
+    terminal.send_json(&start);
+    assert_eq!(terminal.read_json()["type"], "started");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(server.sessions()[0]["activity"]["needs_you"], true);
+    terminal.send_json(&serde_json::json!({"type": "watching", "visible": true}));
+    let seen = server.wait_for_session(|session| session["activity"]["needs_you"].is_null());
+    assert_eq!(seen["activity"]["state"], "blocked");
+    terminal.type_text("printf '\\033]7501;state=clear\\033\\\\'\n");
+    server.wait_for_session(|session| session["activity"].is_null());
+
+    // The shell ends while nobody has it open.
+    terminal.type_text("sleep 1; exit\n");
+    terminal.read_until(b"exit", false);
+    drop(terminal);
+    server.wait_for_session(|session| session["active"] == false);
+    let ended = server.wait_for_session(|session| !session["ended_at"].is_null());
+    assert!(ended["ended_at"].as_str() > ended["created_at"].as_str());
+}
+
+#[test]
+fn without_recorded_output_there_are_no_alerts_and_it_says_why() {
+    let server = WebServer::start_with(
+        TempDir::new("ph"),
+        None,
+        &[("PORTAL_LOGGING_MODE", "disabled")],
+    );
+    let alerts = server.read_json("GET", "/api/alerts");
+    assert_eq!(alerts["available"], false);
+    assert!(
+        alerts["reason"]
+            .as_str()
+            .unwrap()
+            .contains("keeps no output")
+    );
+    let server = WebServer::start();
+    let alerts = server.read_json("GET", "/api/alerts");
+    assert_eq!(
+        (&alerts["available"], &alerts["reason"]),
+        (&true.into(), &serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn a_terminal_must_say_quickly_and_plainly_what_it_wants() {
     let server = WebServer::start();
     let mut silent = server.connect();
@@ -572,11 +726,133 @@ fn the_largest_image_fits_in_one_websocket_frame() {
     terminal.assert_answers_ping();
 }
 
+#[test]
+fn a_key_goes_onto_a_host_over_the_open_connection_and_signs_in_there() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping key test; required system dependencies are missing");
+        return;
+    }
+    let mut fixture = SshFixture::start().expect("start local sshd fixture");
+    let home = fixture.move_home();
+    let keys = home.join(".ssh/authorized_keys");
+    let server = WebServer::start();
+    let mut terminal = server.open_terminal(&fixture, false);
+    // Never the home folder of whoever runs this test.
+    terminal.type_text("printf 'HOME%s;' \"=$HOME\"\n");
+    terminal.read_until(format!("HOME={};", home.display()).as_bytes(), false);
+    assert!(!home.join(".ssh").exists());
+
+    let new_key = fixture.root.path.join("new key");
+    generate_key("ed25519", &new_key);
+    let public_key = fs::read_to_string(new_key.with_extension("pub")).unwrap();
+    let install = |terminal: &mut WebTerminal, public_key: &str| {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        terminal.send_json(&serde_json::json!({
+            "type": "install_key", "request_id": request_id, "public_key": public_key,
+        }));
+        let reply = terminal.read_json();
+        assert_eq!(reply["type"], "install_key_result", "{reply}");
+        assert_eq!(reply["request_id"], request_id);
+        reply["error"].as_str().unwrap_or_default().to_string()
+    };
+    for hostile in [
+        public_key.clone(),
+        format!("command=\"id\" {}", public_key.trim()),
+        format!("{} x\nssh-ed25519 AAAA", public_key.trim()),
+    ] {
+        let error = install(&mut terminal, &hostile);
+        assert!(error.contains("not a public key"), "{hostile}: {error}");
+    }
+    assert!(!home.join(".ssh").exists());
+
+    let before = fixture.sign_ins();
+    for _ in 0..2 {
+        assert_eq!(install(&mut terminal, public_key.trim()), "");
+        assert_eq!(fs::read_to_string(&keys).unwrap(), public_key);
+    }
+    assert_eq!(fixture.sign_ins(), before, "it signed in again");
+    terminal.assert_answers_ping();
+
+    // A session that runs opens by its ID, whatever address a client gives. The audit log
+    // names the host that got the key.
+    let mut start = fixture.start_request();
+    start["session_id"] = server.sessions()[0]["session_id"].clone();
+    let real = (start["target_port"].clone(), start["target_user"].clone());
+    start["target_host"] = "other.example".into();
+    start["target_port"] = 2222.into();
+    start["target_user"] = "nobody".into();
+    let mut other = server.connect();
+    other.send_json(&start);
+    assert_eq!(other.read_json()["type"], "started");
+    assert_eq!(install(&mut other, public_key.trim()), "");
+    let db = rusqlite::Connection::open(server.root.path.join("data/portal.db")).unwrap();
+    let last =
+        "SELECT detail FROM audit_events WHERE event = 'key_install' ORDER BY id DESC LIMIT 1";
+    let logged: String = db.query_row(last, [], |row| row.get(0)).unwrap();
+    let logged: serde_json::Value = serde_json::from_str(&logged).unwrap();
+    assert_eq!(logged["target_host"], "127.0.0.1");
+    assert_eq!(
+        (&logged["target_port"], &logged["target_user"]),
+        (&real.0, &real.1)
+    );
+    drop(other);
+
+    // Only the new key is left, and it opens a session.
+    fs::remove_file(fixture.root.path.join("authorized_keys")).unwrap();
+    let mut start = fixture.start_request();
+    start["private_key"] = fs::read_to_string(&new_key).unwrap().into();
+    let mut with_key = server.connect();
+    with_key.send_json(&start);
+    assert_eq!(with_key.read_json()["type"], "started");
+    with_key.wait_for_shell(false);
+    assert_eq!(fixture.sign_ins(), before + 1);
+
+    // A host that takes one command per connection, which the terminal is.
+    fixture.configure("MaxSessions 1");
+    start["session_id"] = uuid::Uuid::new_v4().to_string().into();
+    let mut alone = server.connect();
+    alone.send_json(&start);
+    assert_eq!(alone.read_json()["type"], "started");
+    alone.wait_for_shell(false);
+    let before = fixture.sign_ins();
+    let error = install(&mut alone, public_key.trim());
+    assert!(error.contains("does not take another command"), "{error}");
+    assert_eq!(fixture.sign_ins(), before, "it knocked on the door");
+    // An image that somebody pastes signs in for itself, with the key that the browser sent. Its
+    // file is there while that lasts and no longer.
+    let keys = server.root.path.join("run/web-identities");
+    let no_keys = || fs::read_dir(&keys).unwrap().next().is_none();
+    wait_until("the key goes once the host has accepted it", no_keys);
+    alone.send_json(&serde_json::json!({
+        "type": "upload_file",
+        "request_id": uuid::Uuid::new_v4(),
+        "filename": "pasted.png",
+        "contents_base64": "cG5n",
+    }));
+    let reply = alone.read_json();
+    let path = Path::new(reply["path"].as_str().unwrap_or_else(|| panic!("{reply}")));
+    assert!(path.starts_with(&home), "{reply}");
+    assert_eq!(fs::read(path).unwrap(), b"png");
+    assert_eq!(fixture.sign_ins(), before + 1);
+    assert!(no_keys(), "a key is left");
+    alone.assert_answers_ping();
+}
+
+fn wait_until(what: &str, mut happens: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !happens() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The server with two browsers that are signed in.
 struct WebServer {
     root: TempDir,
     server: Child,
     port: u16,
+    /// Has to end its terminals before the folder goes, so it is not a variable of its own.
+    keeper: Option<keeper::Keeper>,
 }
 
 impl WebServer {
@@ -585,30 +861,48 @@ impl WebServer {
     const OTHER: (&str, &str) = ("test-other-session", "test-other-key");
 
     fn start() -> Self {
-        let root = TempDir::new("ph");
-        let (server, port) = common::start_web(|| {
-            let mut command = Command::new(portal());
-            command
-                .arg("--state-dir")
-                .arg(root.path.join("data"))
-                .env("PORTAL_RUN_DIR", root.path.join("run"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null());
-            command
-        });
-        let server = Self { root, server, port };
+        Self::start_with(TempDir::new("ph"), None, &[])
+    }
+
+    fn start_with(
+        root: TempDir,
+        keeper: Option<keeper::Keeper>,
+        settings: &[(&str, &str)],
+    ) -> Self {
+        let (server, port) = Self::spawn(&root.path, settings);
+        let server = Self {
+            root,
+            server,
+            port,
+            keeper,
+        };
         server.sign_in();
         server
     }
 
-    fn sign_in(&self) {
+    fn spawn(root: &Path, settings: &[(&str, &str)]) -> (Child, u16) {
+        common::start_web(|| {
+            let mut command = Command::new(portal());
+            command
+                .arg("--state-dir")
+                .arg(root.join("data"))
+                .env("PORTAL_RUN_DIR", root.join("run"))
+                .envs(settings.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            command
+        })
+    }
+
+    fn hash(secret: &str) -> String {
         use sha2::Digest;
-        let hash = |secret: &str| -> String {
-            sha2::Sha256::digest(secret)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
+        sha2::Sha256::digest(secret)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn sign_in(&self) {
         let db = rusqlite::Connection::open(self.root.path.join("data/portal.db")).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
         db.execute(
@@ -620,7 +914,7 @@ impl WebServer {
             db.execute(
                 "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent)
                  VALUES (?1, ?2, 'owner-id', '', '', '2999-01-01T00:00:00Z', '')",
-                [hash(token), hash(key)],
+                [Self::hash(token), Self::hash(key)],
             )
             .unwrap();
         }
@@ -676,6 +970,33 @@ impl WebServer {
         );
         stream.write_all(request.as_bytes()).unwrap();
         stream
+    }
+
+    fn read_json(&self, method: &str, path: &str) -> serde_json::Value {
+        let mut reply = String::new();
+        self.request(method, path)
+            .read_to_string(&mut reply)
+            .unwrap();
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn sessions(&self) -> Vec<serde_json::Value> {
+        let list = self.read_json("GET", "/api/sessions")["sessions"].take();
+        serde_json::from_value(list).unwrap()
+    }
+
+    /// The only session, once it is like that.
+    fn wait_for_session(&self, is_so: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let start = Instant::now();
+        loop {
+            let session = self.sessions().remove(0);
+            if is_so(&session) {
+                return session;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{session:#}");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// A terminal socket of the browser.
@@ -740,6 +1061,7 @@ impl Drop for WebServer {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        self.keeper = None;
     }
 }
 
@@ -1143,9 +1465,11 @@ UsePAM no
 PubkeyAuthentication yes
 StrictModes no
 AllowUsers {user}
+SetEnv XDG_CACHE_HOME={cache}
 LogLevel ERROR
 "#,
                 port = port,
+                cache = root.path.join("cache").display(),
                 pid = root.path.join("sshd.pid").display(),
                 authorized_keys = authorized_keys.display(),
                 user = user
@@ -1180,6 +1504,48 @@ LogLevel ERROR
             "rows": 24,
             "private_key": fs::read_to_string(&self.client_key).unwrap(),
         })
+    }
+
+    /// Give the account another home folder, with a file of keys that counts too.
+    fn move_home(&mut self) -> PathBuf {
+        let home = self.root.path.join("home");
+        fs::create_dir(&home).unwrap();
+        // sshd takes the first value it finds.
+        let config = self.root.path.join("sshd_config");
+        let old = fs::read_to_string(&config).unwrap();
+        let place = home.join(".ssh/authorized_keys");
+        let both = |line: &str| match line.strip_prefix("AuthorizedKeysFile ") {
+            Some(file) => format!("AuthorizedKeysFile {file} {}\n", place.display()),
+            None => format!("{line}\n"),
+        };
+        fs::write(&config, old.lines().map(both).collect::<String>()).unwrap();
+        self.configure(&format!("LogLevel INFO\nSetEnv HOME={}", home.display()));
+        home
+    }
+
+    /// Set something of the server and start it again. What it is already doing goes on.
+    fn configure(&mut self, settings: &str) {
+        let config = self.root.path.join("sshd_config");
+        let old = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{settings}\n{old}")).unwrap();
+        self.stop_listening();
+        self.sshd_log = self.root.path.join("sshd.log");
+        self.child = spawn_sshd(&self.root.path, &["ed25519"]).unwrap();
+        self.wait_until_listening();
+    }
+
+    /// How often somebody has signed in since the last start.
+    fn sign_ins(&self) -> usize {
+        let log = fs::read(&self.sshd_log).unwrap();
+        count_occurrences(&log, b"Accepted publickey")
+    }
+
+    fn wait_until_listening(&self) {
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no sshd");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Stop the server but not the connections it already has.

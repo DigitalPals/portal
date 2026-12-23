@@ -1,4 +1,3 @@
-import type { VaultEncryption } from "../api/types";
 import type { Bytes } from "./bytes";
 import type { Proof } from "./cipher";
 import type { Reply, Request } from "./worker";
@@ -27,14 +26,15 @@ function ask(request: Request): Promise<Reply> {
       stopWorker();
     };
     // Moved, not copied, so no second copy of a secret stays behind here.
-    current.postMessage(request, "encrypt" in request ? [request.secret.buffer, request.encrypt.buffer] : [request.secret.buffer]);
+    current.postMessage(request, [request.secret, request.plaintext].flatMap((bytes) => bytes?.buffer ?? []));
   }).finally(() => {
     abort = undefined;
     idle = setTimeout(stopWorker, IDLE);
   });
 }
 
-function queued(request: () => Request): Promise<Reply> {
+/** Also for `encrypt.ts`, which the first page does not need. */
+export function queued(request: () => Request): Promise<Reply> {
   const next = last.then(() => ask(request()));
   last = next.catch(() => {});
   return next;
@@ -43,8 +43,6 @@ function queued(request: () => Request): Promise<Reply> {
 /** `secret` is read when the request's turn comes, so a sign-out in between stops it. */
 export const decryptInWorker = async (entry: Proof, secret: () => Bytes): Promise<Bytes> =>
   (await queued(() => ({ decrypt: entry, secret: secret().slice() }))).bytes!;
-export const encryptInWorker = async (plaintext: Bytes, secret: () => Bytes): Promise<VaultEncryption> =>
-  (await queued(() => ({ encrypt: plaintext, secret: secret().slice() }))).encryption!;
 export const checkInWorker = async (entries: Proof[], secret: () => Bytes): Promise<boolean[]> =>
   (await queued(() => ({ entries, secret: secret().slice() }))).opens!;
 

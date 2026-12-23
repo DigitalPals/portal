@@ -1,7 +1,7 @@
 import type { Host, HostGroup, Session } from "../api/types";
 import { connect } from "../data/connect";
 import { duplicateHost } from "../data/hosts";
-import { openSession } from "../data/names";
+import { openSession, sessionName } from "../data/names";
 import { clock } from "../data/sessions";
 import { sync } from "../data/sync";
 import { address, ago } from "../lib/util";
@@ -12,10 +12,21 @@ import type { MenuItem } from "../ui/Menu";
 import { toast } from "../ui/toast";
 import { change, view } from "./Hosts";
 
+/** The one with the latest output comes first: that is where somebody most likely left off. */
+const goOn = (running: Session[]): MenuItem[] => [...running].sort((a, b) => Date.parse(b.last_output_at ?? b.created_at) - Date.parse(a.last_output_at ?? a.created_at)).slice(0, 6)
+  .map((session) => ({ label: `Continue ${sessionName(session)}`, note: `Last output ${ago(session.last_output_at ?? session.created_at, clock())}`, icon: "stack", onSelect: () => openSession(session) }));
+
+/** Opening a host whose shell is still running. */
+export const chooseSession = (host: Host, running: Session[]): MenuItem[] => [
+  ...goOn(running),
+  "separator",
+  { label: "New session", icon: "plus", onSelect: () => connect(host) },
+];
+
 export function hostMenu(host: Host, running: Session[]): MenuItem[] {
   return [
-    { label: "Connect", icon: "terminal", onSelect: () => connect(host) },
-    ...running.slice(0, 4).map((session): MenuItem => ({ label: `Go to ${session.display_name ?? `session from ${ago(session.created_at, clock())}`}`, icon: "stack", onSelect: () => openSession(session) })),
+    ...goOn(running),
+    { label: running.length ? "New session" : "Connect", icon: running.length ? "plus" : "terminal", onSelect: () => connect(host) },
     ...(sync.services.snippets.payload.snippets.length ? [{ label: "Connect and run…", icon: "code" as const, onSelect: () => openOverlay({ kind: "palette", scope: { ask: "snippet", host } }) }] : []),
     "separator",
     { label: "Edit", icon: "pencil", onSelect: () => openOverlay({ kind: "host", host }) },

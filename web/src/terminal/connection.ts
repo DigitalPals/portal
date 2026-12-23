@@ -21,8 +21,8 @@ export interface Screen {
   size(): Size;
   /** Live output. Call `done` once it is processed. */
   write(data: Uint8Array, done: () => void): void;
-  /** Output from the past: the terminal must not answer the questions in it. `fresh` starts from an empty terminal. */
-  restore(data: Uint8Array, fresh: boolean): Promise<void>;
+  /** Output from the past: the terminal must not answer the questions in it. `fresh` starts from an empty terminal, `cut`: there was more before it. */
+  restore(data: Uint8Array, fresh: boolean, cut: boolean): Promise<void>;
   /** A program draws the whole screen itself (alternate buffer). */
   fullScreen(): boolean;
 }
@@ -34,7 +34,8 @@ export interface ConnectionOptions {
   attach: boolean;
   /** An earlier terminal may have started the session: ask the server first. */
   unsure?: boolean;
-  detectOs: boolean;
+  /** The server does not know the system of this host yet. */
+  detectOs(): boolean;
   screen: Screen;
   socket(): WebSocket;
   /** What the server knows about the session; undefined when it does not know it. */
@@ -46,12 +47,11 @@ export interface ConnectionOptions {
   /** Decrypts the key to sign in with. Its result goes into the start message and nowhere else. */
   privateKey?(): Promise<string>;
   onState(state: ConnectionState): void;
-  /** A new session is up. */
-  onStarted(): void;
-  onOs(uname: string, osRelease?: string): void;
 }
 
 const HISTORY = 512 * 1024;
+/** There was more before it. The server cuts at a line. */
+const isCut = (log: Uint8Array): boolean => log.length > HISTORY - 8192;
 const CATCH_UP = 64 * 1024;
 const ACK = 64 * 1024;
 /** Longest silence while connecting. The server itself gives a host 5 seconds to show its key. */
@@ -106,8 +106,6 @@ export class Connection {
   private unacknowledged = 0;
   /** The session has been seen running, so it must never be started again. */
   private existed: boolean;
-  /** Until the server has told which system the host runs. */
-  private askOs: boolean;
   /** An attempt failed half-way: the server may or may not have started the session. */
   private unsure: boolean;
   private started = false;
@@ -126,11 +124,12 @@ export class Connection {
   private lastSent = 0;
   private lastBeat = 0;
   private readonly uploads = new Map<string, { resolve(path: string): void; reject(error: Error): void }>();
+  private readonly installs = new Map<string, { publicKey: string; resolve(): void; reject(error: Error): void }>();
+  private watched = false;
 
   constructor(private readonly options: ConnectionOptions) {
     this.existed = options.attach;
     this.unsure = Boolean(options.unsure);
-    this.askOs = options.detectOs;
   }
 
   start(): void { void this.connect(); }
@@ -148,7 +147,16 @@ export class Connection {
     void this.connect();
   }
 
-  close(): void {
+  close(): void { this.stop("The connection was lost before the key was on the host."); }
+
+  /** For good. A connection that only starts over takes the keys along that wait for a sign-in. */
+  private stop(reason: string): void {
+    this.letGo();
+    for (const install of this.installs.values()) install.reject(new Error(reason));
+    this.installs.clear();
+  }
+
+  private letGo(): void {
     this.run++;
     this.drop();
   }
@@ -237,6 +245,31 @@ export class Connection {
     });
   }
 
+  /**
+   * Let the host accept this key from now on. The server waits until the sign-in is done, so this can take
+   * minutes. It stops waiting when the connection is gone, and a phone drops that as soon as its owner looks
+   * a password up in another app. So a new connection asks again; a key that is there is not added twice.
+   */
+  installKey(publicKey: string): Promise<void> {
+    if (!this.started) return Promise.reject(new Error("The terminal is not connected."));
+    const id = crypto.randomUUID();
+    return new Promise<void>((resolve, reject) => {
+      this.installs.set(id, { publicKey, resolve, reject });
+      this.askToInstall(id, publicKey);
+    });
+  }
+
+  private askToInstall(id: string, publicKey: string): void {
+    this.message({ type: "install_key", request_id: id, public_key: publicKey });
+  }
+
+  /** Whether the owner is looking at this terminal. The server alerts them about the others. */
+  watch(visible: boolean): void {
+    if (this.watched === visible) return;
+    this.watched = visible;
+    if (this.started) this.message({ type: "watching", visible });
+  }
+
   private set(state: ConnectionState): void {
     this.state = state;
     this.options.onState(state);
@@ -278,13 +311,13 @@ export class Connection {
   }
 
   private end(gone: boolean): void {
-    this.close();
+    this.stop("The session ended before the key was on the host.");
     this.set({ status: "ended", gone });
   }
 
   private retryLater(reason = this.reason): void {
     if (!this.started) this.failures++;
-    this.close();
+    this.letGo();
     this.unsure = true;
     this.reason = reason;
     const error = this.failures < TRIES ? undefined : reason;
@@ -299,7 +332,7 @@ export class Connection {
   }
 
   private async connect(): Promise<void> {
-    this.close();
+    this.letGo();
     const run = this.run, current = () => run === this.run;
     const { options } = this;
     this.lastTry = Date.now();
@@ -362,10 +395,10 @@ export class Connection {
     this.unacknowledged = 0;
     this.skip = attach && restored === "nothing" ? 0 : CLEAR.length;
     const begin = () => {
-      if (!attach) return options.onStarted();
+      if (!attach) return;
       if (restored !== "nothing") void this.catchUp();
       // The log can start after the program last drew the whole screen.
-      const cut = (history?.length ?? 0) > HISTORY - 8192;
+      const cut = history !== undefined && isCut(history);
       // dtach must have attached before it passes on a size change.
       if (restored !== "rest" && (restored === "nothing" || cut || options.screen.fullScreen())) this.later(150, () => this.redraw());
     };
@@ -377,7 +410,7 @@ export class Connection {
       ...this.sentSize, flow_control: true,
       // The session may have ended since the server was asked. Never start a new one over it.
       ...(attach ? { attach_only: true } : {}),
-      ...(this.askOs ? { detect_os: true } : {}),
+      ...(options.detectOs() ? { detect_os: true } : {}),
       ...(key ? { private_key: key } : {}),
     }));
     this.sizedAt = Date.now();
@@ -404,6 +437,8 @@ export class Connection {
         this.lastBeat = this.lastHeard;
         this.set({ status: "connected" });
         this.sendSize(this.options.screen.size());
+        if (this.watched) this.message({ type: "watching", visible: true });
+        for (const [id, { publicKey }] of this.installs) this.askToInstall(id, publicKey);
         // Only a connection that lasts counts as one.
         this.later(10_000, () => { this.attempt = 0; });
         begin();
@@ -423,10 +458,6 @@ export class Connection {
         else this.fail(reason);
         break;
       }
-      case "os_detected":
-        this.askOs = false;
-        this.options.onOs(message.uname, message.os_release);
-        break;
       case "host_key_verification": {
         const { type: _, ...question } = message;
         clearTimeout(this.patienceTimer); // The server limits the time for this one.
@@ -438,6 +469,13 @@ export class Connection {
         this.uploads.delete(message.request_id);
         if (message.path) upload?.resolve(message.path);
         else upload?.reject(new Error(message.error ?? "The upload failed."));
+        break;
+      }
+      case "install_key_result": {
+        const install = this.installs.get(message.request_id);
+        this.installs.delete(message.request_id);
+        if (message.error === undefined) install?.resolve();
+        else install?.reject(new Error(message.error));
       }
     }
   }
@@ -480,7 +518,7 @@ export class Connection {
     if (at < 0) this.seen.clear();
     const data = at < 0 ? log : log.subarray(at);
     this.seen.push(data);
-    if (data.length || at < 0) await this.options.screen.restore(data, at < 0);
+    if (data.length || at < 0) await this.options.screen.restore(data, at < 0, at < 0 && isCut(log));
     return at < 0 ? "all" : "rest";
   }
 
@@ -513,7 +551,7 @@ export class Connection {
     const missed = gap.subarray(0, gap.length - tail);
     if (missed.length) {
       this.seen.push(missed);
-      void this.options.screen.restore(missed, false);
+      void this.options.screen.restore(missed, false, false);
     }
     this.show(live, live.length);
     if (this.over) this.end(false);

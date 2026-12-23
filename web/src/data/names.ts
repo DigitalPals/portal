@@ -38,6 +38,6 @@ export const tabName = (tab: Tab): string => (tab.named ? tab.name : names().get
 export const tabTitle = (tab: Tab): string => (!tab.named && tab.title) || tabName(tab);
 
 /** Attach to a session the server already has. */
-export function openSession(session: Session): void {
-  openTab({ id: session.session_id, hostId: sessionHost(session)?.id, name: plainName(session), named: Boolean(session.display_name), target: sessionTarget(session), attach: true });
+export function openSession(session: Session, place?: (id: string) => void): void {
+  openTab({ id: session.session_id, hostId: sessionHost(session)?.id, name: plainName(session), named: Boolean(session.display_name), target: sessionTarget(session), attach: true }, place);
 }

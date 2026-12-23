@@ -1,13 +1,12 @@
 import { createEffect, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { openSession, tabTitle } from "../data/names";
-import { allSessions, refreshSessions } from "../data/sessions";
+import { allSessions, needing, refreshSessions } from "../data/sessions";
 import { activeTab, tabs } from "../data/tabs";
 import { currentPage, currentTab, go, titleOf } from "../lib/router";
 import { Spinner } from "../ui/controls";
 import { whenIdle } from "../ui/late";
 import { toast, Toasts } from "../ui/toast";
 import { Hosts } from "../pages/Hosts";
-import { Overlays } from "./Overlays";
 import { createParts, Loaded } from "./parts";
 import { BottomNav, Sidebar } from "./Sidebar";
 import { installShortcuts } from "./shortcuts";
@@ -32,10 +31,14 @@ export function Shell(): JSX.Element {
   createEffect(on([missing, () => allSessions.error], ([id]) => { if (id) void attach(id); }));
 
   createEffect(() => {
-    const tab = activeTab(), page = currentPage();
-    document.title = `${tab ? tabTitle(tab) : page ? titleOf(page) : "Session"} · Portal`;
+    const tab = activeTab(), page = currentPage(), many = needing().length;
+    document.title = `${many ? `(${many}) ` : ""}${tab ? tabTitle(tab) : page ? titleOf(page) : "Session"} · Portal`;
   });
   onCleanup(() => { document.title = "Portal"; });
+  // Also later: messages, alerts to this device and the number on the app's icon.
+  let stopAlerts: (() => void) | undefined, gone = false;
+  onMount(() => whenIdle(() => void import("./more").then((more) => { if (!gone) stopAlerts = more.startAlerts(); }).catch(() => {})));
+  onCleanup(() => { gone = true; stopAlerts?.(); });
 
   return (
     <div class="app" data-terminal={inTerminal() ? "" : undefined} data-tabs={tabs.length ? "" : undefined}>
@@ -48,7 +51,6 @@ export function Shell(): JSX.Element {
         <Show when={missing()}><p class="finding loading" role="status"><Spinner />Looking for this session</p></Show>
       </main>
       <BottomNav />
-      <Overlays />
       <Toasts />
     </div>
   );

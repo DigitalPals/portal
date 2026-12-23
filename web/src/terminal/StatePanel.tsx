@@ -6,6 +6,7 @@ import { openOverlay } from "../shell/overlays";
 import { Button, Spinner } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import type { ConnectionState, HostKeyQuestion } from "./connection";
+import type { End } from "./runner";
 
 type Of<S extends ConnectionState["status"]> = Extract<ConnectionState, { status: S }>;
 
@@ -16,6 +17,13 @@ export interface PanelActions {
   startAgain(): void;
 }
 
+const ENDS: Record<End, (name: string) => [title: string, text: string]> = {
+  refused: () => ["The host did not accept the sign-in", "Check the user name and the key of this host."],
+  lost: (name) => [`${name} stopped answering`, "It crashed, went to sleep or lost its network. What ran here has most likely stopped too."],
+  closed: (name) => [`${name} closed the connection`, "That happens when it restarts or shuts down."],
+  exit: () => ["Session ended", "The shell on the host has stopped."],
+};
+
 /** Everything a terminal shows besides its output: connecting, questions, failures, the end. */
 export function StatePanel(props: {
   tab: Tab;
@@ -24,8 +32,8 @@ export function StatePanel(props: {
   slow: boolean;
   /** There is output to read, so nothing may cover it. */
   content: boolean;
-  /** The server turned the sign-in down; undefined until that is known. */
-  refused: boolean | undefined;
+  /** Why the session ended; undefined until that is known. */
+  end: End | undefined;
   /** The key that failed is locked with another secret; its key file helps. */
   closedKey: VaultKey | undefined;
   actions: PanelActions;
@@ -63,14 +71,14 @@ export function StatePanel(props: {
           </Card>
         )}
       </Match>
-      <Match when={props.refused !== undefined && is("ended")}>
+      <Match when={props.end !== undefined && is("ended")}>
         {(state) => (
           <div class="term-ended" role="status">
             <p>
-              <strong>{props.refused ? "The server did not accept the sign-in" : "Session ended"}</strong>
-              <span>{props.refused ? "Check the user name and the key of this host." : state().gone ? "Portal no longer has this session." : "The shell on the server has stopped."}</span>
+              <strong>{ENDS[props.end!](props.tab.name)[0]}</strong>
+              <span>{state().gone ? "Portal no longer has this session." : ENDS[props.end!](props.tab.name)[1]}</span>
             </p>
-            <Show when={props.refused}><EditHost /></Show>
+            <Show when={props.end === "refused"}><EditHost /></Show>
             <Button variant="ghost" onClick={() => closeTab(props.tab.id)}>Close tab</Button>
             <Button variant="primary" onClick={() => props.actions.startAgain()}>New session<kbd>Enter</kbd></Button>
           </div>

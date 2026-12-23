@@ -20,6 +20,9 @@
         "127.0.0.1:8080"
       ],
       "depends_on": {
+        "sessions": {
+          "condition": "service_started"
+        },
         "tailscale": {
           "condition": "service_started",
           "restart": true
@@ -27,6 +30,7 @@
       },
       "environment": {
         "HOME": "/var/lib/portal",
+        "PORTAL_KEEPER": "required",
         "PORTAL_LOGGING_MODE": "full",
         "PORTAL_MAX_LOG_BYTES": "16777216",
         "PORTAL_NETWORK_MODE": "sidecar",
@@ -40,15 +44,8 @@
         "retries": 4,
         "start_period": "30s",
         "test": [
-          "CMD",
-          "curl",
-          "--noproxy",
-          "*",
-          "--fail",
-          "--silent",
-          "--max-time",
-          "5",
-          "http://127.0.0.1:8080/api/info"
+          "CMD-SHELL",
+          "curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:8080/api/info | grep -q '\"terminals\":true'"
         ],
         "timeout": "8s"
       },
@@ -57,7 +54,8 @@
       "labels": {
         "io.portal.deployment": "7bdf71ad-a270-440e-8ceb-590652b47293",
         "io.portal.manager": "portal-installer-v1",
-        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "io.portal.settings": "119e7d9b1536fef82accd4b9b5c1fd4f4b646997606bd18b2b79744e1f29d554"
       },
       "logging": {
         "driver": "local",
@@ -75,7 +73,6 @@
       ],
       "stop_grace_period": "30s",
       "tmpfs": [
-        "/run/portal:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=64m",
         "/tmp:rw,nosuid,nodev,mode=1777,size=64m"
       ],
       "user": "10001:10001",
@@ -87,6 +84,90 @@
           "source": "/opt/portal/7bdf71ad-a270-440e-8ceb-590652b47293/data",
           "target": "/var/lib/portal",
           "type": "bind"
+        },
+        {
+          "source": "run",
+          "target": "/run/portal",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
+        }
+      ]
+    },
+    "sessions": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "keep"
+      ],
+      "depends_on": {
+        "tailscale": {
+          "condition": "service_started",
+          "restart": true
+        }
+      },
+      "environment": {
+        "HOME": "/var/lib/portal",
+        "PORTAL_RUN_DIR": "/run/portal",
+        "PORTAL_STATE_DIR": "/var/lib/portal"
+      },
+      "healthcheck": {
+        "interval": "15s",
+        "retries": 4,
+        "start_period": "30s",
+        "test": [
+          "CMD",
+          "portal",
+          "keep",
+          "--check"
+        ],
+        "timeout": "8s"
+      },
+      "image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "init": true,
+      "labels": {
+        "io.portal.deployment": "7bdf71ad-a270-440e-8ceb-590652b47293",
+        "io.portal.manager": "portal-installer-v1",
+        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "io.portal.settings": "c8853abfb6bb85f067e3b7d33aea916127e5fd94275b598024d5df049a48a22f"
+      },
+      "logging": {
+        "driver": "local",
+        "options": {
+          "max-file": "3",
+          "max-size": "10m"
+        }
+      },
+      "network_mode": "service:tailscale",
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "30s",
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev,mode=1777,size=64m"
+      ],
+      "user": "10001:10001",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "source": "/opt/portal/7bdf71ad-a270-440e-8ceb-590652b47293/data",
+          "target": "/var/lib/portal",
+          "type": "bind"
+        },
+        {
+          "source": "run",
+          "target": "/run/portal",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
         }
       ]
     },
@@ -130,7 +211,8 @@
       "labels": {
         "io.portal.deployment": "7bdf71ad-a270-440e-8ceb-590652b47293",
         "io.portal.manager": "portal-installer-v1",
-        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "io.portal.settings": "cd08277971bca57cd59858b7b42c328fc90bad355d25ae4955aad9357873071e"
       },
       "logging": {
         "driver": "local",
@@ -168,6 +250,21 @@
           "type": "bind"
         }
       ]
+    }
+  },
+  "volumes": {
+    "run": {
+      "driver": "local",
+      "driver_opts": {
+        "device": "tmpfs",
+        "o": "uid=10001,gid=10001,mode=0700,size=64m,nosuid,nodev,noexec",
+        "type": "tmpfs"
+      },
+      "labels": {
+        "io.portal.deployment": "7bdf71ad-a270-440e-8ceb-590652b47293",
+        "io.portal.manager": "portal-installer-v1",
+        "io.portal.owner": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
     }
   }
 }

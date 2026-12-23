@@ -1,19 +1,22 @@
 import { createResource, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { api } from "../api/http";
-import { session, signOut, signOutEverywhere } from "../api/session";
+import { session, signOut } from "../api/session";
 import type { ServerInfo } from "../api/types";
 import { FONT_SIZE, fontSize, prefs, scrollSpeed, setPref, theme, type Prefs } from "../data/prefs";
 import { canInstall, install, isInstalled } from "../lib/install";
-import { THEMES, type PortalTheme } from "../lib/themes";
+import { THEMES, themeFor, type PortalTheme } from "../lib/themes";
 import { report } from "../shell/actions";
-import { openOverlay } from "../shell/overlays";
 import { ShortcutList } from "../shell/Shortcuts";
 import { Button, Icon, PageHeader, Switch } from "../ui";
+import { Account, createAccount, Lock } from "./settings/Account";
+import { Alerts } from "./settings/Alerts";
+import { Group, Row } from "./settings/parts";
 import "../styles/settings.css";
 
 export default function Settings(): JSX.Element {
   const [info] = createResource(() => api<ServerInfo>("GET", "/api/info"));
   const server = () => (info.error ? undefined : info());
+  const account = createAccount();
   const user = () => { const now = session(); return now.state === "signed-in" ? now.user.username : ""; };
   return (
     <div class="page">
@@ -21,10 +24,12 @@ export default function Settings(): JSX.Element {
         <PageHeader title="Settings" />
         <Appearance />
         <Terminal />
+        <Alerts />
+        <Account of={account} />
 
         <Group title="This browser">
           <Row label="Signed in" note={`As ${user()}, with a passkey.`}><Button icon="log-out" onClick={() => report(signOut())}>Sign out</Button></Row>
-          <Row label="All browsers" note="For a lost laptop or a shared computer. This browser signs out too."><Button onClick={askSignOut}>Sign out all browsers</Button></Row>
+          <Lock of={account} />
           <Row label="App window" note={isInstalled() ? "Portal is installed. This window belongs to it."
             : canInstall() ? "Install Portal to give it a window of its own, without browser bars."
             : "To install Portal, use your browser's menu: Install, or Add to Home Screen."}>
@@ -51,23 +56,6 @@ export default function Settings(): JSX.Element {
   );
 }
 
-const askSignOut = () => openOverlay({
-  kind: "ask", title: "Sign out all browsers?", text: "Every browser, this one too, then needs your passkey again. Your sessions keep running.",
-  no: "Stay signed in", yes: "Sign out all browsers", icon: "log-out", run: signOutEverywhere,
-});
-
-const Group = (props: { title: string; children: JSX.Element }): JSX.Element => (
-  <section class="section"><h2 class="section-title">{props.title}</h2><div class="rows">{props.children}</div></section>
-);
-
-/** One setting: what it is on the left, the control on the right. */
-const Row = (props: { label: string; for?: string; note?: JSX.Element; children?: JSX.Element }): JSX.Element => (
-  <div class="setting">
-    <div class="setting-text"><Show when={props.for} fallback={<span class="setting-label">{props.label}</span>}>{(id) => <label class="setting-label" for={id()}>{props.label}</label>}</Show><Show when={props.note}><p>{props.note}</p></Show></div>
-    {props.children}
-  </div>
-);
-
 /** Says where a value comes from, and lets go of the one set here. */
 function Source(props: { of: "theme" | "fontSize" | "scrollSpeed" }): JSX.Element {
   return (
@@ -78,19 +66,25 @@ function Source(props: { of: "theme" | "fontSize" | "scrollSpeed" }): JSX.Elemen
 }
 
 function Appearance(): JSX.Element {
+  const follows = () => prefs.followDevice === true;
+  /** While this follows the device two themes are in use: one for the light and one for the dark. */
+  const used = (item: PortalTheme) => (follows() ? themeFor(prefs.theme, item.dark).id === item.id : theme().id === item.id);
   return (
     <section class="section first">
       <h2 class="section-title">Appearance</h2>
       <div class="rows">
+        <Row label="Follow this device" note="Light when your device is light, and dark when it is dark.">
+          <Switch label="Follow light and dark of this device" checked={follows()} onChange={(on) => setPref("followDevice", on)} />
+        </Row>
         <div class="setting-block">
-          <div class="setting-text"><span class="setting-label" id="theme-label">Theme</span><p><Source of="theme" /></p></div>
+          <div class="setting-text"><span class="setting-label" id="theme-label">{follows() ? "Dark theme" : "Theme"}</span><p><Source of="theme" /></p></div>
           <div class="themes" role="radiogroup" aria-labelledby="theme-label">
             <For each={THEMES}>
               {(item) => (
                 <label class="theme">
-                  <input type="radio" name="theme" checked={theme().id === item.id} onChange={() => setPref("theme", item.id)} />
+                  <input type="radio" name="theme" checked={used(item) && (item.dark || !follows())} disabled={follows() && !item.dark} onChange={() => setPref("theme", item.id)} />
                   <ThemePreview theme={item} />
-                  <span class="theme-name">{item.name}<Show when={theme().id === item.id}><Icon name="check" size={14} /></Show></span>
+                  <span class="theme-name">{item.name}<Show when={follows() && !item.dark}><span class="muted">for light</span></Show><Show when={used(item)}><Icon name="check" size={14} /></Show></span>
                 </label>
               )}
             </For>

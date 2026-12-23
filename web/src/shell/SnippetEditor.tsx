@@ -29,14 +29,14 @@ export function SnippetEditor(props: { snippet?: Snippet; onClose: () => void })
     if (errors.name || errors.command) return frame.querySelector<HTMLElement>("[data-invalid] .input")?.focus();
     props.onClose();
     // The change is on screen already and waits when the server is away. When the server refuses it, offer the text back.
-    saveSnippet(next, base).catch((error) => toast(errorText(error), { kind: "error", action: { label: "Edit again", run: () => openOverlay({ kind: "snippet", snippet: next }) } }));
+    saveSnippet(next, base).catch((error) => toast(errorText(error), { kind: "error", action: { label: "Edit again", run: () => openOverlay({ kind: "snippet", snippet: next }), leads: true } }));
   };
   // Escape or a click beside the dialog should not lose a typed command.
   const close = () => {
     const next = result();
     const changed = base ? !same(next, base) : next.name || next.command;
     props.onClose();
-    if (changed) toast("Your changes are not saved.", { action: { label: "Continue editing", run: () => openOverlay({ kind: "snippet", snippet: next }) } });
+    if (changed) toast("Your changes are not saved.", { action: { label: "Continue editing", run: () => openOverlay({ kind: "snippet", snippet: next }), leads: true } });
   };
 
   return (

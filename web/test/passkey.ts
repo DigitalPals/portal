@@ -13,11 +13,27 @@ export class FakePasskey {
     getClientExtensionResults: () => (this.opens ? { prf: { results: { first: this.#secret.slice().buffer } } } : { prf: {} }),
   }) as unknown as PublicKeyCredential;
   key = async (): Promise<PasskeyKey> => (await keyOf(this.credential()))!;
+  /** What a browser gives when it has just made this passkey. Only some let it answer right away. */
+  made = (answers: boolean): PublicKeyCredential => ({
+    id: this.id, rawId: Buffer.from(this.id, "base64url"), type: "public-key",
+    response: { clientDataJSON: new Uint8Array([1]), attestationObject: new Uint8Array([4]), getTransports: () => ["usb"] },
+    getClientExtensionResults: () => ({ prf: { enabled: this.opens, ...(this.opens && answers && { results: { first: this.#secret.slice().buffer } }) } }),
+  }) as unknown as PublicKeyCredential;
 }
 
 /** The passkeys in this browser. The first one that is allowed answers; without one the user closes the question. */
-export const wallet = { passkeys: [] as FakePasskey[], asked: [] as PublicKeyCredentialRequestOptions[], wait: undefined as Promise<void> | undefined };
-vi.stubGlobal("navigator", { credentials: { get: async ({ publicKey }: { publicKey: PublicKeyCredentialRequestOptions }) => {
+export const wallet = {
+  passkeys: [] as FakePasskey[], asked: [] as PublicKeyCredentialRequestOptions[], wait: undefined as Promise<void> | undefined,
+  /** The places where the next new passkeys end up. A string is the name of an error. */
+  places: [] as (FakePasskey | string)[], answersWhenMade: false, wanted: [] as PublicKeyCredentialCreationOptions[],
+};
+vi.stubGlobal("navigator", { credentials: { create: async ({ publicKey }: { publicKey: PublicKeyCredentialCreationOptions }) => {
+  wallet.wanted.push(publicKey);
+  const place = wallet.places.shift();
+  if (!(place instanceof FakePasskey)) throw new DOMException("No.", place ?? "NotAllowedError");
+  wallet.passkeys.push(place);
+  return place.made(wallet.answersWhenMade);
+}, get: async ({ publicKey }: { publicKey: PublicKeyCredentialRequestOptions }) => {
   wallet.asked.push(publicKey);
   await wallet.wait;
   const allowed = publicKey.allowCredentials?.map((item) => Buffer.from(item.id as Uint8Array).toString("base64url"));

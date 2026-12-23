@@ -15,7 +15,7 @@ export interface PasskeyKey {
 }
 
 /** Such a passkey was saved somewhere that can't do this, or made before the server asked for it. */
-export const CANNOT_OPEN = "Your passkey can sign in, but it can't open a vault. You need a new passkey: run sudo python3 portal-installer.py passkey --reset on the server. Save it in Google Password Manager, iCloud Keychain, 1Password or on a security key.";
+export const CANNOT_OPEN = "Your passkey can sign in, but it can't open a vault. You need a new passkey: add one in Settings, and save it in Google Password Manager, iCloud Keychain, 1Password or on a security key.";
 
 /** The key behind the answer of a passkey. Undefined when the passkey or the browser cannot do this. */
 export async function keyOf(credential: PublicKeyCredential): Promise<PasskeyKey | undefined> {

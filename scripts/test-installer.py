@@ -4,28 +4,29 @@
 It installs into /opt/portal of the machine it runs on, so it needs a disposable GitHub
 Actions runner. Nobody opens the link, so nothing joins a tailnet. In between it opens a
 terminal in the installed Portal, like the browser does: that needs everything to fit,
-from the container's account to ssh.
+from the container's account to ssh. The terminal has to stay open during an update.
 """
-import base64
-import hashlib
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
-import socket
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from terminal import Terminal, request, sign_in_sql  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = [sys.executable, "-I", "-u", str(ROOT / "deploy/portal_installer.py"), "--yes"]
 LINK = re.compile(r"https://login\.tailscale\.com/\S+")
 SSH_PORT = 22022
+PORTAL = (("127.0.0.1", 8080), "http://127.0.0.1:8080")
 
 
 def installer(*args, check=True):
@@ -57,49 +58,29 @@ def install_until_link(*args):
 
 
 def terminal(database, target):
-    """Runs in the network of the container: open a terminal and return what it shows."""
-    digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
-    with sqlite3.connect(database, timeout=5) as db:
-        db.execute("INSERT INTO users (id, username, created_at) VALUES ('test', 'test', '')")
-        db.execute("INSERT INTO web_sessions VALUES (?, ?, 'test', '', '', '2999-01-01T00:00:00Z', '')", (digest("cookie"), digest("key")))
-    connection = socket.create_connection(("127.0.0.1", 8080))
-    connection.settimeout(20)
-    connection.sendall("\r\n".join([
-        "GET /api/sessions/terminal HTTP/1.1", "Host: portal", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
-        "Sec-WebSocket-Key: " + base64.b64encode(os.urandom(16)).decode(), "Cookie: portal_web=cookie", "Origin: http://127.0.0.1:8080",
-        "Sec-WebSocket-Protocol: portal, key", "", ""]).encode())
-    stream = connection.makefile("rb")
-    status = stream.readline()
-    assert b" 101 " in status, status
-    while stream.readline() != b"\r\n":
-        pass
-
-    def send(message):
-        body, mask = json.dumps(message).encode(), os.urandom(4)
-        length = bytes([0x80 | len(body)]) if len(body) < 126 else b"\xfe" + struct.pack(">H", len(body))
-        connection.sendall(b"\x81" + length + mask + bytes(byte ^ mask[at % 4] for at, byte in enumerate(body)))
-
-    send({"session_id": str(uuid.uuid4()), "target_host": target, "target_port": SSH_PORT, "target_user": "nobody", "cols": 80, "rows": 24})
-    shown = b""
-    while not re.search(rb"assword:|denied|not available", shown):
-        first, second = stream.read(2)
-        length = second & 127
-        if length == 126:
-            length = struct.unpack(">H", stream.read(2))[0]
-        elif length == 127:
-            length = struct.unpack(">Q", stream.read(8))[0]
-        body = stream.read(length)
-        if first & 15 == 2:
-            shown += body
-        elif first & 15 == 1:
-            message = json.loads(body)
-            if message["type"] == "host_key_verification":
-                send({"type": "host_key_response", "accepted": True})
-            elif message["type"] in {"error", "closed"}:
-                raise RuntimeError(f"{message}: {shown!r}")
-        elif first & 15 == 8:
-            break
+    """Runs in the network of the container: open a terminal, and leave it at the question of ssh."""
+    with contextlib.closing(sqlite3.connect(database, timeout=5)) as db:
+        db.executescript(sign_in_sql())
+    session = {"session_id": str(uuid.uuid4()), "target_host": target, "target_port": SSH_PORT, "target_user": "nobody"}
+    shown = Terminal(*PORTAL).start(session).until(rb"assword:|denied|not available")
     print(shown.decode("utf-8", "replace").strip())
+
+
+def sessions():
+    """Runs in the network of the container too."""
+    print(len(request(*PORTAL, "GET", "/api/sessions?active=true")["sessions"]))
+
+
+def later(image):
+    """The same program in an image that says it is one version further."""
+    name, version = image.rsplit(":", 1)
+    major, minor, patch = version.split("-")[0].split(".")
+    after = ".".join([major, minor, str(int(patch) + 1)])
+    script = "#!/bin/sh\\nif [ \"$1\" = version ]; then portal-program \"$@\" | sed s/" + version + "/" + after + "/; else exec portal-program \"$@\"; fi\\n"
+    dockerfile = "\n".join(["FROM " + image, "USER root", "RUN mv /usr/local/bin/portal /usr/local/bin/portal-program && printf '" + script + "' > /usr/local/bin/portal && chmod 755 /usr/local/bin/portal",
+                            "USER 10001:10001", "LABEL org.opencontainers.image.version=" + after, ""])
+    subprocess.run(["docker", "build", "--quiet", "--tag", name + ":" + after, "-"], input=dockerfile, text=True, check=True, capture_output=True, timeout=120)
+    return name + ":" + after
 
 
 def main():
@@ -117,11 +98,20 @@ def main():
     assert code == 1 and "Version: " + image.rsplit(":", 1)[1] in status, status
     folder = next(path for path in Path("/opt/portal").iterdir() if (path / "deployment.json").is_file())
     project = "portal-" + folder.name
-    container = docker("ps", "--quiet", "--filter", "label=com.docker.compose.project=" + project, "--filter", "label=com.docker.compose.service=portal")
-    assert len(container) == 1, container
-    assert not docker("port", container[0]), "Portal must not publish a port"
+
+    def container(service):
+        found = docker("ps", "--quiet", "--no-trunc", "--filter", "label=com.docker.compose.project=" + project, "--filter", "label=com.docker.compose.service=" + service)
+        assert len(found) == 1, (service, found)
+        return found[0]
+
+    def inside(*args):
+        """Run this script where Portal listens."""
+        process = docker("inspect", "--format", "{{.State.Pid}}", container("portal"))[0]
+        return subprocess.run(["nsenter", "--target", process, "--net", sys.executable, "-I", __file__, *args], text=True, capture_output=True, timeout=60)
+
+    for service in ("portal", "sessions", "tailscale"):
+        assert not docker("port", container(service)), "Nothing may publish a port"
     gateway = docker("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", project + "_default")[0]
-    process = docker("inspect", "--format", "{{.State.Pid}}", container[0])[0]
     with tempfile.TemporaryDirectory() as temporary:
         key = Path(temporary) / "host"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -129,13 +119,20 @@ def main():
         sshd = subprocess.Popen(["/usr/sbin/sshd", "-D", "-f", "/dev/null", "-p", str(SSH_PORT), "-h", str(key), "-o", "PasswordAuthentication=yes", "-o", "PidFile=none"])
         try:
             time.sleep(1)
-            shown = subprocess.run(["nsenter", "--target", process, "--net", sys.executable, "-I", __file__, "--terminal", str(folder / "data/portal.db"), gateway],
-                                   text=True, capture_output=True, timeout=60)
+            shown = inside("--terminal", str(folder / "data/portal.db"), gateway)
+            assert shown.returncode == 0 and re.search("assword:|denied", shown.stdout) and "not available" not in shown.stdout, shown.stdout + shown.stderr
+            print("A terminal opens")
+
+            before, target = {service: container(service) for service in ("portal", "sessions", "tailscale")}, later(image)
+            said = installer("update", "--image", target)[0]
+            assert "Portal is now " + target.rsplit(":", 1)[1] in said and "1 terminal stays open" in said, said
+            assert {service for service in before if container(service) != before[service]} == {"portal"}, "Only Portal itself is replaced"
+            still = inside("--sessions")
+            assert still.stdout.strip() == "1", still.stdout + still.stderr
+            print("It stays open during an update")
         finally:
             sshd.terminate()
             sshd.wait()
-    assert shown.returncode == 0 and re.search("assword:|denied", shown.stdout) and "not available" not in shown.stdout, shown.stdout + shown.stderr
-    print("A terminal opens")
 
     assert "already" in install_until_link(), "A second install must go on with the first"
     assert [path for path in Path("/opt/portal").iterdir() if (path / "deployment.json").is_file()] == [folder]
@@ -143,13 +140,16 @@ def main():
     assert backup.stat().st_size and backup.stat().st_mode & 0o777 == 0o600
     installer("uninstall")
     assert (folder / "data/portal.db").is_file() and not docker("ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project=" + project)
+    assert not docker("volume", "ls", "--quiet", "--filter", "name=" + project), "The volume for sockets and keys stays behind"
     installer("uninstall", "--delete-data")
     assert not folder.exists()
-    print("Real installation passed: link, status, terminal, second run, backup, uninstall with and without data")
+    print("Real installation passed: link, status, terminal, update, second run, backup, uninstall with and without data")
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--terminal"]:
         terminal(*sys.argv[2:4])
+    elif sys.argv[1:2] == ["--sessions"]:
+        sessions()
     else:
         main()

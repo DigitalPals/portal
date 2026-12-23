@@ -3,10 +3,11 @@ import { plain } from "../data/patch";
 import { edit, sync } from "../data/sync";
 import { now } from "../lib/util";
 import { utf8 } from "./bytes";
-import { encryptInWorker } from "./client";
+import { encryptInWorker } from "./encrypt";
 import { cleanPrivateKey, keyDetails, type KeyDetails } from "./openssh";
 import { vaultKey, vaultKeys } from "./entries";
 import { opensKey } from "./closed";
+import { vaultPasswords } from "./passwords";
 import { confirmVault, currentSecret, renewVault } from "./vault";
 
 // What the vault page and its dialogs change.
@@ -26,17 +27,18 @@ async function encrypted(name: string, text: string, found: KeyDetails | undefin
 const addTo = (keys: VaultKey[], key: VaultKey) => { if (!keys.some((item) => item.id === key.id)) keys.push(plain(key)); };
 const withPrint = (print: string | undefined) => (print ? vaultKeys().find((key) => key.fingerprint === print) : undefined);
 
-/** Encrypt a private key and add it to the vault. The errors say what is wrong with the key. */
-export async function addVaultKey(name: string, privateKey: string): Promise<void> {
+/** Encrypt a private key and add it to the vault. Resolves with its ID. The errors say what is wrong with the key. */
+export async function addVaultKey(name: string, privateKey: string): Promise<string> {
   const title = name.trim();
   if (!title) throw new Error(NO_NAME);
   const { text, found } = await details(privateKey);
   await confirmVault();
   const twin = withPrint(found?.fingerprint);
   if (twin && await opensKey(twin)) throw new Error(`This key is already in the vault as ${twin.name}.`);
-  if (twin) return reopenVaultKey(twin, privateKey);
+  if (twin) { await reopenVaultKey(twin, privateKey); return twin.id; }
   const key = await encrypted(title, text, found);
   await edit("vault", ({ keys }) => addTo(keys, key));
+  return key.id;
 }
 
 /** Encrypt a key again that this vault secret does not open, from its key file. Hosts go on using it. */
@@ -59,6 +61,21 @@ export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise
   });
 }
 
+/** Goes with every copy of a private key. */
+export const KEEP_SAFE = "Whoever has the file can sign in to your hosts, without your passkey, so keep it in a safe place.";
+export const FIRST_600 = "On a computer, run chmod 600 on this file first, or ssh refuses it.";
+
+/** Let the browser save a private key as the file it came from, or would have come from. */
+export function saveKeyFile(name: string, privateKey: string): void {
+  const url = URL.createObjectURL(new Blob([privateKey], { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name.replace(/[^\p{L}\p{N}@._-]+/gu, "-").replace(/^[-.]+|[-.]+$/g, "") || "portal-key";
+  link.click();
+  // The browser has started to read it by then. Until this the key stays in memory.
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 export async function renameVaultKey(id: string, name: string): Promise<void> {
   const title = name.trim();
   if (!title) throw new Error(NO_NAME);
@@ -74,9 +91,10 @@ export async function renameVaultKey(id: string, name: string): Promise<void> {
  * Only what is there now: what another device adds meanwhile stays, and stops it.
  */
 export async function startNewVault(): Promise<void> {
-  const gone = new Set(vaultKeys().map((key) => key.id));
+  const gone = new Set([...vaultKeys(), ...vaultPasswords()].map((entry) => entry.id));
   await edit("vault", (draft) => {
     draft.keys = draft.keys.filter((key) => !gone.has(key.id));
+    if (Array.isArray(draft.passwords)) draft.passwords = draft.passwords.filter((entry) => !gone.has(entry.id));
   });
   await renewVault();
 }

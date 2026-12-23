@@ -152,8 +152,8 @@ async function openWith(key: PasskeyKey, mine: number): Promise<boolean> {
   }
 }
 
-/** The server keeps the first copy for each passkey, and copies of one secret only. */
-const give = async (key: PasskeyKey, value: Bytes): Promise<string> => {
+/** The server keeps the first copy for each passkey, and copies of one secret only. Not for use outside this folder. */
+export const give = async (key: PasskeyKey, value: Bytes): Promise<string> => {
   const sealed = await seal(key, value);
   await request("PUT", `${PASSKEYS}/${key.credential}`, { sealed_secret: sealed, secret_id: await secretId(value) });
   return sealed;
@@ -181,11 +181,11 @@ export async function confirmVault(): Promise<void> {
   await unlockVault();
 }
 
-/** Asks for the passkey when the vault is not open yet. Call it when the owner does something that needs a key. */
-export function unlockVault(): Promise<void> {
+/** Asks for the passkey when the vault is not open yet, unless it has just answered. Call it when the owner does something that needs a key. */
+export function unlockVault(answer?: PasskeyKey): Promise<void> {
   if (secret) return Promise.resolve();
   const mine = generation;
-  return asking ??= unlock(mine).catch((error) => {
+  return asking ??= unlock(mine, answer).catch((error) => {
     if (mine === generation && errorText(error) === CANNOT_OPEN) setProblem(CANNOT_OPEN);
     throw error;
   }).finally(() => { asking = undefined; });
@@ -204,7 +204,7 @@ export async function renewVault(): Promise<void> {
   if (own) await openWith(own, mine);
 }
 
-async function unlock(mine: number): Promise<void> {
+async function unlock(mine: number, answer?: PasskeyKey): Promise<void> {
   await first;
   if (mine !== generation) throw new Error(GONE);
   if (secret) return;
@@ -212,7 +212,7 @@ async function unlock(mine: number): Promise<void> {
   if (own && await openWith(own, mine).catch((error) => { if (error instanceof ApiError || mine !== generation) throw error; return false; })) return;
   const passkeys = await listPasskeys();
   const able = passkeys.filter((item) => item.sealed_secret);
-  const asked = await askPasskey((able.length ? able : passkeys).map((item) => item.credential_id));
+  const asked = answer ?? await askPasskey((able.length ? able : passkeys).map((item) => item.credential_id));
   if (mine !== generation) throw new Error(GONE);
   if (!await openWith(asked, mine)) throw new Error(OTHER);
   // From now on the passkey that signed in here is enough, unless it no longer fits.

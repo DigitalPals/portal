@@ -31,16 +31,6 @@
     },
     {
       "type": "object",
-      "required": ["type", "uname"],
-      "properties": {
-        "type": { "const": "os_detected" },
-        "uname": { "type": "string", "minLength": 1 },
-        "os_release": { "type": "string" }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
       "required": ["type", "cols", "rows"],
       "properties": {
         "type": { "const": "resize" },
@@ -117,6 +107,35 @@
         { "required": ["path"], "not": { "required": ["error"] } },
         { "required": ["error"], "not": { "required": ["path"] } }
       ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["type", "request_id", "public_key"],
+      "properties": {
+        "type": { "const": "install_key" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "public_key": { "type": "string", "minLength": 1, "maxLength": 16384 }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "install_key_result" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "error": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["type", "visible"],
+      "properties": {
+        "type": { "const": "watching" },
+        "visible": { "type": "boolean" }
+      },
       "additionalProperties": false
     }
   ]

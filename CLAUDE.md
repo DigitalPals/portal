@@ -46,17 +46,24 @@ CI enforces `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --c
 server/
 ├── build.rs             # Embeds web/dist in the executable
 ├── contracts/v2/        # JSON Schemas and vault fixtures, used by the tests of server and web client
+├── contracts/keeper/    # What the web server and an older `portal keep` say to each other. Read its README first
 ├── examples/systemd/    # For installing by hand
 ├── src/
 │   ├── main.rs          # Command line, sessions on disk, ssh command lines, output logs, pruning, doctor
+│   ├── keeper.rs        # `portal keep`, which holds the terminals while the web server restarts, and its protocol
 │   ├── runtime.rs       # Temporary files, generations, safe signalling of session processes
 │   ├── web.rs           # Routes, database, sync, terminal WebSocket, host keys, uploads, the server's own pages
 │   └── web/
 │       ├── browser.rs   # The browser's sign-in: cookie and key, same-origin checks, expiry
-│       ├── login.rs     # Who sent a request, and when a terminal or event stream must stop
+│       ├── login.rs     # Who sent a request, what it may do, and when a terminal or event stream must stop
+│       ├── lock.rs, clock.rs  # The lock of a browser, confirming with a passkey, time that nobody can set back
 │       ├── owner.rs     # Passkeys: setup links, sign-in ceremonies, reset
+│       ├── account.rs, names.rs  # Passkeys and browsers in the settings
 │       ├── cut_over.rs  # Cleans the data of Portal Hub, once
 │       ├── vault_passkeys.rs  # The vault secret as each passkey sealed it
+│       ├── activity/, alerts/  # What programs say in their output, and messages to the owner's devices (Web Push)
+│       ├── connection.rs    # The SSH connection of a running session, for everything next to its terminal
+│       ├── files.rs, sftp.rs, install_key.rs, facts.rs  # Files, a key for a host, what is known about hosts
 │       ├── known_hosts.rs, output.rs, pacing.rs  # Host keys, recorded output, flow control
 │       └── client.rs    # Serves the web client
 └── tests/               # Real processes: sshd, dtach, WebSockets
@@ -70,12 +77,16 @@ docs/                    # server.md, api.md, manual-install.md
 1. The web client opens `/api/sessions/terminal` and sends a start request: session ID, target, size and, for a host that
    uses a vault key, the private key that it decrypted in the browser.
 2. The server checks the target, asks the browser about an unknown or changed host key, and starts `ssh` inside `dtach`.
-3. The key is in a private temporary file while the session uses it. `script` records the output.
+   With `PORTAL_KEEPER=required` it asks `portal keep` to start it, so that the session outlives the web server.
+3. The key is in a private temporary file while `ssh` signs in with it. `script` records the output.
 4. Closing the socket only detaches. The same ID attaches again; `exit` ends the session.
 
 ### Sign-in and vault
 
-- One owner, passkeys only. New passkeys start from a one-time link that only the server's administrator can make.
+- One owner, passkeys only. The first one, and the way back in, start from a one-time link that only the server's
+  administrator can make. More of them come from the settings, after a passkey that works has confirmed it.
+- A browser locks when nobody has used it for a while. `authenticated_login` refuses a locked one, so every endpoint
+  has to start with it. What changes the account runs in `login::change`, which looks again inside the transaction.
 - A sign-in is a cookie that scripts cannot read plus a key that the page keeps. Neither works alone, and requests must
   come from the server's own origin.
 - The passkey's PRF answer opens the vault secret, which opens the entries. All of that happens in the browser. The server

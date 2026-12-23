@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -30,16 +31,21 @@ NEW = "sha256:" + "2" * 64
 NEXT = "ghcr.io/digitalpals/portal:0.7.1"
 TOKEN = "T" * 43
 FQDN = "portal.example-tail.ts.net"
+# Of compose.template.yaml in version 0.7.0.
+OLD_LAYOUT = "0ac8613cf199fcc8aaff826b0a0a9c4284b6882aec941e8d08d640d24aeb5746"
 
 
 def request(action, **kwargs):
     return {"protocol_version": 1, "action": action, "deployment_id": ID, **kwargs}
 
 
-def image(identity=OLD, version=d.MIN_VERSION):
+def image(identity=OLD, version=d.MIN_VERSION, protocols="1"):
+    """`protocols` are the versions of `portal keep` that it gets along with; None is an image from before that."""
+    labels = {"org.opencontainers.image.version": version, d.LABEL + "deployment-protocol": "1", d.LABEL + "api-version": "2"}
+    if protocols:
+        labels[d.LABEL + "keeper-protocols"] = protocols
     return {"Id": identity, "Architecture": {"x86_64": "amd64", "aarch64": "arm64"}.get(d.platform.machine(), d.platform.machine()),
-            "Os": "linux", "RepoDigests": ["ghcr.io/digitalpals/portal@" + identity],
-            "Config": {"Labels": {"org.opencontainers.image.version": version, d.LABEL + "deployment-protocol": "1", d.LABEL + "api-version": "2"}}}
+            "Os": "linux", "RepoDigests": ["ghcr.io/digitalpals/portal@" + identity], "Config": {"Labels": labels}}
 
 
 class Engine:
@@ -71,6 +77,13 @@ class Engine:
         self.tun = True
         self.apt_sources = []
         self.curl_calls = []
+        self.volume = None
+        self.foreign_volume = False
+        self.made = 0
+        self.keeper_broken = False
+        # How often Tailscale is asked before it has noticed a new Serve file; None: it never does.
+        self.serve_lag = 0
+        self.serving = {}
 
     def config(self):
         return json.loads((self.directory / "compose.yaml").read_text())
@@ -81,6 +94,60 @@ class Engine:
         if check and result.returncode:
             d.fail("command_failed", "Fixture command failed")
         return result
+
+    def end(self, *names):
+        """These containers stop, and with them the terminals that run inside."""
+        for name in names:
+            self.containers[name]["State"]["Running"] = False
+        if ("sessions" if "sessions" in self.containers else "portal") in names:
+            self.sessions = []
+
+    def up(self, args):
+        """As Compose does it: a container whose definition changed is replaced, one that is the same is started."""
+        self.network_exists = True
+        cfg = self.config()
+        services = [name for name in ("tailscale", "sessions", "portal") if name in cfg["services"]]
+        chosen = [name for name in services if name in args] if "--no-deps" in args else services
+        assert "--no-deps" in args or not set(services) & set(args)
+        if "--remove-orphans" in args:
+            for name in set(self.containers) - set(services):
+                self.end(name)
+                del self.containers[name]
+        for name in cfg.get("volumes", {}):
+            made = {"Name": cfg["name"] + "_" + name, "Driver": cfg["volumes"][name]["driver"], "Options": cfg["volumes"][name]["driver_opts"], "Labels": cfg["volumes"][name]["labels"]}
+            self.volume = self.volume or made
+        for name in chosen:
+            service = cfg["services"][name]
+            definition = json.dumps(service, sort_keys=True)
+            old = self.containers.get(name)
+            if old and "--force-recreate" not in args and old["definition"] == definition:
+                if old["State"]["Running"]:
+                    continue
+            else:
+                if old:
+                    self.end(name)
+                self.made += 1
+                source = next((i for i in self.images.values() if i["Id"] == service["image"]), {"Config": {}})
+                labels = {**source["Config"].get("Labels", {}), **service["labels"], "com.docker.compose.service": name}
+                self.containers[name] = {"Id": format(self.made, "064x"), "State": {}, "definition": definition, "Image": service["image"],
+                                         "Config": {"Labels": labels, "Image": service["image"], "Env": [k + "=" + v for k, v in service.get("environment", {}).items()]}}
+            self.containers[name]["State"]["Running"] = True
+            if name == "tailscale":
+                self.namespace_mismatch = False
+                self.serving = json.loads((self.directory / "serve" / "serve.json").read_text())
+                self.made += 1
+                self.containers[name]["network"] = self.made
+            else:
+                self.containers[name]["network"] = self.containers["tailscale"]["network"]
+
+    def opens_terminals(self):
+        """Portal asks the `portal keep` in the other container."""
+        portal, sessions = self.containers["portal"], self.containers.get("sessions")
+        if "PORTAL_KEEPER=required" not in portal["Config"]["Env"]:
+            return True
+        understood = portal["Config"]["Labels"][d.LABEL + "keeper-protocols"].split()
+        return bool(sessions and sessions["State"]["Running"] and not self.keeper_broken
+                    and sessions["Config"]["Labels"][d.LABEL + "keeper-protocols"].split()[-1] in understood)
 
     def dispatch(self, argv, stdin):
         def out(value, rc=0):
@@ -118,12 +185,9 @@ class Engine:
             command = args[0]
             if command == "config":
                 return d.Result()
-            if command == "stop":
-                for value in self.containers.values():
-                    value["State"]["Running"] = False
-                self.sessions = []
-                return d.Result()
             if command == "down":
+                assert "--remove-orphans" in args
+                self.end(*self.containers)
                 self.containers = {}
                 self.network_exists = False
                 return d.Result()
@@ -131,25 +195,29 @@ class Engine:
                 if self.up_failures:
                     self.up_failures -= 1
                     return d.Result(1)
-                self.network_exists = True
-                self.namespace_mismatch = False
-                cfg = self.config()
-                chosen = [x for x in ("tailscale", "portal") if x in args] or ["tailscale", "portal"]
-                for name in chosen:
-                    service = cfg["services"][name]
-                    labels = {**service["labels"], "com.docker.compose.service": name}
-                    self.containers[name] = {"Id": ("a" if name == "portal" else "b") * 64,
-                                             "State": {"Running": True}, "Config": {"Labels": labels,
-                                                 "Env": [k + "=" + v for k, v in service.get("environment", {}).items()]},
-                                             "Image": service["image"]}
+                self.up(args[1:])
                 return d.Result()
+        if argv[:2] == ["docker", "stop"]:
+            self.end(*[name for name, value in self.containers.items() if value["Id"] in argv[4:]])
+            return d.Result()
+        if argv[:3] == ["docker", "volume", "inspect"]:
+            if not self.volume or self.volume["Name"] != argv[3]:
+                return d.Result(1, "[]")
+            return out([{**self.volume, "Labels": None if self.foreign_volume else self.volume["Labels"]}])
+        if argv[:3] == ["docker", "volume", "rm"]:
+            assert self.volume["Name"] == argv[3] and not self.containers
+            self.volume = None
+            return d.Result()
         if argv[:2] == ["docker", "exec"]:
             command = argv[argv.index("--user") + 2:]
             if command[0] == "-i":
                 command = command[1:]
             container_id, args = command[0], command[1:]
+            service = next(name for name, value in self.containers.items() if value["Id"] == container_id)
+            assert argv[argv.index("--user") + 1] == ("0:0" if service == "tailscale" else d.SERVER_USER)
             if args == ["readlink", "/proc/self/ns/net"]:
-                return d.Result(0, "net:[1234]" if not self.namespace_mismatch or container_id.startswith("a") else "net:[5678]")
+                network = 5678 if self.namespace_mismatch and service == "tailscale" else self.containers[service]["network"]
+                return d.Result(0, "net:[%d]" % network)
             if args[0] == "portal":
                 if args[1] == "bootstrap-status":
                     return out({"owner_exists": self.owner, "owner_ready": self.owner_ready})
@@ -179,7 +247,11 @@ class Engine:
                 if args[0] == "cert":
                     return d.Result(0) if self.cert_enabled else d.Result(1, "HTTPS not enabled https://login.tailscale.com/admin/dns")
                 if args[:2] == ["serve", "status"]:
-                    return out(json.loads((self.directory / "serve" / "serve.json").read_text()))
+                    if self.serve_lag:
+                        self.serve_lag -= 1
+                    elif self.serve_lag is not None:
+                        self.serving = json.loads((self.directory / "serve" / "serve.json").read_text())
+                    return out(self.serving)
             if args[0] == "curl":
                 self.curl_calls.append(args)
                 record = json.loads((self.directory / "deployment.json").read_text())
@@ -188,7 +260,7 @@ class Engine:
                     serve = json.loads((self.directory / "serve" / "serve.json").read_text())
                     if not serve or self.endpoint_broken or (self.endpoint_results and not self.endpoint_results.pop(0)):
                         return d.Result(22)
-                return out({"api_version": 2, "public_url": record.get("public_url") or "http://127.0.0.1:8080"})
+                return out({"api_version": 2, "public_url": record.get("public_url") or "http://127.0.0.1:8080", "capabilities": {"terminals": self.opens_terminals()}})
         if argv[:2] == ["docker", "logs"]:
             return d.Result(0, 'password="top-secret" token=example tskey-auth-12345 https://login.tailscale.com/a/private\nnormal line\n')
         if argv[0] == "apt-get":
@@ -304,6 +376,19 @@ class FilesystemCase(unittest.TestCase):
         self.passkey_created()
         return self.run_action("status")
 
+    def ready_as_0_7_0(self):
+        """An installation from before `portal keep`: two containers, and terminals in Portal's own."""
+        self.engine.images[d.DEFAULT_IMAGE] = image(protocols=None)
+        result = self.ready()
+        self.assertEqual(set(self.engine.containers), {"tailscale", "portal"})
+        return result
+
+    def ids(self):
+        return {name: value["Id"] for name, value in self.engine.containers.items()}
+
+    def terminals(self, count=1):
+        self.engine.sessions = [{"active": True} for _ in range(count)]
+
     def passkey_created(self):
         """What the person's browser does with the setup link."""
         self.engine.owner = self.engine.owner_ready = True
@@ -407,7 +492,7 @@ class LifecycleTests(FilesystemCase):
         self.assertEqual(result["phase"], "awaiting_https")
 
     def test_update_active_and_unknown_sessions_rejected_before_mutation(self):
-        self.ready()
+        self.ready_as_0_7_0()
         self.engine.sessions = [{"active": True}]
         before = len(self.engine.calls)
         self.assert_error("active_sessions", lambda: self.run_action("update", image=NEXT))
@@ -416,7 +501,7 @@ class LifecycleTests(FilesystemCase):
         self.assert_error("session_state_unknown", lambda: self.run_action("backup"))
 
     def test_update_explicit_interrupt_recreates_dependents_preserves_selection(self):
-        self.ready()
+        self.ready_as_0_7_0()
         owner = self.record()["owner_token"]
         self.engine.sessions = [{"active": True}]
         result = self.run_action("update", image=NEXT, allow_session_interruptions=True)
@@ -427,6 +512,10 @@ class LifecycleTests(FilesystemCase):
         force = [a for a, _ in self.engine.calls if "--force-recreate" in a]
         self.assertTrue(force)
         self.assertTrue(all("--no-deps" not in a for a in force))
+        # That was the last time: from now on terminals have a container of their own.
+        self.assertEqual(set(self.engine.containers), {"tailscale", "sessions", "portal"})
+        self.assertEqual(self.engine.sessions, [])
+        self.assertEqual(self.record()["keeper"], {"image_id": NEW, "version": "0.7.1", "protocols": [1]})
 
     def test_update_waits_for_asynchronous_serve_readiness(self):
         self.ready()
@@ -574,7 +663,8 @@ class LifecycleTests(FilesystemCase):
                 database.write_bytes(b"candidate migration")
                 recovery = self.manager("install")
                 original_restore, original_start, original_save = recovery.restore_snapshot, recovery.start, recovery.save
-                def restore(name):
+                def restore(name, in_place=False):
+                    self.assertFalse(in_place)
                     self.assertFalse(recovery.running_services())
                     self.assertEqual(json.loads((self.directory / "serve" / "serve.json").read_text()), {})
                     if boundary == "before_restore":
@@ -691,7 +781,7 @@ class LifecycleTests(FilesystemCase):
         self.assertFalse(any("up" in a or "stop" in a or "down" in a for a, _ in self.engine.calls))
 
     def test_recovery_cannot_interrupt_new_sessions_without_consent(self):
-        self.ready()
+        self.ready_as_0_7_0()
         manager = self.manager("update", image=NEXT)
         manager.start = mock.Mock(side_effect=KeyboardInterrupt())
         with self.assertRaises(KeyboardInterrupt):
@@ -760,6 +850,7 @@ class LifecycleTests(FilesystemCase):
         self.assertTrue(any(argv == ["docker", "pull", d.TAILSCALE_IMAGE] for argv, _ in self.engine.calls))
 
     def test_cancelled_public_url_change_cannot_recreate_without_session_consent(self):
+        self.engine.images[d.DEFAULT_IMAGE] = image(protocols=None)
         self.install()
         self.engine.state = "Running"
         record = self.record()
@@ -1263,7 +1354,7 @@ class ConversationTests(FilesystemCase):
             self.assertEqual(command[command.index("--mode") + 1], mode)
 
     def test_update_asks_before_it_closes_terminals(self):
-        self.ready()
+        self.ready_as_0_7_0()
         self.engine.sessions = [{"active": True}]
         self.assert_error("cancelled", lambda: self.talk("update", "--image", NEXT, answers=["n"]))
         self.assertEqual(self.record()["image_id"], OLD)
@@ -1334,27 +1425,42 @@ class ValidationTests(unittest.TestCase):
 
     def test_compose_security_and_standalone_template(self):
         record = {"deployment_id": ID, "owner_token": "f" * 64, "hostname": "portal", "tailscale_image": d.TAILSCALE_IMAGE,
-                  "project": "portal-" + ID, "image_id": OLD, "public_url": None}
-        compose = d.compose_spec(record, Path("/opt/portal") / ID)
-        tail, server = compose["services"]["tailscale"], compose["services"]["portal"]
-        self.assertEqual(server["network_mode"], "service:tailscale")
-        self.assertEqual(server["user"], d.SERVER_USER)
+                  "project": "portal-" + ID, "image_id": OLD, "version": "0.8.0", "keeper_protocols": [1], "public_url": None}
+        compose = d.compose_spec({**record, "keeper": d.own_keeper(record)}, Path("/opt/portal") / ID)
+        tail, server, sessions = (compose["services"][name] for name in ("tailscale", "portal", "sessions"))
         self.assertEqual(server["command"][-1], "127.0.0.1:8080")
+        self.assertEqual(server["environment"]["PORTAL_KEEPER"], "required")
+        self.assertEqual(sessions["command"], ["keep"])
         self.assertEqual(tail["cap_add"], ["NET_ADMIN", "NET_RAW"])
-        self.assertNotIn("cap_add", server)
         self.assertEqual(tail["environment"]["TS_AUTH_ONCE"], "true")
         self.assertEqual(tail["environment"]["TS_ACCEPT_DNS"], "true")
-        for service in (tail, server):
+        for service in (tail, server, sessions):
             self.assertNotIn("ports", service)
             self.assertNotIn("privileged", service)
             self.assertNotIn("docker.sock", json.dumps(service))
             self.assertNotIn("TS_AUTHKEY", json.dumps(service))
-        self.assertNotIn("tailscale-state", json.dumps(server))
-        self.assertNotIn("tailscaled.sock", json.dumps(server))
-        self.assertNotIn("/config", json.dumps(server))
-        self.assertEqual(server["logging"]["options"], {"max-size": "10m", "max-file": "3"})
+        for service in (server, sessions):
+            self.assertEqual(service["network_mode"], "service:tailscale")
+            self.assertEqual(service["user"], d.SERVER_USER)
+            self.assertTrue(service["read_only"])
+            self.assertEqual(service["cap_drop"], ["ALL"])
+            self.assertNotIn("cap_add", service)
+            self.assertNotIn("tailscale-state", json.dumps(service))
+            self.assertNotIn("tailscaled.sock", json.dumps(service))
+            self.assertNotIn("/config", json.dumps(service))
+            self.assertEqual(service["logging"]["options"], {"max-size": "10m", "max-file": "3"})
+            # Both see the same sockets and keys, in memory only.
+            self.assertEqual([(v["type"], v["source"]) for v in service["volumes"] if v["target"] == d.RUN_DIR], [("volume", "run")])
+            self.assertFalse([mount for mount in service["tmpfs"] if d.RUN_DIR in mount])
+        options = compose["volumes"]["run"]["driver_opts"]
+        self.assertEqual(options["type"], "tmpfs")
+        self.assertTrue({"uid=10001", "gid=10001", "mode=0700", "nosuid", "nodev", "noexec"} <= set(options["o"].split(",")))
         template = json.loads((HELPER.parent / "compose.template.yaml").read_text())
         self.assertEqual(template, compose)
+        # Without `portal keep` it is to the letter what 0.7.0 made. An installation keeps that until
+        # its next update, and gets it back when that fails.
+        old = d.compose_spec({**record, "version": "0.7.0", "keeper_protocols": None}, Path("/opt/portal") / ID)
+        self.assertEqual(hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest(), OLD_LAYOUT)
 
     def test_version_ordering(self):
         self.assertLess(d.version_key("0.5.0-beta.9"), d.version_key("0.5.0-beta.17"))
@@ -1408,6 +1514,40 @@ class RunnerTests(unittest.TestCase):
     def test_multiline_private_keys_are_redacted(self):
         value = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----"
         self.assertNotIn("abc", d.redact(value))
+
+
+class SignalTests(unittest.TestCase):
+    """What can end the installer in the middle of its work."""
+    def setUp(self):
+        for name in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, name, signal.getsignal(name))
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def main(self, sent):
+        did = []
+
+        class Installer:
+            def __init__(self, _options):
+                pass
+
+            def status(self):
+                try:
+                    signal.raise_signal(sent)
+                    did.append("went on")
+                except KeyboardInterrupt:
+                    did.append("cleaned up")
+                    raise
+        with mock.patch.object(d, "Installer", Installer), mock.patch.object(d.os, "geteuid", return_value=0), contextlib.redirect_stderr(io.StringIO()):
+            return d.main(["status"]), did
+
+    def test_a_lost_connection_ends_it_like_ctrl_c(self):
+        for sent in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sent.name):
+                self.assertEqual(self.main(sent), (1, ["cleaned up"]))
+
+    def test_with_nohup_it_goes_on(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.assertEqual(self.main(signal.SIGHUP), (0, ["went on"]))
 
 
 if __name__ == "__main__":

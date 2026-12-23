@@ -33,7 +33,7 @@ sudo -u portal portal doctor
 
 `doctor` checks the dependencies, the permissions of the state directory and that Portal does not run as root.
 
-## Service
+## Services
 
 Copy the files in `server/examples/systemd/` to `/etc/systemd/system/`. Set `PORTAL_PUBLIC_URL` in `portal.service` to
 the HTTPS address of this server, and start it:
@@ -43,6 +43,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now portal.service portal-prune.timer
 sudo tailscale serve --bg http://127.0.0.1:8080
 ```
+
+`portal.service` also starts `portal-sessions.service`. The terminals run in that one, so you can restart
+`portal.service` at any time and they stay open. Stopping or restarting `portal-sessions.service` ends them.
 
 Portal listens on loopback only, and Tailscale Serve puts private HTTPS in front of it. Never use Tailscale Funnel.
 
@@ -63,6 +66,85 @@ replaces all of them when you lose yours. Access to the server is the way back i
 
 Then open the address in your browser and sign in.
 
+## Updating
+
+Build the new version as above. Then put it in place and tell both services, in this order:
+
+```sh
+sudo install -m 0755 target/release/portal /usr/local/bin/portal
+sudo systemctl restart portal
+sudo systemctl reload portal-sessions
+```
+
+The terminals stay open, and browsers return to them by themselves. A terminal keeps the `ssh` that it was started with,
+so after a security update of OpenSSH, end your terminals and open them again.
+
+Use `install`, as above, and not `cp`: that can't replace a program that is running. When the new program can't run on
+this server, for example because it was built on a newer system, `portal` does not come up again. Your terminals stay
+open: put the old program back and restart `portal`.
+
+Without the `reload` everything works too, but `portal-sessions` keeps running the old version. `portal doctor` tells
+when that is so:
+
+```sh
+sudo -u portal env PORTAL_KEEPER=required portal doctor
+```
+
+## Coming from 0.7.0
+
+In 0.7.0 the terminals ran in `portal.service` itself, and every restart ended them. Now they get a service of their
+own. They end one last time, in step 4. As root without `sudo`, for example in a Proxmox container, leave `sudo` out and
+write `runuser -u portal --` instead of `sudo -u portal`.
+
+1. Build the new version and put it in place. The old one goes on until step 4:
+
+   ```sh
+   sudo install -m 0755 target/release/portal /usr/local/bin/portal
+   sudo cp server/examples/systemd/portal-sessions.service /etc/systemd/system/
+   ```
+
+2. See what your service sets:
+
+   ```sh
+   systemctl cat portal.service | grep -E '^(User|Group|RuntimeDirectory)|PORTAL_(STATE|RUN)_DIR'
+   ```
+
+   Both services need the same user and the same `PORTAL_STATE_DIR` and `PORTAL_RUN_DIR`. The new file has the user
+   `portal`, `PORTAL_STATE_DIR=/var/lib/portal` and no `PORTAL_RUN_DIR`. Change it when yours are different. A line with
+   `RuntimeDirectory` has to move to the new file, because systemd removes that folder when its service stops.
+
+3. Tell `portal.service` about the other one. This small file adds three things and leaves your own settings alone:
+
+   ```sh
+   sudo install -D -m 0644 server/examples/systemd/from-0.7.0/sessions.conf \
+     /etc/systemd/system/portal.service.d/sessions.conf
+   ```
+
+4. Restart. This ends the terminals that are open:
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl restart portal
+   ```
+
+5. Check it. `doctor` has to say `[ok] keeper`:
+
+   ```sh
+   systemctl is-active portal-sessions portal
+   sudo -u portal env PORTAL_STATE_DIR=/var/lib/portal PORTAL_KEEPER=required portal doctor
+   ```
+
+   Then open a terminal, run `sudo systemctl restart portal`, and see it come back.
+
+From now on, update as described [above](#updating). To go back to how it was, remove `sessions.conf` and run these. They
+end the terminals that are open:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl stop portal-sessions
+sudo systemctl restart portal
+```
+
 ## Settings
 
 | Variable | Default | What it does |
@@ -70,9 +152,13 @@ Then open the address in your browser and sign in.
 | `PORTAL_STATE_DIR` | `/var/lib/portal` | Where the database, sessions, output and known hosts live |
 | `PORTAL_RUN_DIR` | `run/` in the state directory | Sockets and temporary keys. Use a tmpfs to keep keys off the disk |
 | `PORTAL_PUBLIC_URL` | none | The HTTPS address. Passkeys belong to its host name |
+| `PORTAL_KEEPER` | none | `required`: terminals belong to `portal-sessions.service` and stay open when `portal.service` stops |
 | `PORTAL_MAX_LOG_BYTES` | `16777216` | How much output each session keeps. `0` keeps everything |
 | `PORTAL_LOGGING_MODE` | `full` | `disabled` stores no terminal output, so there are no previews and no history |
 | `PORTAL_ALLOWED_TARGETS` | everything | The only hosts Portal may connect to: `*.internal,192.0.2.0/24` |
+
+`portal-sessions.service` only needs the first two, and they have to be the same there. The others are for
+`portal.service`.
 
 The server removes old sessions at its start and every hour. By hand:
 
@@ -91,7 +177,7 @@ removed for good at the first start: remote desktops (VNC) with their passwords,
 forwarding, key files on a computer, and the theme and text size of the desktop app. Hosts that used a key file or an
 agent now use your default key.
 
-A vault key that the desktop app encrypted is marked *Locked* in the vault. Choose its key file once, or delete it.
+A vault key that the desktop app encrypted is marked *Needs its key file* in the vault. Choose its key file once, or delete it.
 
 1. Stop the old service and make a copy of its data. The names can differ on your server:
 
@@ -108,7 +194,7 @@ A vault key that the desktop app encrypted is marked *Locked* in the vault. Choo
    sudo chown -R portal:portal /var/lib/portal
    ```
 
-4. Install the new service, as above, and take your settings over. `PORTAL_HUB_…` is now `PORTAL_…`. Portal does not
+4. Install the new services, as above, and take your settings over. `PORTAL_HUB_…` is now `PORTAL_…`. Portal does not
    start while a setting still has its old name. `PORTAL_HUB_SSH_PORT` is gone.
 5. Did you sign in with a password before? Then make a passkey, as above. Your account keeps its name.
 6. Remove what is left: `/usr/local/bin/portal-hub`, the old service files, the `portal-hub` user, and its lines in

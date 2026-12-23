@@ -1,0 +1,20 @@
+[Unit]
+Description=Portal terminals
+After=network-online.target
+Wants=network-online.target
+
+# The terminals run in here, so that portal.service can restart without ending them. That service starts this one.
+# Stopping or restarting this one ends every terminal.
+[Service]
+Type=simple
+User=portal
+Group=portal
+# PORTAL_STATE_DIR and PORTAL_RUN_DIR have to be the same as in portal.service.
+Environment=PORTAL_STATE_DIR=/var/lib/portal
+ExecStart=/usr/local/bin/portal keep
+# "systemctl reload portal-sessions" takes a new version of Portal into use. The terminals stay open.
+ExecReload=/bin/kill -HUP $MAINPID
+# On a stop it ends its terminals itself, one by one.
+KillMode=mixed
+Restart=always
+RestartSec=5s

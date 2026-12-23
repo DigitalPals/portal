@@ -1,6 +1,9 @@
-import { createStore } from "solid-js/store";
-import type { Host, HostGroup } from "../api/types";
-import { now, readStorage, writeStorage } from "../lib/util";
+import { createStore, reconcile } from "solid-js/store";
+import { api } from "../api/http";
+import type { Host, HostFact, HostGroup } from "../api/types";
+import { address, now, readStorage, writeStorage } from "../lib/util";
+import { detectOs } from "../ui/detectOs";
+import { onLive } from "./live";
 import { applyChanges, plain, same } from "./patch";
 import { edit, sync } from "./sync";
 
@@ -111,18 +114,39 @@ export function deleteGroup(id: string): Promise<void> {
   });
 }
 
-// What this browser learned about a host. It is not synced.
+// The system of a host and when somebody last connected. The server learns that for an
+// address, so every browser has it. A copy stays here: the next visit starts with the icons.
+// Entries by the ID of a host are from before the server kept them.
 
-export interface HostFacts { os?: string; connected?: string }
+export interface HostFacts { os?: string; name?: string; connected?: string }
 const FACTS = "portal.hosts";
 const [facts, setFacts] = createStore<Record<string, HostFacts>>(readStorage(localStorage, FACTS, {}));
-/** Remember the detected system or the time of the last connection. */
-export function noteHost(id: string, patch: HostFacts): void {
-  setFacts(id, { ...facts[id], ...patch });
-  writeStorage(localStorage, FACTS, facts);
+/** User names keep their case, host names have none. */
+const place = (host: { username: string; hostname: string; port: number }) => address({ ...host, hostname: host.hostname.toLowerCase() });
+export const hostOs = (host: Host | undefined): string | undefined => host && (facts[place(host)]?.os ?? facts[host.id]?.os);
+export const lastConnected = (host: Host): string | undefined => facts[place(host)]?.connected ?? facts[host.id]?.connected;
+/** What the machine at this address calls itself. */
+export const machineName = (target: Parameters<typeof place>[0]): string | undefined => facts[place(target)]?.name;
+/** Whether the server still has to find out what system this address runs. */
+export const unknownOs = (target: Parameters<typeof place>[0]): boolean => !facts[place(target)]?.os;
+
+export function startFacts(): () => void {
+  let gone = false;
+  const read = async () => {
+    const { facts: all } = await api<{ facts: HostFact[] }>("GET", "/api/hosts/facts");
+    if (gone) return;
+    const byId = Object.fromEntries(Object.entries(facts).filter(([key]) => !key.includes("@")));
+    const byPlace = Object.fromEntries(all.map((fact) => [
+      place({ username: fact.target_user, hostname: fact.target_host, port: fact.target_port }),
+      { ...(fact.uname && { os: detectOs(fact.uname, fact.os_release) }), ...(fact.node && { name: fact.node }), ...(fact.connected_at && { connected: fact.connected_at }) },
+    ]));
+    setFacts(reconcile({ ...byId, ...byPlace }));
+    writeStorage(localStorage, FACTS, facts);
+  };
+  // Only icons and an order depend on it. The next connection tries again.
+  const deaf = onLive("facts", () => { read().catch(() => {}); });
+  return () => { gone = true; deaf(); };
 }
-export const hostOs = (host: Host | undefined): string | undefined => host && facts[host.id]?.os;
-export const lastConnected = (host: Host): string | undefined => facts[host.id]?.connected;
 
 export type HostField = "name" | "hostname" | "port" | "username";
 export type HostErrors = Partial<Record<HostField, string>>;

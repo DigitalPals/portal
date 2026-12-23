@@ -1,5 +1,27 @@
-import { createUniqueId, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createUniqueId, onCleanup, onMount, Show, useContext, type JSX } from "solid-js";
 import { Icon } from "./Icon";
+import { Resting } from "./resting";
+import { frontDialog, settle } from "./toast";
+
+const homes = new WeakMap<Element, Element>();
+/**
+ * Everything outside a modal dialog is dead, also messages that are drawn over it. So they live in the one in front.
+ * To be called when one has opened, and while one that closes is still in the page.
+ */
+function takeMessages(): void {
+  const front = frontDialog();
+  for (const messages of document.querySelectorAll(".messages")) {
+    if (!homes.has(messages)) homes.set(messages, messages.parentElement!);
+    const home = homes.get(messages)!, to = front ?? home;
+    // The page that these were made for is gone, after a lock for example. The new one has its own.
+    if (!home.isConnected) { messages.remove(); continue; }
+    if (messages.parentElement === to) continue;
+    const shown = messages.querySelector<HTMLElement>(":popover-open");
+    to.append(messages);
+    shown?.showPopover();
+  }
+  settle(true);
+}
 
 /**
  * The bare modal <dialog>. Focus trapping, Escape and the inert background come
@@ -12,14 +34,28 @@ export function Modal(props: { class: string; label?: string; labelledBy?: strin
   let gone = false;
   let field: Element | null;
   let caret: number | null = null;
+  let inside: HTMLElement | undefined;
+  const resting = useContext(Resting);
   onMount(() => {
     field = document.activeElement;
-    if (field instanceof HTMLInputElement) caret = field.selectionStart;
-    dialog.showModal();
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) caret = field.selectionStart;
+  });
+  // Nothing can lie over an open dialog, so to rest it really closes, and at once instead of fading.
+  createEffect(() => {
+    dialog.style.transition = resting() ? "none" : "";
+    if (resting()) {
+      inside = document.activeElement as HTMLElement;
+      dialog.close();
+    } else {
+      dialog.showModal();
+      if (dialog.contains(inside!)) inside!.focus();
+    }
+    takeMessages();
   });
   onCleanup(() => {
     gone = true;
     dialog.close();
+    takeMessages();
     // Chromium gives the focus back to a text field, but loses its caret when the
     // dialog leaves the page in the same moment: Ctrl+A would select the page.
     if (caret !== null && field === document.activeElement) (field as HTMLInputElement).setSelectionRange(caret, caret);
@@ -27,7 +63,7 @@ export function Modal(props: { class: string; label?: string; labelledBy?: strin
   return (
     <dialog
       ref={dialog} class={props.class} role={props.alert ? "alertdialog" : undefined} aria-label={props.label} aria-labelledby={props.labelledBy} aria-describedby={props.describedBy} style={props.style}
-      onClose={() => { if (!gone) props.onClose(); }}
+      onClose={() => { if (!gone && !resting()) props.onClose(); }}
       onPointerDown={(event) => { pressedBackdrop = event.target === dialog; }}
       onClick={(event) => { if (pressedBackdrop && event.target === dialog) dialog.close(); }}
     >{props.children}</dialog>

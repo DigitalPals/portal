@@ -66,7 +66,10 @@
 .running-item { flex: none; display: flex; align-items: center; gap: 9px; max-width: 250px; height: 38px; padding: 0 12px 0 8px; border-radius: 10px; font-size: 13px; font-weight: 550; box-shadow: inset 0 0 0 1px var(--line); transition: background var(--fast), box-shadow var(--fast); }
 .running-item:hover { background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 .running-item:focus-visible { outline-offset: -2px; }
+.running-mark { position: relative; display: grid; }
+.running-mark > .dot { position: absolute; right: -6px; bottom: -5px; border: 2px solid var(--panel); }
 .running-time { margin-left: auto; padding-left: 6px; font-size: 12px; font-weight: 450; color: var(--text-2); white-space: nowrap; }
+.running-item:has([data-sign="!"]) .running-time { color: var(--text); font-weight: 550; }
 
 /* Shown only when the server takes longer than a blink. */
 .hosts-loading { animation: appear 160ms 140ms backwards; }

@@ -43,6 +43,21 @@
           "process_id": { "type": "integer" },
           "active": { "type": "boolean" },
           "last_output_at": { "type": "string", "format": "date-time" },
+          "activity": {
+            "type": "object",
+            "properties": {
+              "state": { "enum": ["idle", "working", "blocked", "done", "error"] },
+              "kind": { "enum": ["permission", "question", "auth"] },
+              "app": { "type": "string", "minLength": 1 },
+              "title": { "type": "string" },
+              "message": { "type": "string" },
+              "progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+              "since": { "type": "string", "format": "date-time" },
+              "needs_you": { "type": "boolean" },
+              "window_title": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
           "preview_base64": { "type": "string" },
           "preview_truncated": { "type": "boolean" }
         },

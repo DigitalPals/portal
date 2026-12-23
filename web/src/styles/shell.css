@@ -44,12 +44,21 @@
 .tab:hover .tab-close, .tab[aria-selected="true"] .tab-close { opacity: 1; }
 .tab-close:hover { background: color-mix(in srgb, var(--text-3) 24%, transparent); }
 .tab-mark { position: relative; display: grid; }
-.tab .dot { position: absolute; right: -4px; bottom: -4px; width: 10px; height: 10px; border: 2px solid var(--frame); }
+.tab .dot { position: absolute; right: -4px; bottom: -4px; border: 2px solid var(--frame); }
+.tab .dot:not([data-sign]) { width: 10px; height: 10px; }
+.tab .dot[data-sign] { right: -7px; bottom: -6px; }
 .tab[aria-selected="true"] .dot { border-color: var(--hover); }
 .tab-rename { flex: 1; min-width: 0; height: 22px; margin: 0 -2px 0 -5px; padding: 0 4px; border: 0; border-radius: 4px; background: var(--frame); box-shadow: 0 0 0 1.5px var(--ring); outline: 0; user-select: text; }
 /* While sorting, the dragged tab floats and the others slide. */
 .tabs[data-sorting] .tab { transition: translate 160ms var(--ease); }
 .tabs[data-sorting] .tab[data-dragging] { z-index: 1; transition: none; box-shadow: 0 4px 14px rgb(0 0 0 / .28); }
+/* Tabs that are on screen together are one shape. */
+.tab[data-joins~="right"] { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.tab[data-joins~="left"] { margin-left: -4px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.tab[data-joins~="left"]::before { content: ""; position: absolute; left: 0; width: 1px; height: 16px; background: var(--border); }
+.tab[data-joins] { background: color-mix(in srgb, var(--hover) 38%, transparent); }
+.tab[data-shown] { background: color-mix(in srgb, var(--hover) 70%, transparent); color: var(--text); }
+.tab[data-joins][aria-selected="true"] { background: var(--hover); }
 .terminal-actions { gap: 2px; }
 
 /* Sidebar */
@@ -64,7 +73,9 @@
 .sidebar[data-collapsed] .nav-item { padding: 0 9px; position: relative; }
 .sidebar[data-collapsed] .nav-label { display: none; }
 .nav-item > .dot { margin: 0 6px 0 auto; }
-.sidebar[data-collapsed] .nav-item > .dot, .bottom-nav .nav-item > .dot { position: absolute; top: 5px; left: 26px; margin: 0; width: 10px; height: 10px; border: 2px solid var(--frame); }
+.nav-item > .dot + .count { margin-left: 0; }
+.sidebar[data-collapsed] .nav-item > .dot, .bottom-nav .nav-item > .dot { position: absolute; top: 3px; left: 22px; margin: 0; border: 2px solid var(--frame); }
+.sidebar[data-collapsed] .dot + .count { display: none; }
 .sidebar[data-collapsed] .count { position: absolute; top: 1px; right: 0; min-width: 16px; padding: 0 4px; line-height: 16px; font-size: 10px; background: var(--accent); color: var(--on-accent); }
 .sidebar-foot { margin-top: auto; }
 
@@ -84,11 +95,13 @@
   .sidebar { display: none; }
   .bottom-nav { grid-area: nav; display: flex; justify-content: space-around; padding: 5px 4px max(5px, env(safe-area-inset-bottom)); background: var(--frame); }
   .app[data-terminal] .bottom-nav { display: none; }
-  .app[data-terminal] .tab-home { display: grid; }
-  .bottom-nav .nav-item { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0; font-size: 11px; background: none; }
+  .app[data-terminal] .tab-home { display: grid; position: relative; }
+  /* The way to the other sessions says that one of them needs the owner, also when its tab is out of sight. */
+  .app:has(.bottom-nav .dot) .tab-home::before { content: ""; position: absolute; inset: 6px 4px auto auto; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+  .bottom-nav .nav-item { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0; font-size: min(11px, 3.9vw); background: none; }
   .bottom-nav .nav-item[aria-current="page"] { color: var(--accent); }
   .bottom-nav .nav-item { position: relative; }
-  .bottom-nav .nav-item > .dot { top: 4px; left: calc(50% + 6px); }
+  .bottom-nav .nav-item > .dot { top: 0; left: calc(50% + 5px); }
   .bottom-nav .count { display: none; }
   .page { padding: 0 16px 24px; }
   .page-head { height: 58px; margin-bottom: 8px; gap: 8px; }
@@ -104,8 +117,14 @@
   .banner { visibility: visible; position: fixed; bottom: calc(68px + env(safe-area-inset-bottom)); left: 50%; translate: -50%; height: 34px; margin: 0; padding: 0 15px; border-radius: 17px; z-index: 3; background: color-mix(in srgb, var(--warn) 13%, var(--surface)); box-shadow: var(--shadow), 0 0 0 1px var(--border); }
   .banner-text { display: inline; }
   .app[data-terminal] .banner { display: none; }
-  .toasts { inset: auto 16px calc(70px + env(safe-area-inset-bottom)) 16px; }
+  .toasts { inset: auto 16px max(70px + env(safe-area-inset-bottom), var(--floor) + 10px) 16px; }
+  .toasts[data-top] { inset: calc(52px + env(safe-area-inset-top)) 16px auto; }
+  /* One at a time over a terminal or a form. The one before shows when it goes. */
+  :is(.app[data-terminal], .dialog) .toast:not(:last-child) { display: none; }
 }
+
+/* A phone with its text twice as large */
+@media (max-width: 300px) { .page-head { flex-wrap: wrap; height: auto; padding-block: 10px; } .page-head > .row { flex-wrap: wrap; margin-left: 0; } }
 
 /* Sign-in and other full-screen states */
 .gate { position: relative; display: grid; place-content: center; justify-items: center; gap: 10px; height: 100dvh; padding: 24px; text-align: center; }
@@ -113,5 +132,6 @@
 .gate h1 { font-size: 22px; }
 .gate p { max-width: 340px; color: var(--text-2); }
 .gate .btn { height: 42px; min-width: 240px; margin-top: 14px; font-size: 14px; border-radius: 10px; }
+.gate .btn + .btn { margin-top: -4px; }
 .gate .gate-error { color: var(--danger); min-height: 1.45em; }
 .gate small { position: absolute; inset: auto 24px max(28px, env(safe-area-inset-bottom)); color: var(--text-3); font-size: 12.5px; text-wrap: balance; }

@@ -4,9 +4,10 @@ import { quickConnect } from "../data/connect";
 import { hostOs } from "../data/hosts";
 import { openSession, sessionName } from "../data/names";
 import { theme } from "../data/prefs";
-import { activeSessions, clock, allSessions, refreshSessions, renameSession, sessionOutput } from "../data/sessions";
+import { activeSessions, clock, allSessions, markOf, refreshSessions, renameSession, sessionOutput } from "../data/sessions";
 import { sync } from "../data/sync";
 import { sessionHost, sessionTarget, tabs, updateTab } from "../data/tabs";
+import { headline } from "../lib/activity";
 import { focusBeside, moveBetweenCards } from "../lib/arrows";
 import { go } from "../lib/router";
 import { duration, matches } from "../lib/details";
@@ -22,10 +23,11 @@ const FEW = 8;
 
 export default function Sessions(): JSX.Element {
   const [query, setQuery] = createSignal("");
-  // Sorted by start time, so a card never moves while its session prints output.
-  const running = createMemo(() => activeSessions().toSorted(newest("created_at")));
+  // What needs the owner, then by start time, so a card never moves while its session prints output.
+  const needs = (session: Session) => Number(session.activity?.needs_you ?? 0);
+  const running = createMemo(() => activeSessions().toSorted((a, b) => needs(b) - needs(a) || newest("created_at")(a, b)));
   const ended = createMemo(() => allSessions.list.filter((session) => !session.active).toSorted(newest("ended_at")));
-  const found = (list: Session[]) => (query().trim() ? list.filter((session) => matches(query(), sessionName(session), address(sessionTarget(session)))) : list);
+  const found = (list: Session[]) => (query().trim() ? list.filter((session) => matches(query(), sessionName(session), address(sessionTarget(session)), headline(session.activity ?? {}), session.activity?.message, session.activity?.window_title)) : list);
   const [all, setAll] = createSignal(false);
   const [reading, setReading] = createSignal<Session>();
   const newSession = () => openOverlay({ kind: "palette", scope: { ask: "connect" } });
@@ -141,12 +143,29 @@ function SessionCard(props: { session: Session }): JSX.Element {
           <IconButton icon="more" label="More" aria-expanded={menu.isOpen()} onClick={(event) => menu.open(event, items())} />
         </div>
       </div>
+      <Says session={props.session} />
       <p class="session-times">
         <span>Started {ago(props.session.created_at, clock())}</span>
         <Show when={props.session.last_output_at}>{(at) => <span>Last output {ago(at(), clock())}</span>}</Show>
       </p>
       {menu.view()}
     </article>
+  );
+}
+
+/** What the program in the session says about itself. */
+function Says(props: { session: Session }): JSX.Element {
+  const activity = () => props.session.activity ?? {};
+  const progress = () => { const { state, progress } = activity(); return state === "working" && progress !== undefined ? `, ${progress}%` : ""; };
+  return (
+    <Show when={headline(activity())} fallback={<Show when={activity().window_title}>{(title) => <p class="session-says truncate" title={title()}>{title()}</p>}</Show>}>
+      {(text) => (
+        <p class="session-says">
+          <Show when={markOf(props.session)}>{(mark) => <span class="dot" data-tone={mark()[0]} data-sign={mark()[2]} aria-hidden="true" />}</Show>
+          <span class="lines"><strong>{text()}{progress()}</strong><Show when={activity().message}>{(message) => <span title={message()}>{message()}</span>}</Show></span>
+        </p>
+      )}
+    </Show>
   );
 }
 

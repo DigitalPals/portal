@@ -9,11 +9,13 @@ export interface Question {
   no: string;
   yes: string;
   icon?: IconName;
+  /** Nothing is lost with a "yes". */
+  safe?: boolean;
   /** Runs while the question is still open; an error shows in it. */
   run: () => Promise<void>;
 }
 
-/** Asks before something that cannot be undone. */
+/** Asks before something that cannot be undone, or that needs a thought. */
 export function Ask(props: Question & { onClose: () => void }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -31,7 +33,7 @@ export function Ask(props: Question & { onClose: () => void }): JSX.Element {
   return (
     <Dialog title={props.title} description={props.text} alert onClose={props.onClose} footer={<>
       <Button autofocus onClick={props.onClose}>{props.no}</Button>
-      <Button variant="danger" icon={props.icon} busy={busy()} onClick={yes}>{props.yes}</Button>
+      <Button variant={props.safe ? "primary" : "danger"} icon={props.icon} busy={busy()} onClick={yes}>{props.yes}</Button>
     </>}>
       <Show when={error()}><p class="field-error" role="alert">{error()}</p></Show>
     </Dialog>

@@ -40,11 +40,10 @@ function setup(options: Partial<ConnectionOptions> = {}) {
   const states: ConnectionState[] = [];
   const screen = { shown: "", resets: 0, size: { cols: 80, rows: 24 }, full: false, late: undefined as (() => void)[] | undefined };
   const server = { session: { active: true } as { active: boolean } | undefined, log: "" };
-  const started = vi.fn(), os = vi.fn();
   const connection = new Connection({
     id: "11111111-1111-4111-8111-111111111111",
     target: { hostname: "web-1", port: 22, username: "john" },
-    attach: false, detectOs: false,
+    attach: false, detectOs: () => false,
     screen: {
       size: () => screen.size,
       write: (data, done) => { screen.shown += text(data); if (screen.late) screen.late.push(done); else done(); },
@@ -54,10 +53,10 @@ function setup(options: Partial<ConnectionOptions> = {}) {
     socket: () => new FakeSocket() as unknown as WebSocket,
     session: vi.fn(async () => server.session),
     output: vi.fn(async (limit: number) => bytes(server.log).slice(-limit)),
-    onState: (state) => states.push(state), onStarted: started, onOs: os,
+    onState: (state) => states.push(state),
     ...options,
   });
-  return { connection, states, screen, server, started, os, status: () => connection.state.status };
+  return { connection, states, screen, server, status: () => connection.state.status };
 }
 
 async function connected(options: Partial<ConnectionOptions> = {}) {
@@ -74,7 +73,7 @@ afterEach(() => { vi.useRealTimers(); });
 
 describe("starting", () => {
   it("sends the start request first and reports the start", async () => {
-    const { connection, started, states } = setup({ detectOs: true });
+    const { connection, states } = setup({ detectOs: () => true });
     connection.start();
     await FakeSocket.last.open();
     expect(FakeSocket.last.json()).toEqual([{
@@ -82,20 +81,71 @@ describe("starting", () => {
       cols: 80, rows: 24, flow_control: true, detect_os: true,
     }]);
     FakeSocket.last.say({ type: "started", session_id: "x" });
-    expect(started).toHaveBeenCalledOnce();
     expect(states.map((state) => state.status)).toEqual(["connecting", "connected"]);
   });
 
   it("asks for the system of the host until it is known", async () => {
-    const { connection, os } = await connected({ attach: true, detectOs: true });
+    let unknown = true;
+    const { connection } = await connected({ attach: true, detectOs: () => unknown });
     expect(FakeSocket.last.json()[0]).toMatchObject({ detect_os: true });
-    FakeSocket.last.say({ type: "os_detected", uname: "Linux", os_release: "ID=debian" });
-    expect(os).toHaveBeenCalledWith("Linux", "ID=debian");
+    unknown = false;
     connection.reconnect();
     await settle();
     await FakeSocket.last.open();
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.last.json()[0]).not.toHaveProperty("detect_os");
+  });
+
+  it("tells the server whether the owner is looking, also after a new connection", async () => {
+    const { connection } = await connected();
+    expect(FakeSocket.last.of("watching")).toEqual([]);
+    connection.watch(true);
+    connection.watch(true);
+    connection.watch(false);
+    expect(FakeSocket.last.of("watching").map((item) => item.visible)).toEqual([true, false]);
+    connection.watch(true);
+    connection.reconnect();
+    await settle();
+    await FakeSocket.last.open();
+    expect(FakeSocket.last.of("watching")).toEqual([]);
+    FakeSocket.last.say({ type: "started", session_id: "x" });
+    expect(FakeSocket.last.of("watching")).toEqual([{ type: "watching", visible: true }]);
+  });
+
+  it("puts a key on the host and hears how that went", async () => {
+    const { connection } = await connected();
+    const good = connection.installKey("ssh-ed25519 AAAA"), bad = connection.installKey("ssh-ed25519 BBBB");
+    const [first, second] = FakeSocket.last.of("install_key");
+    expect(first).toMatchObject({ public_key: "ssh-ed25519 AAAA" });
+    FakeSocket.last.say({ type: "install_key_result", request_id: second!.request_id, error: "no room" });
+    FakeSocket.last.say({ type: "install_key_result", request_id: first!.request_id });
+    await expect(good).resolves.toBeUndefined();
+    await expect(bad).rejects.toThrow("no room");
+    const lost = connection.installKey("ssh-ed25519 CCCC");
+    connection.close();
+    await expect(lost).rejects.toThrow("connection was lost");
+    await expect(connection.installKey("x")).rejects.toThrow("not connected");
+  });
+
+  it("asks for a key again after a new connection, until the session is over", async () => {
+    const { connection } = await connected();
+    let there = false;
+    const waiting = connection.installKey("ssh-ed25519 AAAA").then(() => { there = true; });
+    const asked = FakeSocket.last.of("install_key");
+    connection.reconnect();
+    await settle();
+    await FakeSocket.last.open();
+    // Not before the server says that the session is there.
+    expect(FakeSocket.last.of("install_key")).toEqual([]);
+    FakeSocket.last.say({ type: "started", session_id: "x" });
+    expect(FakeSocket.last.of("install_key")).toEqual(asked);
+    expect(there).toBe(false);
+    FakeSocket.last.say({ type: "install_key_result", request_id: asked[0]!.request_id });
+    await waiting;
+
+    const never = connection.installKey("ssh-ed25519 BBBB");
+    FakeSocket.last.say({ type: "closed" });
+    await expect(never).rejects.toThrow("The session ended before the key was on the host.");
   });
 
   it("passes the key straight into the start request and keeps no copy", async () => {
@@ -196,7 +246,7 @@ describe("starting", () => {
     await FakeSocket.last.open();
     FakeSocket.last.say({ type: "started", session_id: "x" });
     expect(all.screen.shown).toBe("work\r\n");
-    expect(all.started).not.toHaveBeenCalled();
+    expect(FakeSocket.last.json()[0]).toMatchObject({ attach_only: true });
     // The server never heard of it: then this is the first start after all.
     const other = setup({ unsure: true });
     other.server.session = undefined;
@@ -204,7 +254,7 @@ describe("starting", () => {
     await settle();
     await FakeSocket.last.open();
     FakeSocket.last.say({ type: "started", session_id: "x" });
-    expect(other.started).toHaveBeenCalledOnce();
+    expect(FakeSocket.last.json()[0]).not.toHaveProperty("attach_only");
   });
 
   it("waits as long for the start after a late answer about the host key", async () => {
@@ -266,12 +316,11 @@ describe("output", () => {
 
 describe("attaching", () => {
   it("shows the history, attaches and drops dtach's clear", async () => {
-    const { screen, started } = await connected({ attach: true, output: async () => bytes("old output\r\n$ ") });
+    const { screen } = await connected({ attach: true, output: async () => bytes("old output\r\n$ ") });
     FakeSocket.last.print(DTACH_CLEAR.slice(0, 2));
     FakeSocket.last.print(DTACH_CLEAR.slice(2) + "ls\r\n");
     await settle();
     expect(screen).toMatchObject({ shown: "old output\r\n$ ls\r\n", resets: 1 });
-    expect(started).not.toHaveBeenCalled();
     expect(FakeSocket.last.json()[0]).toMatchObject({ session_id: expect.any(String) });
   });
 

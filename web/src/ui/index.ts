@@ -1,5 +1,6 @@
 export * from "./controls";
 export * from "./Dialog";
+export * from "./fields";
 export * from "./Icon";
 import "./icons";
 export * from "./Menu";

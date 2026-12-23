@@ -1,12 +1,15 @@
 //! Passkey-only owner authentication.
 //!
-//! The web never creates an owner by itself. The first passkey, extra
-//! passkeys and recovery all start from a one-time setup token that only the
-//! local service administrator can mint (`portal owner-setup`), so control
-//! of the server is the root of trust. The installer mints the token and prints
-//! `/setup#token=…`; the token sits in the URL fragment, which browsers never send
-//! to the server or in Referer.
+//! The web never creates an owner by itself. The first passkey and recovery start from
+//! a one-time setup token that only the local service administrator can mint
+//! (`portal owner-setup`), so control of the server is the root of trust. The installer
+//! mints the token and prints `/setup#token=…`; the token sits in the URL fragment,
+//! which browsers never send to the server or in Referer.
+//!
+//! Extra passkeys can start from such a token too, or from a browser that is signed in
+//! and that a passkey confirmed a moment ago (see [`account`]).
 use super::*;
+use login::Refusal;
 use std::cmp::Reverse;
 use std::time::Instant;
 use webauthn_rs::prelude::{
@@ -18,6 +21,7 @@ pub(super) const SETUP_TOKEN_TTL_MINUTES: i64 = 30;
 const FLOW_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_PENDING_FLOWS: usize = 64;
 const MAX_FAILED_LOGIN_RECORDS: i64 = 1000;
+const MAX_PASSKEY_NAME_CHARS: usize = 60;
 
 /// What a setup token allows: enrolling the first passkey (creating the owner
 /// when there is none), adding another passkey, or replacing all of them.
@@ -51,10 +55,12 @@ impl SetupMode {
 /// bounded in size and age.
 #[derive(Default)]
 pub(super) struct Flows {
-    // Two maps, so a ceremony only finishes as what it was started for and a
-    // flood of one kind cannot push out the other.
+    // A map for each kind, so a ceremony only finishes as what it was started for and a
+    // flood of one kind cannot push out the others.
     registrations: HashMap<String, Pending<Registration>>,
     logins: HashMap<String, Pending<PasskeyLogin>>,
+    confirmations: HashMap<String, Pending<ByLogin<PasskeyLogin>>>,
+    additions: HashMap<String, Pending<ByLogin<PasskeyRegistration>>>,
 }
 
 struct Pending<T> {
@@ -73,6 +79,20 @@ struct Registration {
 struct PasskeyLogin {
     user_id: String,
     state: PasskeyAuthentication,
+}
+
+/// A ceremony of a browser that is signed in. No other login can finish it.
+struct ByLogin<T> {
+    token_hash: String,
+    state: T,
+}
+
+/// The passkey that has just proven that its owner is there.
+#[derive(Debug, Clone)]
+pub(super) struct UsedPasskey {
+    /// Of the row in the database. Not the ID that browsers know it by.
+    pub(super) id: String,
+    pub(super) user_id: String,
 }
 
 /// Remember a ceremony and return its ID. Anybody who reaches the server can start
@@ -131,6 +151,26 @@ pub(super) struct SetupFinishRequest {
 pub(super) struct LoginFinishRequest {
     flow_id: String,
     credential: PublicKeyCredential,
+    #[serde(default)]
+    pub(super) device: names::Device,
+    /// Not at the sign-in: the page was locked, so its owner only wants to get in.
+    #[serde(default)]
+    pub(super) only_open: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AddFinishRequest {
+    flow_id: String,
+    credential: RegisterPublicKeyCredential,
+    /// Without one it is called after where it was saved.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct AddedPasskey {
+    id: String,
+    name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -372,14 +412,8 @@ pub(super) fn setup_start(state: &AppState, token: &str) -> Result<CeremonyStart
             Some(owner) => Uuid::parse_str(&owner.id)?,
             None => Uuid::new_v4(),
         };
-        // Adding the same authenticator twice would only confuse sign-in.
         let exclude = match (&owner, info.mode) {
-            (Some(owner), SetupMode::Add) => Some(
-                load_passkeys(&db, &owner.id)?
-                    .into_iter()
-                    .map(|(_, passkey)| passkey.cred_id().clone())
-                    .collect::<Vec<CredentialID>>(),
-            ),
+            (Some(owner), SetupMode::Add) => Some(credential_ids(&db, &owner.id)?),
             _ => None,
         };
         (info, user_id, exclude)
@@ -400,6 +434,14 @@ pub(super) fn setup_start(state: &AppState, token: &str) -> Result<CeremonyStart
         flow_id,
         public_key,
     })
+}
+
+/// Adding the same authenticator twice would only confuse sign-in.
+fn credential_ids(db: &Connection, user_id: &str) -> Result<Vec<CredentialID>> {
+    Ok(load_passkeys(db, user_id)?
+        .into_iter()
+        .map(|(_, passkey)| passkey.cred_id().clone())
+        .collect())
 }
 
 pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Result<SetupFinished> {
@@ -453,8 +495,9 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
         (SetupMode::Setup | SetupMode::Add, Some(_)) => {}
         (SetupMode::Add | SetupMode::Reset, None) => bail!("this server has no owner yet"),
     }
-    insert_passkey(&tx, &user_id, &passkey)?;
-    // Passkey-only: a password from an older version version stops working.
+    let name = names::passkey(&request.credential, None, Utc::now());
+    insert_passkey(&tx, &user_id, &passkey, &name)?;
+    // Passkey-only: a password from an older version stops working.
     tx.execute(
         "UPDATE users SET password_hash = '' WHERE id = ?1",
         [&user_id],
@@ -472,6 +515,81 @@ pub(super) fn setup_finish(state: &AppState, request: SetupFinishRequest) -> Res
     Ok(SetupFinished { ok: true })
 }
 
+/// Another passkey for the owner, from a browser that is signed in. The caller checks
+/// that a passkey has confirmed it.
+pub(super) fn add_start(state: &AppState, login: &Login) -> Result<CeremonyStart> {
+    let exclude = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| anyhow!("database lock poisoned"))?;
+        credential_ids(&db, &login.user_id)?
+    };
+    let (challenge, registration) = webauthn(state)?.start_passkey_registration(
+        Uuid::parse_str(&login.user_id)?,
+        &login.username,
+        &login.username,
+        Some(exclude),
+    )?;
+    let flow = ByLogin {
+        token_hash: login.token_hash.clone(),
+        state: registration,
+    };
+    let flow_id = begin_flow(
+        &mut flows(state)?.additions,
+        &login.token_hash,
+        FLOW_TTL,
+        flow,
+    );
+    let mut public_key = serde_json::to_value(challenge)?;
+    prefer_capable(&mut public_key);
+    Ok(CeremonyStart {
+        flow_id,
+        public_key,
+    })
+}
+
+/// A browser made the passkey. `db` is the transaction that has checked that a passkey
+/// confirmed it.
+pub(super) fn add_finish(
+    state: &AppState,
+    db: &Connection,
+    login: &Login,
+    request: AddFinishRequest,
+    user_agent: &str,
+) -> Result<AddedPasskey, Refusal> {
+    let name = match request.name.as_deref().map(str::trim) {
+        None | Some("") => names::passkey(&request.credential, Some(user_agent), Utc::now()),
+        Some(name) => valid_passkey_name(name)?,
+    };
+    let registration = take_flow(&mut flows(state)?.additions, &request.flow_id)
+        .filter(|flow| flow.token_hash == login.token_hash)
+        .ok_or_else(|| Refusal::Invalid("This took too long. Make the passkey again.".into()))?;
+    let passkey = webauthn(state)?
+        .finish_passkey_registration(&request.credential, &registration.state)
+        .map_err(|error| Refusal::Invalid(format!("Portal can't use this passkey: {error}")))?;
+    ensure_credential_is_unique(db, &passkey)
+        .map_err(|error| Refusal::Invalid(error.to_string()))?;
+    let id = insert_passkey(db, &login.user_id, &passkey, &name)?;
+    let detail = json!({"mode": "browser"});
+    audit_db(db, "passkey_registered", Some(&login.user_id), detail)?;
+    Ok(AddedPasskey { id, name })
+}
+
+/// A name that fits in a list, without anything that is not text.
+pub(super) fn valid_passkey_name(name: &str) -> Result<String, Refusal> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Refusal::Invalid("Give the passkey a name.".into()));
+    }
+    if name.chars().count() > MAX_PASSKEY_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(Refusal::Invalid(format!(
+            "Use a name of at most {MAX_PASSKEY_NAME_CHARS} characters."
+        )));
+    }
+    Ok(name.to_string())
+}
+
 /// `client` is the address that asks, see [`begin_flow`].
 pub(super) fn login_start(state: &AppState, client: &str) -> Result<CeremonyStart> {
     let (login, public_key) = begin_login(state)?;
@@ -486,11 +604,44 @@ pub(super) fn login_start(state: &AppState, client: &str) -> Result<CeremonyStar
 pub(super) fn login_finish<T>(
     state: &AppState,
     request: LoginFinishRequest,
-    grant: impl FnOnce(&Connection, &str) -> Result<T>,
+    grant: impl FnOnce(&Connection, &UsedPasskey) -> Result<T>,
 ) -> Result<T> {
     let login =
         take_flow(&mut flows(state)?.logins, &request.flow_id).ok_or_else(login_timed_out)?;
     finish_login(state, login, &request.credential, grant)
+}
+
+/// Ask the owner of a browser that is signed in for a passkey. Unlike a sign-in it makes
+/// no new login, and only this one can use the answer.
+pub(super) fn confirm_start(state: &AppState, login: &Login) -> Result<CeremonyStart> {
+    let (ceremony, public_key) = begin_login(state)?;
+    let flow = ByLogin {
+        token_hash: login.token_hash.clone(),
+        state: ceremony,
+    };
+    let flow_id = begin_flow(
+        &mut flows(state)?.confirmations,
+        &login.token_hash,
+        FLOW_TTL,
+        flow,
+    );
+    Ok(CeremonyStart {
+        flow_id,
+        public_key,
+    })
+}
+
+/// `grant` runs in the transaction that checks the passkey.
+pub(super) fn confirm_finish(
+    state: &AppState,
+    login: &Login,
+    request: LoginFinishRequest,
+    grant: impl FnOnce(&Connection, &UsedPasskey) -> Result<()>,
+) -> Result<()> {
+    let flow = take_flow(&mut flows(state)?.confirmations, &request.flow_id)
+        .filter(|flow| flow.token_hash == login.token_hash)
+        .ok_or_else(|| anyhow!("This took too long. Try again."))?;
+    finish_login(state, flow.state, &request.credential, grant)
 }
 
 fn login_timed_out() -> anyhow::Error {
@@ -527,7 +678,7 @@ fn finish_login<T>(
     state: &AppState,
     pending: PasskeyLogin,
     credential: &PublicKeyCredential,
-    grant: impl FnOnce(&Connection, &str) -> Result<T>,
+    grant: impl FnOnce(&Connection, &UsedPasskey) -> Result<T>,
 ) -> Result<T> {
     let db = state
         .db
@@ -564,7 +715,11 @@ fn finish_login<T>(
         "UPDATE passkeys SET last_used_at = ?1 WHERE id = ?2",
         params![Utc::now().to_rfc3339(), passkey_id],
     )?;
-    let granted = grant(&tx, &pending.user_id)?;
+    let used = UsedPasskey {
+        id: passkey_id,
+        user_id: pending.user_id,
+    };
+    let granted = grant(&tx, &used)?;
     tx.commit()?;
     Ok(granted)
 }
@@ -581,17 +736,19 @@ fn audit_failed_login(db: &Connection, user_id: &str, reason: &str) -> Result<()
     Ok(())
 }
 
-fn insert_passkey(db: &Connection, user_id: &str, passkey: &Passkey) -> Result<()> {
+fn insert_passkey(db: &Connection, user_id: &str, passkey: &Passkey, name: &str) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
     db.execute(
-        "INSERT INTO passkeys (id, user_id, passkey, created_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO passkeys (id, user_id, passkey, created_at, name) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
-            Uuid::new_v4().to_string(),
+            id,
             user_id,
             serde_json::to_string(passkey)?,
-            Utc::now().to_rfc3339()
+            Utc::now().to_rfc3339(),
+            name
         ],
     )?;
-    Ok(())
+    Ok(id)
 }
 
 pub(super) fn load_passkeys(db: &Connection, user_id: &str) -> Result<Vec<(String, Passkey)>> {
@@ -828,6 +985,7 @@ pub(super) mod tests {
     use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
     pub(in crate::web) const ORIGIN: &str = "https://portal.example.ts.net";
+    pub(in crate::web) type Authenticator = WebauthnAuthenticator<SoftPasskey>;
 
     /// A server on its Tailscale HTTPS name, like a managed deployment.
     pub(in crate::web) fn server() -> AppState {
@@ -836,7 +994,7 @@ pub(super) mod tests {
         state
     }
 
-    pub(in crate::web) fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
+    pub(in crate::web) fn authenticator() -> Authenticator {
         WebauthnAuthenticator::new(SoftPasskey::new(true))
     }
 
@@ -852,7 +1010,7 @@ pub(super) mod tests {
     /// The browser half of a registration, through the same JSON as the page.
     pub(in crate::web) fn register(
         state: &AppState,
-        device: &mut WebauthnAuthenticator<SoftPasskey>,
+        device: &mut Authenticator,
         token: &str,
     ) -> Result<SetupFinished> {
         let start = setup_start(state, token)?;
@@ -869,7 +1027,7 @@ pub(super) mod tests {
         )
     }
 
-    fn sign_in(state: &AppState, device: &mut WebauthnAuthenticator<SoftPasskey>) -> Result<()> {
+    fn sign_in(state: &AppState, device: &mut Authenticator) -> Result<()> {
         let request = serde_json::from_value(answer(login_start(state, "")?, device)?)?;
         login_finish(state, request, |_, _| Ok(()))
     }
@@ -877,13 +1035,23 @@ pub(super) mod tests {
     /// The browser's answer to a sign-in challenge, as JSON.
     pub(in crate::web) fn answer(
         start: CeremonyStart,
-        device: &mut WebauthnAuthenticator<SoftPasskey>,
+        device: &mut Authenticator,
     ) -> Result<Value> {
         let options: RequestChallengeResponse = serde_json::from_value(start.public_key)?;
         let credential = device
             .do_authentication(Url::parse(ORIGIN)?, options)
             .map_err(|error| anyhow!("{error:?}"))?;
         Ok(json!({"flow_id": start.flow_id, "credential": serde_json::to_value(credential)?}))
+    }
+
+    /// The browser's answer to a request for a new passkey, as JSON.
+    pub(in crate::web) fn new_passkey(start: Value, device: &mut Authenticator) -> Result<Value> {
+        let options: CreationChallengeResponse =
+            serde_json::from_value(start["public_key"].clone())?;
+        let credential = device
+            .do_registration(Url::parse(ORIGIN)?, options)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        Ok(json!({"flow_id": start["flow_id"], "credential": serde_json::to_value(credential)?}))
     }
 
     pub(in crate::web) fn count(state: &AppState, sql: &str) -> i64 {

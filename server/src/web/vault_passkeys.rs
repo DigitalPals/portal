@@ -138,10 +138,18 @@ fn forget_when_empty(state: &AppState, user_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn holds_entries(vault: &Value) -> bool {
-    vault
-        .get("keys")
-        .is_some_and(|keys| keys.as_array().is_none_or(|list| !list.is_empty()))
+/// Keys, passwords, and any other list or map: a newer web client can keep more in the vault
+/// than this server knows. What should be a list and is none counts too.
+pub(super) fn holds_entries(vault: &Value) -> bool {
+    let Some(vault) = vault.as_object() else {
+        return !vault.is_null();
+    };
+    vault.iter().any(|(name, value)| match value {
+        Value::Array(list) => !list.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Null => false,
+        _ => matches!(name.as_str(), "keys" | "passwords"),
+    })
 }
 
 fn is_short_base64(value: &str, limit: usize) -> bool {
@@ -153,7 +161,7 @@ fn is_short_base64(value: &str, limit: usize) -> bool {
 }
 
 /// How browsers write the ID of a passkey.
-fn credential_id(passkey: &Passkey) -> String {
+pub(super) fn credential_id(passkey: &Passkey) -> String {
     URL_SAFE_NO_PAD.encode(passkey.cred_id())
 }
 
@@ -317,13 +325,23 @@ mod tests {
             save_sync_v2(&state, &user, SyncV2PutRequest { services }).unwrap();
         };
         // The secret stays as long as anything can need it.
-        for payload in [json!({"keys": [{"id": "a"}]}), json!({"keys": "damaged"})] {
-            fill(payload);
-            assert!(!forget_when_empty(&state, &user).unwrap());
+        for payload in [
+            json!({"keys": [{"id": "a"}]}),
+            json!({"keys": "damaged"}),
+            json!({"keys": [], "passwords": [{"id": "a"}]}),
+            json!({"keys": [], "passwords": "damaged"}),
+            json!({"passwords": [{"id": "a"}]}),
+            // From a newer version.
+            json!({"keys": [], "passwords": [], "notes": [{"id": "a"}]}),
+            json!({"keys": [], "notes": {"a": {}}}),
+            json!([{"id": "a"}]),
+        ] {
+            fill(payload.clone());
+            assert!(!forget_when_empty(&state, &user).unwrap(), "{payload}");
             assert!(sealed(&state)[0].sealed_secret.is_some());
         }
 
-        fill(json!({"keys": []}));
+        fill(json!({"keys": [], "passwords": [], "notes": null, "version": 3}));
         assert!(forget_when_empty(&state, &user).unwrap());
         assert_eq!(sealed(&state)[0].sealed_secret, None);
         assert_eq!(put(&state, &passkey, "BBBB", "two"), Stored::Yes);

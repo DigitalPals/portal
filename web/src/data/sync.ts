@@ -3,6 +3,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { readEvents } from "../api/events";
 import { ApiError, api, sessionKey } from "../api/http";
 import type { Payloads, ServiceName, SyncResponse } from "../api/types";
+import { announce } from "./live";
 import { same } from "./patch";
 
 // Profile data lives on the server. The store shows the server's copy with unsaved local
@@ -230,8 +231,9 @@ export function dropUnsaved(reason = "You signed out before this was saved."): v
 /**
  * Load the profile and follow changes made on other devices. Edits that are not
  * saved when the sign-in ends stay in memory and are sent when `user` is back.
+ * `keep` leaves the data too, for a dialog that stays open behind the lock.
  */
-export function startSync(user = ""): () => void {
+export function startSync(user = ""): (keep?: boolean) => void {
   if (user !== owner) dropUnsaved("Someone else signed in before this was saved.");
   owner = user;
   generation++;
@@ -245,9 +247,13 @@ export function startSync(user = ""): () => void {
     clearTimeout(reopen);
     stream?.abort();
     const { signal } = (stream = new AbortController());
+    let first = true;
     readEvents(URL + "/events", signal, (type, data) => {
-      if (type !== "sync") return;
+      if (type !== "sync") return announce(type);
       drops = 0;
+      // A new stream starts with this one. What the old one missed, nobody said.
+      if (first) for (const other of ["sessions", "facts"]) announce(other);
+      first = false;
       const { services } = JSON.parse(data) as { services: Revisions };
       if (requesting) announced = services;
       else {
@@ -280,7 +286,7 @@ export function startSync(user = ""): () => void {
   document.addEventListener("visibilitychange", wake);
   addEventListener("online", back);
   addEventListener("offline", lost);
-  return () => {
+  return (keep) => {
     generation++;
     stream?.abort();
     clearTimeout(reopen);
@@ -290,11 +296,12 @@ export function startSync(user = ""): () => void {
     document.removeEventListener("visibilitychange", wake);
     removeEventListener("online", back);
     removeEventListener("offline", lost);
-    remote = empty();
     stale = true;
     requesting = false;
     working = undefined;
     failures = 0;
+    if (keep) return;
+    remote = empty();
     batch(() => {
       setStore({ ready: false, error: undefined, services: empty() });
       setOnline(true);

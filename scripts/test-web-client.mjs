@@ -1,9 +1,10 @@
 // End-to-end check of the web client in a real Chromium browser against a real
 // Portal server and a real SSH server: passkey sign-in, which also opens the vault, a new
 // host, a key that the passkey does not open, signing in with a vault key, the host key
-// question, typing, resuming after a reload and after a server restart, an edit made
-// while the server is away, signing out and back in. A service on another port of the
-// server's host tries to use the session cookie.
+// question, typing, a file that goes to the host and comes back, resuming after a reload
+// and after a server restart, with and without `portal keep`, an edit made while the server
+// is away, signing out and back in. A service on another port of the server's host tries to
+// use the session cookie.
 //
 //   npm ci --prefix web && npm run build --prefix web && cargo build -p portal
 //   nix develop --command node scripts/test-web-client.mjs target/debug/portal
@@ -13,11 +14,11 @@
 // their temporary directories.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { userInfo } from "node:os";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { openChromium, sleep } from "./chromium.mjs";
 
@@ -42,7 +43,7 @@ const state = mkdtempSync("/tmp/ph-");
 const env = { ...process.env, PORTAL_RUN_DIR: join(state, "run"), PORTAL_PUBLIC_URL: origin };
 delete env.SSH_ORIGINAL_COMMAND;
 delete env.SSH_AUTH_SOCK;
-let portal, sshd, browser, neighbour;
+let portal, keeper, sshd, browser, neighbour;
 const check = (ok, message) => { if (!ok) throw new Error("FAILED: " + message); console.log("ok -", message); };
 const js = JSON.stringify;
 
@@ -53,7 +54,7 @@ async function startServer() {
   }
   throw new Error("the server did not start");
 }
-const stop = async (child) => { if (child && child.exitCode === null) { const gone = new Promise((resolve) => child.once("exit", resolve)); child.kill("SIGTERM"); await Promise.race([gone, sleep(5000)]); } };
+const stop = async (child, signal = "SIGTERM") => { if (child && child.exitCode === null && child.signalCode === null) { const gone = new Promise((resolve) => child.once("exit", resolve)); child.kill(signal); await Promise.race([gone, sleep(5000)]); } };
 
 function startSsh() {
   const dir = join(state, "ssh");
@@ -61,7 +62,7 @@ function startSsh() {
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(dir, "host")]);
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", join(dir, "second")]);
   writeFileSync(join(dir, "authorized_keys"), fixture.key.public_key + "\n");
-  writeFileSync(join(dir, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(dir, "host")}\nPidFile none\nAuthorizedKeysFile ${join(dir, "authorized_keys")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\n`);
+  writeFileSync(join(dir, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(dir, "host")}\nPidFile none\nAuthorizedKeysFile ${join(dir, "authorized_keys")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\nSubsystem sftp internal-sftp\n`);
   // sshd insists on an absolute path.
   sshd = spawn(execFileSync("sh", ["-c", "command -v sshd"]).toString().trim(), ["-D", "-e", "-f", join(dir, "config")], { stdio: ["ignore", "ignore", "inherit"] });
 }
@@ -174,6 +175,40 @@ try {
   await printed("✓");
   await shot("5-terminal");
 
+  // 5b. A file goes to the folder of the shell and comes back. The title of the window tells which folder that is.
+  const [here, there, back] = ["here", "on the host", "back"].map((name) => { mkdirSync(join(state, name)); return join(state, name); });
+  const note = "it's a note.txt", contents = `Buy milk: ${randomBytes(8).toString("hex")}\n`;
+  const arrives = async (path) => { for (let i = 0; i < 100 && !existsSync(path); i++) await sleep(100); return readFileSync(path, "utf8"); };
+  writeFileSync(join(here, note), contents);
+  // The account's own shell may have another idea of the title. Another name than its own would be another machine.
+  await type(`cd '${there}'; exec sh -c "printf '\\033]2;me@${hostname()}: ${there}\\007'; exec sh"`);
+  await enter();
+  await waitFor(`document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith(${js(`me@${hostname()}`)})`, "the title of the window");
+  for (const kind of ["dragEnter", "dragOver", "drop"]) await page("Input.dispatchDragEvent", { type: kind, x: 640, y: 400, data: { items: [], files: [join(here, note)], dragOperationsMask: 1 } });
+  await see("Upload here");
+  await waitFor("document.querySelector('.files-path')?.innerText.includes('on the host')", "the folder of the shell");
+  await shot("5b-dropped-file");
+  check(!readdirSync(there).length, "a dropped file waits until its owner has seen the folder");
+  await click("Upload here");
+  check(await arrives(join(there, note)) === contents && readdirSync(there).length === 1, "then it is on the host, and nothing else is");
+  await connected();
+  await type("cat ");
+  // A tap that comes with a message was meant for something else.
+  await sleep(450);
+  await click("Insert its path");
+  await enter();
+  check(await printed(contents.trim()), "its path is typed so that the shell reads it as one word");
+  await page("Page.setDownloadBehavior", { behavior: "allow", downloadPath: back });
+  await click("Files", ".terminal-actions button");
+  await click(note, "[role=option]");
+  check(await arrives(join(back, note)) === contents, "a click brings it back, with a link that holds no key");
+  await shot("5c-files");
+  await click("Close", "dialog button");
+  await connected();
+  await type("printf '\\033]2;\\007'");
+  await enter();
+  await waitFor("document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith('test server')", "the name of the host on the tab again");
+
   // 6. A reload finds the same shell. So does a second look at the Sessions page.
   await type("KEEP=still-here");
   await enter();
@@ -222,9 +257,42 @@ try {
   await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the shell");
   check(true, "a new session starts with Enter and ends with exit");
 
+  // With `portal keep` the sessions are not the server's any more. The shell goes on, in the open tab, without a reload.
+  await stop(portal);
+  env.PORTAL_KEEPER = "required";
+  await startServer();
+  await enter();
+  await see("(portal keep) is not running on the server", "the reason why no terminal opens");
+  await shot("8b-no-keeper");
+  keeper = spawn(PORTAL, ["--state-dir", join(state, "data"), "keep"], { env, stdio: ["ignore", "ignore", "inherit"] });
+  await click("Try again");
+  await connected();
+  await prompt();
+  await type("KEPT=still-here; echo $((6 * 7))-kept");
+  await enter();
+  await printed("42-kept"); // what is typed just before a stop can get lost
+  await evaluate("window.notReloaded = true");
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    const stopping = Date.now();
+    await stop(portal, signal);
+    const took = Date.now() - stopping;
+    check(took < 2000, `an open browser does not hold up the end of the server (${signal}, ${took} ms)`);
+    await waitFor("!!document.querySelector('.term:not([hidden]) :is(.term-cover, .term-pill)')", "the sign that the connection is gone");
+    await startServer();
+    await connected();
+    await type(`echo $KEPT-${signal}`);
+    await enter();
+    check(await printed(`still-here-${signal}`) && await evaluate("window.notReloaded && document.querySelectorAll('.term').length === 1"), `the shell goes on in the open tab after a ${signal}`);
+  }
+  await shot("8c-kept");
+  await type("exit");
+  await enter();
+  await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the kept shell");
+
   // 8. Signing out.
   await click("Settings");
-  await click("Sign out");
+  await see("This browser never locks"); // the lists above it are there, with buttons for other browsers
+  await click("Sign out", ".setting button");
   await see("Sign in with passkey");
   check(await replay("/api/sync/v2", { "x-portal-key": key }) === 401 && await evaluate("localStorage.getItem('portal.key')") === null, "signing out ends the session on the server");
   await shot("9-signed-out");
@@ -285,6 +353,6 @@ try {
 } finally {
   neighbour?.close();
   neighbour?.closeAllConnections();
-  await Promise.all([browser?.close(), stop(portal), stop(sshd)]);
+  await Promise.all([browser?.close(), stop(portal), stop(keeper), stop(sshd)]);
   rmSync(state, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
