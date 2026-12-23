@@ -26,6 +26,7 @@ server still builds and says that the web client is missing.
 
 - `src/api` HTTP, sign-in and wire types. `src/data` synced data, tabs, sessions, preferences and connecting.
 - `src/ui` the component kit. `src/shell` frame, tabs, navigation, overlays. `src/pages` one file per page.
+- `src/files` the files of a host: the dialog, uploads, and what a path in a terminal leads to. All of it loads lazily.
 - `src/terminal` everything xterm. Only `registry.ts` may be imported from outside; the rest loads lazily.
 - `src/vault` vault access and cryptography. `vault.ts` and `passkey.ts` are in the first load; the rest, such as
   `manage.ts`, is not.
@@ -55,8 +56,9 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
   scripts cannot read the other half, a cookie. The key made from the passkey is in IndexedDB, where scripts can use it
   but not read it, and it needs what the server only gives to who is signed in. Signing out and locking wipe the second one.
 - **Every request goes through `src/api`.** Browsers send the server's cookie to all ports of its host, so the server also asks
-  for the session key: a header on requests, `readEvents()` for event streams (`EventSource` cannot send headers) and
-  `socketProtocols()` for WebSockets.
+  for the session key: a header on requests, `readEvents()` for event streams (`EventSource` cannot send headers),
+  `socketProtocols()` for WebSockets and `download()` for links, which gets an address that works once. Uploads use
+  `XMLHttpRequest`, because `fetch` does not say how far it is.
 - **A lock stops the app.** The server answers `423`, and `src/api/http.ts` lets that request wait until a passkey has opened
   Portal. The page takes everything out of sight and out of memory, like after signing out. Only the synced lists and an open
   dialog stay, because of what is typed in it (`src/ui/resting.ts`), but not a form that can hold a private key.
@@ -67,6 +69,8 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
   sign-in makes the secret, and nobody has to approve anything.
 - **A passkey reset leaves locked keys.** The vault has a new secret then, and does not open the keys that are there. That
   is normal, not an error: ask for the key file once and encrypt the key again under the same ID, because hosts name it.
+- **What a host says is not to be trusted.** Names of files go through `visible()` before they are shown and through `quote()` before
+  they are typed in a terminal, and a name with a new line in it is never typed.
 - **Check before encrypting.** A passkey reset in another browser leaves a dead secret in a page that stayed open, so
   `confirmVault()` comes before anything is encrypted.
 - **First load stays small:** JavaScript under 40 KB and CSS under 10 KB, compressed. Load anything big lazily.

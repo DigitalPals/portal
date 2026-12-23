@@ -142,6 +142,24 @@ export interface Session {
   activity?: Activity;
 }
 
+/** Something in a folder on a host. */
+export interface FileItem {
+  name: string;
+  /** other: a device or a socket, or a name that is no text, so nobody can ask for it. */
+  kind: "folder" | "file" | "link" | "other";
+  /** Of a file, and of the file that a link leads to. */
+  size?: number;
+  /** Missing for a link that leads nowhere. */
+  modified?: string;
+  /** A link that leads to a folder. */
+  folder?: boolean;
+}
+
+/** What is at a path on a host. The root has no parent. */
+export interface Place { path: string; parent?: string; home: string }
+export interface FolderPlace extends Place { entries: FileItem[]; /** There is more than the server lists. */ truncated: boolean }
+export interface FilePlace extends Place { file: FileItem }
+
 /** Text frames on the terminal WebSocket, server to browser. */
 export type TerminalServerMessage =
   | { type: "started"; session_id: string }

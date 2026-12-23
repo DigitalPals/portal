@@ -1,3 +1,4 @@
+import { filesFrom } from "../files/drop";
 import { errorText } from "../lib/util";
 
 // Copying, pasting and turning images into something the server accepts.
@@ -24,7 +25,7 @@ export type Pasted = { text: string } | { images: Blob[] } | { files: File[] } |
 export function fromEvent(data: DataTransfer | null): Pasted {
   const text = data?.getData("text/plain");
   if (text) return { text };
-  const files = [...(data?.files ?? [])];
+  const files = filesFrom(data);
   if (!files.length) return undefined;
   // Pictures go to a program in the terminal, which gets their place. Other files go to a folder.
   return files.every((file) => file.type.startsWith("image/")) ? { images: files } : { files };

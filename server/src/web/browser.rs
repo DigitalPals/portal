@@ -213,6 +213,20 @@ pub(super) fn cookie_login(
     }))
 }
 
+/// The login that the cookie of a link belongs to, as the hash of its token. A link cannot
+/// send the key, so this is half a login: it may only fetch what a request with both
+/// halves has prepared for it, see [`files::Tickets`].
+#[allow(clippy::result_large_err)]
+pub(super) fn linked_from_page(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> std::result::Result<String, Response> {
+    require_same_origin(state, headers)?;
+    session_token(state, headers)
+        .map(token_hash)
+        .ok_or_else(signed_out)
+}
+
 pub(super) fn signed_out() -> Response {
     json_error(
         StatusCode::UNAUTHORIZED,

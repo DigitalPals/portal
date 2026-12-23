@@ -8,6 +8,8 @@ import { closeTab, hostOf, moveTab, openTab, tabs, updateTab, type Tab } from ".
 import { api, ApiError, socketProtocols } from "../api/http";
 import type { Session } from "../api/types";
 import { openFiles } from "../files/open";
+import { followShell } from "../files/shell";
+import { visitPath } from "../files/visit";
 import { looking } from "../lib/attention";
 import { currentTab, go } from "../lib/router";
 import { cover, type Box } from "../lib/split";
@@ -27,6 +29,7 @@ import { Connection, type ConnectionState } from "./connection";
 import { KeyBar } from "./KeyBar";
 import { longKeys, withModifiers, type Modifier } from "./keys";
 import { installLinks, openAddress } from "./links";
+import { installPaths } from "./paths";
 import { registerTerminal, type TerminalHandle } from "./registry";
 import { endOf, runWhenReady, type End } from "./runner";
 import { fontReady, TerminalScreen } from "./screen";
@@ -38,6 +41,7 @@ import { installTyping, needsTyping, type Typing } from "./typing";
 const SearchBar = lazy(() => import("./SearchBar"));
 const Compose = lazy(() => import("./Compose"));
 const Fill = lazy(() => import("./Fill"));
+const Transfers = lazy(() => import("../files/Transfers"));
 const touchscreen = matchMedia("(pointer: coarse)").matches;
 const hint = (key: string) => (touchscreen ? undefined : (isMac ? "⌘" : "Ctrl+Shift+") + key);
 
@@ -288,6 +292,8 @@ export function TerminalPane(props: { tab: Tab; place: Box | undefined }): JSX.E
       hover: setLink,
       tap: (url) => { if (touchscreen) toast(url, { action: { label: "Open", run: () => openAddress(url) } }); },
     });
+    followShell(id, term);
+    installPaths(term, { hover: setLink, visit: (path, key) => { if (key || touchscreen) void visitPath(tab, path, key); } });
     undo.push(installTouch(host, term, (x, y) => {
       host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y + 20, shiftKey: true })); // below the selected word
     }));
@@ -392,13 +398,16 @@ export function TerminalPane(props: { tab: Tab; place: Box | undefined }): JSX.E
         {(at) => <Suspense><SearchBar term={at().term} onClose={closeSearch} ref={(run) => { focusFind = run; }} /></Suspense>}
       </Show>
       <Show when={screen()}>{(at) => <Suspense><Fill tab={tab} term={at().term} send={send} /></Suspense>}</Show>
-      <Show when={link()}>{(url) => <div class="term-link"><span>{url()}</span><kbd>{isMac ? "⌘" : "Ctrl"}+click</kbd></div>}</Show>
-      <Show when={upload() !== undefined}>
-        <div class="term-upload" role="status">
-          <span>{upload()! < 1 ? "Uploading image" : "Saving image on the server"}</span>
-          <progress value={upload()} max={1} />
-        </div>
-      </Show>
+      <Show when={!touchscreen && link()}>{(url) => <div class="term-link"><span>{url()}</span><kbd>{isMac ? "⌘" : "Ctrl"}+click</kbd></div>}</Show>
+      <div class="term-corner">
+        <Show when={upload() !== undefined}>
+          <div class="term-upload" role="status">
+            <span>{upload()! < 1 ? "Uploading image" : "Saving image on the server"}</span>
+            <progress value={upload()} max={1} />
+          </div>
+        </Show>
+        <Suspense><Transfers tab={tab} /></Suspense>
+      </div>
       <StatePanel tab={tab} state={state()} slow={slow()} content={content()} end={end()} closedKey={closedKey() ? vaultKey(tab.keyId) : undefined} actions={{
         retry: (withoutKey) => { connection?.retry(withoutKey); focusBack(); },
         reconnect: () => { connection?.reconnect(); focusBack(); },

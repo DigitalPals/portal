@@ -10,6 +10,8 @@
 // vault-key.json in server/contracts/ belongs to "john@laptop". Change the vault with
 //   curl -X POST "http://127.0.0.1:8787/mock/vault?keys=0"
 // ?keys=0 empties it, ?keys=9 makes it hold nine keys and ?damaged adds a key that never opens.
+// Files: every host has the same made-up disk. /root is closed, /srv/many holds 5,000 files, /srv/slow
+// answers late, and uploads go at 10 MB/s, so that there is something to see.
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -135,12 +137,90 @@ function learn({ target_user, target_host, target_port }, news) {
   Object.assign(fact, news);
   announce("facts");
 }
+
+// The disk. Folders hold their entries by name, files their contents.
+const HOME = "/home/john";
+const file = (size, minutes, more) => ({ kind: "file", size, modified: ago(minutes), ...more });
+const folder = (minutes, entries = {}, more) => ({ kind: "folder", modified: ago(minutes), entries: new Map(Object.entries(entries)), ...more });
+const text = (content, minutes) => file(Buffer.byteLength(content), minutes, { data: Buffer.from(content) });
+const disk = folder(90000, {
+  etc: folder(5000, { hosts: text("127.0.0.1 localhost\n", 90000), nginx: folder(3000, { "nginx.conf": text("worker_processes auto;\n", 3000) }) }),
+  home: folder(90000, { john: folder(12, {
+    ".bashrc": file(3771, 90000), ".ssh": folder(80000), ".cache": folder(300),
+    app: folder(40, { ".env": text("SECRET=1\n", 900), src: folder(60, { "main.rs": text("fn main() {}\n", 60) }), "README.md": file(4821, 1500), "Cargo.toml": file(612, 1500) }),
+    Documents: folder(20000), Downloads: folder(400), empty: folder(100), dotfiles: folder(9000, { ".vimrc": file(120, 9000) }),
+    current: { kind: "link", folder: true, modified: ago(40), to: "/srv/www" }, "old-link": { kind: "link" },
+    "notes.md": text("# Notes\n\nBuy milk.\n", 12), "backup-2026-12-21.tar.gz": file(1_834_221_004, 1300), "Invoice 2026 (final).pdf": file(218_430, 60000), "größe ü.txt": text("umlauts\n", 7000),
+    "a-very-long-name-for-a-file-that-somebody-exported-from-a-tool-with-too-many-options-2026-12-22T10-15-00.json": file(48_112_900, 700),
+    "report10.csv": file(9200, 50), "report9.csv": file(8800, 80), "agent.sock": { kind: "other", modified: ago(700) },
+  }) }),
+  root: folder(90000, {}, { closed: true }),
+  srv: folder(9000, { www: folder(4000, { "index.html": text("<h1>Hello</h1>\n", 4000) }), slow: folder(10, {}, { late: 2500 }), many: folder(30, Object.fromEntries(Array.from({ length: 5000 }, (_, n) => [`frame-${n + 1}.png`, file(20_000 + (n * 7919) % 900_000, n)]))) }),
+  var: folder(9000, { log: folder(1, { syslog: file(2_140_332, 1), "auth.log": file(88_120, 4) }) }),
+});
+const FAILURES = { session: [404, "This session has ended, so its files are out of reach."], "no-sftp": [502, "This host has no SFTP server, and Portal needs one for files."], missing: [404, "There is no such file or folder on the host."], denied: [403, "You have no permission for this on the host."], exists: [409, "Something with this name is there already."], "not-a-file": [409, "This is not a file that can be downloaded or replaced."], "sign-in": [409, "Nobody has signed in to the host in this terminal yet."], folder: [409, "Portal does not know in which folder the shell is."], ticket: [404, "This download link works once and only for a minute. Click the file again."] };
+const tickets = new Map();
+
+/** The whole path, and what is there. */
+function find(path, shell) {
+  if (!path) path = shell ?? "~";
+  if (!/^[/~]/.test(path)) { if (!shell) throw "folder"; path = `${shell}/${path}`; }
+  const names = [];
+  for (const name of path.replace(/^~(?=\/|$)/, HOME).split("/")) if (name === "..") names.pop(); else if (name && name !== ".") names.push(name);
+  let at = disk;
+  for (const name of names) {
+    at = at?.entries?.get(name);
+    if (at?.closed) throw "denied";
+    if (at?.to) at = find(at.to).item;
+  }
+  return { path: "/" + names.join("/"), name: names.at(-1), folder: names.length ? "/" + names.slice(0, -1).join("/") : undefined, item: at };
+}
+const shown = ([name, { entries, data, to, closed, late, ...item }]) => ({ name, ...item });
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function files(req, url, session, body, send) {
+  const [, , , , , action] = url.pathname.split("/");
+  const at = (path, shell) => find(path, shell);
+  if (!session?.active) throw "session";
+  if (session.target_host === "nofiles.test") throw "no-sftp";
+  if (session.target_host === "unsigned.test") throw "sign-in";
+  if (req.method === "GET") {
+    const { path, folder: parent, name, item } = at(url.searchParams.get("path") ?? "", url.searchParams.get("shell") ?? undefined);
+    if (!item) throw "missing";
+    if (item.late) await wait(item.late);
+    if (item.kind === "folder") return send(200, { path, parent, home: HOME, entries: [...item.entries].map(shown), truncated: false });
+    return send(200, { path, parent, home: HOME, file: shown([name, item]) });
+  }
+  const { path, name, folder: parent, item } = at(url.searchParams.get("path") ?? body.path);
+  if (action === "download") {
+    if (!item) throw "missing";
+    if (item.kind !== "file") throw "not-a-file";
+    const ticket = randomBytes(32).toString("base64url");
+    tickets.set(ticket, { name, item });
+    return send(200, { url: `/api/files/${ticket}`, name, size: item.size });
+  }
+  const around = find(parent).item;
+  if (!around) throw "missing";
+  if (action === "folder") {
+    if (item) throw "exists";
+    around.entries.set(name, folder(0));
+    return send(200, { path });
+  }
+  if (item && url.searchParams.get("replace") !== "true") throw "exists";
+  const chunks = [];
+  for await (const chunk of req) { chunks.push(chunk); await wait(chunk.length / 10_000); }
+  if (/full/.test(name)) return send(507, { error: "The host could not save the file. Its disk may be full.", code: "failed" });
+  around.entries.set(name, file(Buffer.concat(chunks).length, 0, { data: Buffer.concat(chunks) }));
+  send(200, { path, size: around.entries.get(name).size });
+}
+
 const syncEvent = () => `event: sync\ndata: ${JSON.stringify({ api_version: 2, generated_at: ago(0), services: revisions() })}\n\n`;
 
 createServer(async (req, res) => {
   const url = new URL(req.url, "http://mock");
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  const isUpload = req.method === "PUT" && url.pathname.endsWith("/files");
+  if (!isUpload) for await (const chunk of req) chunks.push(chunk);
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString() || "{}") : {};
   const send = (status, json) => { res.writeHead(status, { "content-type": "application/json" }); res.end(json === undefined ? undefined : JSON.stringify(json)); };
   const route = `${req.method} ${url.pathname}`;
@@ -169,6 +249,15 @@ createServer(async (req, res) => {
     services.vault = { ...services.vault, revision: randomUUID(), payload: { keys } };
     for (const stream of streams) stream.write(syncEvent());
     return send(200, { keys: keys.length });
+  }
+  if (req.method === "GET" && url.pathname.startsWith("/api/files/")) {
+    // A link has the cookie only, so it has a ticket.
+    const ticket = url.pathname.split("/").at(-1), order = tickets.get(ticket);
+    tickets.delete(ticket);
+    if (!order) return send(404, { error: FAILURES.ticket[1], code: "ticket" });
+    const data = order.item.data ?? Buffer.alloc(Math.min(order.item.size, 50_000_000), "x");
+    res.writeHead(200, { "content-type": "application/octet-stream", "content-length": data.length, "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(order.name)}` });
+    return res.end(data);
   }
   if (!allowed(req.headers["x-portal-key"])) return send(401, { error: "sign in first" });
   if (route === "GET /api/web/session") return send(200, whose());
@@ -228,6 +317,13 @@ createServer(async (req, res) => {
   if (route === "GET /api/hosts/facts") return send(200, { api_version: 2, facts });
   if (route === "GET /api/sessions") return send(200, { api_version: 2, generated_at: ago(0), sessions: sessions.map(({ output, ...item }) => ({ ...item, last_output_at: item.updated_at })) });
   const found = id && sessions.find((item) => item.session_id === id);
+  if (id && /\/files(\/|$)/.test(url.pathname)) {
+    return files(req, url, found, body, send).catch((code) => {
+      if (!FAILURES[code]) throw code;
+      req.resume();
+      send(FAILURES[code][0], { error: FAILURES[code][1], code });
+    });
+  }
   if (url.pathname.startsWith("/api/sessions/") && url.pathname !== "/api/sessions/terminal") {
     if (!found) return send(404, { error: "session not found" });
     if (req.method === "GET") { res.writeHead(200, { "content-type": "application/octet-stream", "x-portal-truncated": "0" }); return res.end(Buffer.from(found.output).subarray(-Number(url.searchParams.get("bytes") ?? 262144))); }
@@ -266,7 +362,7 @@ const HOSTS = {
   "denied.test": { denied: true },
   "silent.test": { silent: true },
 };
-const TRY = "colors, flood, stream 20, links, wide, full, plain, title x, copy x, bell, drop, exit";
+const TRY = "colors, flood, stream 20, links, paths, cd ~/app, wide, full, plain, title x, copy x, bell, drop, exit";
 
 function fakeShell(ws) {
   let line = "", record, paste = true, full = false, size = { cols: 80, rows: 24 }, unacknowledged = 0, resume;
@@ -304,6 +400,8 @@ function fakeShell(ws) {
     if (name === "full") { full = true; out("\x1b[?1049h\x1b[?1000h\x1b[?1006h"); return draw(); }
     if (name === "colors") for (let i = 0; i < 16; i++) out(`\x1b[48;5;${i}m  \x1b[0m${i === 7 ? "\r\n" : ""}`);
     else if (name === "flood") for (let i = 0; i < 3000; i++) out(`\x1b[3${i % 8}m${i}\x1b[0m ${"lorem ipsum dolor sit amet ".repeat(4)}\r\n`);
+    else if (name === "paths") out("/var/log/syslog  ~/notes.md  src/main.rs:42  ./nothing/here.txt  /etc/nginx  and/or  \x1b]8;;file:///etc/hosts\x1b\\hosts\x1b]8;;\x1b\\\r\n");
+    else if (name === "cd") out(`\x1b]2;john@demo: ${argument || "~"}\x07`);
     else if (name === "links") out("https://example.com/path?q=1  src/main.rs:42  \x1b]8;;https://example.org/hidden\x1b\\click me\x1b]8;;\x1b\\  \x1b]8;;file:///etc/passwd\x1b\\not me\x1b]8;;\x1b\\\r\n");
     else if (name === "wide") out("日本語 한국어 | 👩‍👩‍👧‍👦 | 🇫🇮 | é ñ ł | ├──┤ █▓▒░ |  \ue0b0 \uf09b \uf121  | \x1b[3mitalic\x1b[0m \x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m\r\n");
     else if (name === "plain") paste = !paste;

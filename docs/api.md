@@ -114,6 +114,11 @@ PATCH  /api/sessions/{id}
 DELETE /api/sessions/{id}
 GET    /api/sessions/{id}/output
 GET    /api/sessions/terminal
+GET    /api/sessions/{id}/files
+PUT    /api/sessions/{id}/files
+POST   /api/sessions/{id}/files/folder
+POST   /api/sessions/{id}/files/download
+GET    /api/files/{ticket}
 GET    /api/hosts/facts
 GET    /api/account
 POST   /api/account/passkeys/start
@@ -282,6 +287,73 @@ more. What happens in a terminal that somebody looks at needs no alert.
 
 With `"detect_os": true` in the start request the server asks the host which system it runs, once the owner has signed in
 to it. The answer is a [host fact](#host-facts).
+
+## Files
+
+Files on the host of a running session, over the SSH connection of its terminal (SFTP). Nobody signs in again, no key is
+needed, and what is allowed is what the user of that terminal may do. A connection that is gone is an error, never a new
+sign-in.
+
+A `path` is UTF-8. `~` is the home folder and `~/notes.md` a file in it. An empty path is the folder of the shell when the
+server knows it, and else the home folder. A relative path needs the folder of the shell. `.` and `..` are taken out by the text
+of the path alone, so the way up from a link is the way it came.
+
+`GET /api/sessions/{id}/files?path=` tells what is there:
+
+```json
+{
+  "path": "/home/john", "parent": "/home", "home": "/home/john",
+  "entries": [
+    {"name": "src", "kind": "folder", "modified": "2026-12-22T20:00:00Z"},
+    {"name": "notes.md", "kind": "file", "size": 1204, "modified": "2026-12-22T20:00:00Z"},
+    {"name": "current", "kind": "link", "folder": true, "modified": "2026-12-22T20:00:00Z"}
+  ],
+  "truncated": false
+}
+```
+
+`kind` is `folder`, `file`, `link` or `other`: a device, a socket, or something with a name that is no UTF-8. `folder` is true for a
+link that leads to a folder. The size and date of a link are those of what it leads to, and are missing when it leads
+nowhere. The root has no `parent`. After 10,000 entries the list stops and `truncated` is true. For a path that is a file the answer
+has `"file": {…}` instead of `entries` and `truncated`. The optional parameter `shell` is where the client thinks that the shell is,
+for when the server does not know: many shells only say it in the title of the window.
+
+`PUT /api/sessions/{id}/files?path=&replace=` stores the body at the full path of a file, of any size. The request needs a
+`Content-Length`. The answer is `{"path": "...", "size": 1204}`. The server writes to a hidden file in the same folder,
+`.portal-upload-…`, and gives it its name when it is complete. When the upload stops, it removes that file. Something that has the
+name already is a `409` with the code `exists`. With `replace=true` a file makes room, and the new one gets its permissions and, where
+the host allows that, its owner. A link stays, and the file that it leads to is replaced. Only links that root or the owner of that file made are followed.
+
+`POST /api/sessions/{id}/files/folder {"path": "..."}` makes a folder and answers `{"path": "..."}`.
+
+A download takes two steps, because a link cannot send the session key. `POST /api/sessions/{id}/files/download
+{"path": "..."}` answers `{"url": "/api/files/<ticket>", "name": "notes.md", "size": 1204}`. `GET` on that address gives the file as an
+attachment that no browser runs as a page. The ticket is random, works once and for 60 seconds, and only with the cookie
+of the login that asked for it, from the server's own origin. A download that breaks off is shorter than its `Content-Length`,
+which the server sends when it knows the size.
+
+At most five transfers of a session run at the same time, and the next ones wait. A transfer ends when the login ends, when the
+browser goes away, when the server stops, and when nothing has moved for a minute. Uploads, downloads and new folders
+are in the audit log with the path and the size.
+
+Errors are `{"error": "...", "code": "..."}`:
+
+| Status | Code | When |
+| --- | --- | --- |
+| 404 | `session` | There is no such session, or it has ended |
+| 409 | `sign-in` | Nobody has signed in to the host in that terminal yet |
+| 404 | `missing` | Nothing is at that path |
+| 403 | `denied` | The user of the terminal has no permission |
+| 409 | `exists` | The name is taken |
+| 409 | `not-a-file` | A folder or a device, where a file is needed |
+| 409 | `foreign-link` | The file to replace is a link that another user made |
+| 409 | `folder` | A relative path, and the server does not know where the shell is |
+| 400 | `path` | No path, or a name that is too long |
+| 411 | `length` | An upload without `Content-Length` |
+| 400, 408, 503 | `stopped` | The upload broke off, stood still for a minute, or the server stops |
+| 507, 502 | `failed` | The host could not do it. SFTP does not say why; for an upload it is often a full disk |
+| 502, 504 | `no-sftp`, `crowded`, `lost`, `silent`, `nonsense` | The host has no SFTP server, allows no more sessions over one connection, is gone, does not answer, or answers nonsense |
+| 404 | `ticket` | The download link was used, is too old, or belongs to another login |
 
 ## Host facts
 

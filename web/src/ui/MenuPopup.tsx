@@ -27,7 +27,8 @@ export function MenuPopup(props: { anchor: Anchor; items: MenuItem[]; onClose: (
   });
   onCleanup(() => { if (menu.contains(document.activeElement) || document.activeElement === document.body) opener?.focus({ preventScroll: true }); });
   return (
-    <Portal>
+    // Outside of an open dialog nothing can be clicked.
+    <Portal mount={[...document.querySelectorAll("dialog:modal")].at(-1) ?? document.body}>
       <div
         ref={menu} class="menu" popover="auto" role="menu"
         onToggle={(event) => { if (event.newState === "closed") props.onClose(); }}

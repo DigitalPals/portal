@@ -1,9 +1,9 @@
 // End-to-end check of the web client in a real Chromium browser against a real
 // Portal server and a real SSH server: passkey sign-in, which also opens the vault, a new
 // host, a key that the passkey does not open, signing in with a vault key, the host key
-// question, typing, resuming after a reload and after a server restart, an edit made
-// while the server is away, signing out and back in. A service on another port of the
-// server's host tries to use the session cookie.
+// question, typing, a file that goes to the host and comes back, resuming after a reload
+// and after a server restart, an edit made while the server is away, signing out and back
+// in. A service on another port of the server's host tries to use the session cookie.
 //
 //   npm ci --prefix web && npm run build --prefix web && cargo build -p portal
 //   nix develop --command node scripts/test-web-client.mjs target/debug/portal
@@ -13,7 +13,7 @@
 // their temporary directories.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -61,7 +61,7 @@ function startSsh() {
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(dir, "host")]);
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", join(dir, "second")]);
   writeFileSync(join(dir, "authorized_keys"), fixture.key.public_key + "\n");
-  writeFileSync(join(dir, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(dir, "host")}\nPidFile none\nAuthorizedKeysFile ${join(dir, "authorized_keys")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\n`);
+  writeFileSync(join(dir, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(dir, "host")}\nPidFile none\nAuthorizedKeysFile ${join(dir, "authorized_keys")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\nSubsystem sftp internal-sftp\n`);
   // sshd insists on an absolute path.
   sshd = spawn(execFileSync("sh", ["-c", "command -v sshd"]).toString().trim(), ["-D", "-e", "-f", join(dir, "config")], { stdio: ["ignore", "ignore", "inherit"] });
 }
@@ -173,6 +173,38 @@ try {
   await enter();
   await printed("✓");
   await shot("5-terminal");
+
+  // 5b. A file goes to the folder of the shell and comes back. The title of the window tells which folder that is.
+  const [here, there, back] = ["here", "on the host", "back"].map((name) => { mkdirSync(join(state, name)); return join(state, name); });
+  const note = "it's a note.txt", contents = `Buy milk: ${randomBytes(8).toString("hex")}\n`;
+  const arrives = async (path) => { for (let i = 0; i < 100 && !existsSync(path); i++) await sleep(100); return readFileSync(path, "utf8"); };
+  writeFileSync(join(here, note), contents);
+  // The account's own shell may have another idea of the title.
+  await type(`cd '${there}'; exec sh -c "printf '\\033]2;me@host: ${there}\\007'; exec sh"`);
+  await enter();
+  await waitFor("document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith('me@host')", "the title of the window");
+  for (const kind of ["dragEnter", "dragOver", "drop"]) await page("Input.dispatchDragEvent", { type: kind, x: 640, y: 400, data: { items: [], files: [join(here, note)], dragOperationsMask: 1 } });
+  await see("Upload here");
+  await waitFor("document.querySelector('.files-path')?.innerText.includes('on the host')", "the folder of the shell");
+  await shot("5b-dropped-file");
+  check(!readdirSync(there).length, "a dropped file waits until its owner has seen the folder");
+  await click("Upload here");
+  check(await arrives(join(there, note)) === contents && readdirSync(there).length === 1, "then it is on the host, and nothing else is");
+  await connected();
+  await type("cat ");
+  await click("Type its path");
+  await enter();
+  check(await printed(contents.trim()), "its path is typed so that the shell reads it as one word");
+  await page("Page.setDownloadBehavior", { behavior: "allow", downloadPath: back });
+  await click("Files", ".terminal-actions button");
+  await click(note, "[role=option]");
+  check(await arrives(join(back, note)) === contents, "a click brings it back, with a link that holds no key");
+  await shot("5c-files");
+  await click("Close", "dialog button");
+  await connected();
+  await type("printf '\\033]2;\\007'");
+  await enter();
+  await waitFor("document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith('test server')", "the name of the host on the tab again");
 
   // 6. A reload finds the same shell. So does a second look at the Sessions page.
   await type("KEEP=still-here");

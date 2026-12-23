@@ -1,6 +1,7 @@
 import { tabName } from "../data/names";
 import { changeSplit, leaveGroup, mayJoin, splitOf } from "../data/splits";
 import { canSplit, groupOf, hostOf, openTab, type Tab } from "../data/tabs";
+import { openFiles } from "../files/open";
 import { go } from "../lib/router";
 import { address } from "../lib/util";
 import { terminal, type TerminalHandle } from "../terminal/registry";
@@ -50,6 +51,7 @@ export function sessionMenu(tab: Tab): MenuItem[] {
     { label: "Find in terminal", icon: "search", onSelect: act((handle) => handle.openSearch()) },
     { label: "Insert a snippet", icon: "code", onSelect: () => openOverlay({ kind: "palette", scope: { ask: "insert" } }) },
     { label: "Write a message", icon: "compose", disabled: tab.status === "ended", onSelect: act((handle) => handle.write()) },
+    { label: "Files", icon: "folder", also: "upload download sftp scp", disabled: tab.status !== "connected", onSelect: () => openFiles(tab) },
     { label: "Paste", icon: "clipboard", onSelect: act((handle) => void handle.pasteClipboard()) },
     { label: "Clear", icon: "eraser", onSelect: act((handle) => { handle.clear(); if (!touch.matches) handle.focus(); }) },
     "separator",

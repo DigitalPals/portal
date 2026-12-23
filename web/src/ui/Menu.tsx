@@ -3,7 +3,7 @@ import type { IconName } from "./Icon";
 import { didNotOpen, whenIdle } from "./late";
 
 export type MenuItem =
-  | { label: string; /** A second, quiet line. */ note?: string; icon?: IconName; hint?: string; danger?: boolean; disabled?: boolean; /** For a choice: shows a check mark when true. */ checked?: boolean; onSelect: () => void }
+  | { label: string; /** A second, quiet line. */ note?: string; icon?: IconName; hint?: string; /** Other words for it, for who searches. */ also?: string; danger?: boolean; disabled?: boolean; /** For a choice: shows a check mark when true. */ checked?: boolean; onSelect: () => void }
   | "separator";
 
 export interface Anchor { x: number; y: number; right?: number; top?: number }

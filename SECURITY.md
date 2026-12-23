@@ -92,6 +92,21 @@ maintainer with:
 - To connect with a vault key, the web client decrypts it in the browser and sends
   it to the server for that session, which keeps it in memory-backed storage when
   `PORTAL_RUN_DIR` is a tmpfs, and removes it afterwards.
+- Whoever is signed in can read and write files on the hosts of running sessions, with
+  the rights of the user of that terminal. That is no more than the terminal itself allows. It
+  ends with the session: Portal keeps no way back to the host and no copy of a file.
+- An upload gets its name only when it is complete. Nothing is replaced without a question,
+  and a replaced file is never open to more people than before. Portal does not follow a link
+  that another user of the host put in the place of a file.
+- A download link works once, for a minute, and only in the browser that asked for it: it
+  needs that browser's cookie, from the server's own address. Someone who gets hold of a link and the
+  cookie, but not of the key, can fetch that one file and nothing else. A downloaded file
+  can't run as a page of Portal.
+- A host can lie about its files. What it says about names and sizes is limited and
+  checked, and characters that would hide a part of a name show up as `�`. Portal cannot
+  tell whether a file is safe to open.
+- The audit log names uploaded and downloaded files and new folders with their path, never
+  what is in them.
 - The owner signs in with passkeys only. Creating the owner and recovery need a one-time
   setup link from `portal owner-setup`, which only the local service administrator can run;
   SSH access to the server is the recovery path. Links are single use, expire after 30

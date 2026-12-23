@@ -1,5 +1,5 @@
 export class ApiError extends Error {
-  /** `code` is there when the client can do something about it: "confirm" asks for the passkey. */
+  /** `code`: what went wrong, for a caller that does something about it. "confirm" asks for the passkey. */
   constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "ApiError";
@@ -38,11 +38,12 @@ export const onLocked = (handler: () => Promise<void>) => { locked = handler; };
 const UNREACHABLE = "Can't reach Portal. Check that this device is connected to Tailscale.";
 const stopped = (signal?: AbortSignal): boolean => Boolean(signal?.aborted) && (signal!.reason as Error)?.name !== "TimeoutError";
 
-export async function request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+/** `send` takes the place of fetch where that falls short, see files.ts. */
+export async function request(method: string, path: string, body?: unknown, signal?: AbortSignal, send = fetch): Promise<Response> {
   const key = sessionKey();
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await send(path, {
       method,
       credentials: "same-origin",
       headers: { ...(key && { "x-portal-key": key }), ...(body !== undefined && { "content-type": "application/json" }) },
@@ -56,11 +57,11 @@ export async function request(method: string, path: string, body?: unknown, sign
   if (response.ok) return response;
   const { error, code } = await response.json().catch(() => ({})) as { error?: string; code?: string };
   // The server did nothing yet, so this waits for the owner like everything else.
-  if (response.status === 423) return locked().then(() => request(method, path, body, signal));
+  if (response.status === 423) return locked().then(() => request(method, path, body, signal, send));
   // At the sign-in itself it says that the passkey was not accepted.
   if (response.status === 401 && !/session\/(start|finish)$/.test(path)) {
     // Another tab signed in again after this request left.
-    if (sessionKey() && sessionKey() !== key) return request(method, path, body, signal);
+    if (sessionKey() && sessionKey() !== key) return request(method, path, body, signal, send);
     setSessionKey("");
     unauthorized();
   }

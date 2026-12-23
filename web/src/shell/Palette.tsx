@@ -128,7 +128,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ...hosts.map((host, at): Item => ({ ...connectItem(host, "Hosts"), quiet: at >= 6 || (known && !lastConnected(host)) })),
       ...snippets().map((snippet, at): Item => ({ ...snippetItem(snippet, inShell ? insert(snippet) : elsewhere(snippet)), quiet: !inShell || at >= 5 })),
       ...(tab ? sessionMenu(tab) : []).flatMap((item): Item[] => (item === "separator" || item.disabled ? [] : [{
-        id: `tab:${item.label}`, group: "This session", title: item.label, icon: item.icon, quiet: true, verb: item.label, run: item.onSelect,
+        id: `tab:${item.label}`, group: "This session", title: item.label, icon: item.icon, quiet: true, verb: item.label, run: item.onSelect, ...(item.also && { also: also(item.also) }),
       }])),
       ...(own ? [{ id: "edit-own", group: "This session", title: `Edit ${own.name}`, icon: "pencil" as const, quiet: true, verb: "Edit", run: () => editHost(own) }] : []),
       { id: "new-host", group: "Actions", title: "New host", icon: "plus", also: also("add create server"), verb: "Open", run: () => addHost() },

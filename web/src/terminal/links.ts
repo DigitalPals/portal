@@ -1,11 +1,10 @@
 import type { ILink, Terminal } from "@xterm/xterm";
 import { isMac } from "../lib/util";
+import { rowsAround } from "./rows";
 
-// Web and mail addresses open on Ctrl+click (⌘ on a Mac).
+// Web and mail addresses open on Ctrl+click (⌘ on a Mac). Paths do too, see paths.ts.
 
 const ADDRESS = /\b(?:https?:\/\/|mailto:)[^\s<>"'`\x00-\x1f\x7f]+/gi;
-/** Rows looked at above and below the pointer for an address that wraps. */
-const WRAP = 8;
 
 /** Addresses in a text, without the punctuation of the sentence around them. */
 export function findAddresses(text: string): { start: number; url: string }[] {
@@ -71,23 +70,7 @@ export function installLinks(term: Terminal, host: string, events: LinkEvents): 
   term.options.linkHandler = { activate, hover, leave, allowNonHttpProtocols: true };
   term.registerLinkProvider({
     provideLinks(y, answer) {
-      const buffer = term.buffer.active;
-      let first = y - 1, last = y - 1;
-      while (first > 0 && y - 1 - first < WRAP && buffer.getLine(first)?.isWrapped) first--;
-      while (last - (y - 1) < WRAP && buffer.getLine(last + 1)?.isWrapped) last++;
-      // One entry per UTF-16 unit, so wide characters before an address do not shift it.
-      let text = "";
-      const cells: { x: number; y: number }[] = [];
-      for (let row = first; row <= last; row++) {
-        const line = buffer.getLine(row);
-        for (let x = 0; line && x < line.length; x++) {
-          const cell = line.getCell(x)!;
-          if (cell.getWidth() === 0) continue;
-          const chars = cell.getChars() || " ";
-          text += chars;
-          for (let at = 0; at < chars.length; at++) cells.push({ x: x + 1, y: row + 1 });
-        }
-      }
+      const { text, cells } = rowsAround(term, y);
       const links = findAddresses(text).map(({ start, url }): ILink => ({
         text: url, range: { start: cells[start]!, end: cells[start + url.length - 1]! }, activate, hover, leave,
       }));

@@ -1,11 +1,13 @@
 import { Terminal } from "@xterm/xterm";
 import { describe, expect, it, vi } from "vitest";
+vi.mock("../src/ui/toast", () => ({ toast: vi.fn() }));
 import { extent } from "../src/terminal/bytes";
 import { cleanPaste, clipboardText, fromEvent, pasteName } from "../src/terminal/clipboard";
 import { functionKey, longKeys, withModifiers } from "../src/terminal/keys";
 import { allowed, findAddresses, onHost, plainAddress } from "../src/terminal/links";
 import { endOf, isQuestion, runWhenReady } from "../src/terminal/runner";
 import { change } from "../src/terminal/typing";
+import { toast } from "../src/ui/toast";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -135,6 +137,15 @@ describe("clipboard", () => {
     const files = [image, new File(["x"], "a.txt", { type: "text/plain" })];
     expect(fromEvent(data("", files))).toEqual({ files });
     expect(fromEvent(data("", []))).toBeUndefined();
+  });
+  it("leaves out folders, which browsers list as files, and says so", () => {
+    const file = new File(["x"], "a.txt"), item = (isDirectory: boolean) => ({ kind: "file", webkitGetAsEntry: () => ({ isDirectory }), getAsFile: () => (isDirectory ? new File([], "folder") : file) });
+    const data = (...items: object[]) => ({ getData: () => "", files: [], items: [{ kind: "string" }, ...items] }) as unknown as DataTransfer;
+    expect(fromEvent(data(item(false)))).toEqual({ files: [file] });
+    expect(toast).not.toHaveBeenCalled();
+    expect(fromEvent(data(item(true), item(false)))).toEqual({ files: [file] });
+    expect(fromEvent(data(item(true)))).toBeUndefined();
+    expect(toast).toHaveBeenCalledTimes(2);
   });
   it("names an image after the moment", () => {
     expect(pasteName(new Date(2026, 11, 3, 4, 5, 6))).toMatch(/^portal-paste-20261203-040506-[0-9a-f]{6}\.png$/);

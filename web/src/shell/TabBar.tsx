@@ -145,6 +145,7 @@ function TerminalActions(props: { tab: Tab }): JSX.Element {
     <div class="row terminal-actions">
       <IconButton icon="search" class="wide" label="Find in terminal" onClick={() => terminal(props.tab.id)?.openSearch()} />
       <IconButton icon="code" class="wide" label="Insert a snippet" onClick={() => openOverlay({ kind: "palette", scope: { ask: "insert" } })} />
+      <IconButton icon="folder" class="wide" label="Files" disabled={props.tab.status !== "connected"} onClick={() => openOverlay({ kind: "files", tab: props.tab })} />
       <Show when={canSplit()}>
         <IconButton icon="columns" class="wide" label="Another terminal beside this one" onClick={() => openOverlay({ kind: "palette", scope: { ask: "beside", tab: props.tab, at: { tab: props.tab.id, direction: "row" } } })} />
       </Show>
