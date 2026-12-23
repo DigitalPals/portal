@@ -46,9 +46,11 @@ CI enforces `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --c
 server/
 ├── build.rs             # Embeds web/dist in the executable
 ├── contracts/v2/        # JSON Schemas and vault fixtures, used by the tests of server and web client
+├── contracts/keeper/    # What the web server and an older `portal keep` say to each other. Read its README first
 ├── examples/systemd/    # For installing by hand
 ├── src/
 │   ├── main.rs          # Command line, sessions on disk, ssh command lines, output logs, pruning, doctor
+│   ├── keeper.rs        # `portal keep`, which holds the terminals while the web server restarts, and its protocol
 │   ├── runtime.rs       # Temporary files, generations, safe signalling of session processes
 │   ├── web.rs           # Routes, database, sync, terminal WebSocket, host keys, uploads, the server's own pages
 │   └── web/
@@ -72,6 +74,7 @@ docs/                    # server.md, api.md, manual-install.md
 1. The web client opens `/api/sessions/terminal` and sends a start request: session ID, target, size and, for a host that
    uses a vault key, the private key that it decrypted in the browser.
 2. The server checks the target, asks the browser about an unknown or changed host key, and starts `ssh` inside `dtach`.
+   With `PORTAL_KEEPER=required` it asks `portal keep` to start it, so that the session outlives the web server.
 3. The key is in a private temporary file while the session uses it. `script` records the output.
 4. Closing the socket only detaches. The same ID attaches again; `exit` ends the session.
 

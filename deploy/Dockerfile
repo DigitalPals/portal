@@ -34,7 +34,8 @@ LABEL org.opencontainers.image.title="Portal" \
       org.opencontainers.image.source="https://github.com/digitalpals/portal" \
       org.opencontainers.image.version="${PORTAL_VERSION}" \
       io.portal.api-version="2" \
-      io.portal.deployment-protocol="1"
+      io.portal.deployment-protocol="1" \
+      io.portal.keeper-protocols="1"
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl openssh-client dtach tmux bsdutils libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \

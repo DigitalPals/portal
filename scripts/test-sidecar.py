@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the pinned sidecar, kernel networking and private server namespace.
+"""Exercise the pinned sidecar, kernel networking and the private namespace of Portal and its terminals.
 
 No tailnet credentials are supplied and the fixture never completes enrollment.
 Live tailnet certificate consent remains a separate acceptance test.
@@ -37,7 +37,8 @@ def main():
     if not helper and os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use agent-resource or a disposable GitHub Actions runner")
     identifier = str(uuid.uuid4())
-    record = {"deployment_id": identifier, "owner_token": "f" * 64, "project": "portal-sidecar-" + identifier, "hostname": "portal-sidecar-test", "tailscale_image": deployment.TAILSCALE_IMAGE, "image_id": image, "public_url": None}
+    record = {"deployment_id": identifier, "owner_token": "f" * 64, "project": "portal-sidecar-" + identifier, "hostname": "portal-sidecar-test", "tailscale_image": deployment.TAILSCALE_IMAGE, "image_id": image, "version": "0.0.0", "keeper_protocols": [1], "public_url": None}
+    record["keeper"] = deployment.own_keeper(record)
     with tempfile.TemporaryDirectory(prefix="portal-sidecar-test-") as temp:
         directory = Path(temp)
         serve = directory / "serve"
@@ -45,8 +46,9 @@ def main():
         (serve / "serve.json").write_text("{}")
         compose = deployment.compose_spec(record, directory)
         compose["services"]["tailscale"]["volumes"] = ["identity:/var/lib/tailscale", {"type": "bind", "source": str(serve), "target": "/config", "read_only": True}]
-        compose["services"]["portal"]["volumes"] = ["data:/var/lib/portal"]
-        compose["volumes"] = {"identity": {}, "data": {}}
+        for name in ("portal", "sessions"):
+            compose["services"][name]["volumes"][0] = "data:/var/lib/portal"
+        compose["volumes"].update({"identity": {}, "data": {}})
         config = directory / "compose.json"
         config.write_text(json.dumps(compose))
         project = compose["name"]
@@ -62,7 +64,7 @@ def main():
                 ids = run(["docker", "ps", "-aq", "--filter", "label=com.docker.compose.project=" + project, "--filter", "label=com.docker.compose.service=" + service]).stdout.split()
                 assert len(ids) == 1
                 return ids[0]
-            tail, server = container("tailscale"), container("portal")
+            tail, server, sessions = container("tailscale"), container("portal"), container("sessions")
             def execute(which, *args, check=True):
                 return run(["docker", "exec", which, *args], check=check)
             deadline = time.monotonic() + 60
@@ -83,15 +85,19 @@ def main():
             execute(tail, "iptables", "-w", "-t", "filter", "-A", "portal-smoke", "-j", "RETURN")
             execute(tail, "iptables", "-w", "-t", "filter", "-F", "portal-smoke")
             execute(tail, "iptables", "-w", "-t", "filter", "-X", "portal-smoke")
-            assert execute(tail, "readlink", "/proc/self/ns/net").stdout == execute(server, "readlink", "/proc/self/ns/net").stdout
+            assert len({execute(which, "readlink", "/proc/self/ns/net").stdout for which in (tail, server, sessions)}) == 1
             info = json.loads(execute(server, "curl", "-fsS", "http://127.0.0.1:8080/api/info").stdout)
             assert info["api_version"] == 2
+            assert info["capabilities"]["terminals"] is True, "Portal and the container of its terminals don't get along"
+            # What the update relies on: Tailscale says that nothing is published, also before a login.
+            serve = execute(tail, "tailscale", "--socket=/run/tailscale/tailscaled.sock", "serve", "status", "--json").stdout
+            assert not (json.loads(serve) or {}).get("TCP"), "Serve must be closed"
             closed = execute(server, "curl", "--connect-timeout", "2", "-kfsS", "https://127.0.0.1:443", check=False)
             assert closed.returncode != 0, "Unclaimed Serve must remain closed"
-            for identity in (tail, server):
+            for identity in (tail, server, sessions):
                 inspect = json.loads(run(["docker", "inspect", identity]).stdout)[0]
                 assert not inspect["HostConfig"].get("PortBindings"), "No public host ports"
-            print("Pinned sidecar passed: NeedsLogin, TUN, legacy firewall capabilities, shared namespace, private unclaimed server")
+            print("Pinned sidecar passed: NeedsLogin, TUN, legacy firewall capabilities, shared namespace and runtime volume, private unclaimed server")
         finally:
             if not helper:
                 run(["docker", "compose", "-f", str(config), "down", "--volumes"], check=False)

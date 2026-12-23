@@ -10,12 +10,13 @@
     "public_url": { "type": "string", "minLength": 1 },
     "capabilities": {
       "type": "object",
-      "required": ["sync_v2", "sync_events", "session_titles", "key_vault", "web_client"],
+      "required": ["sync_v2", "sync_events", "session_titles", "key_vault", "terminals", "web_client"],
       "properties": {
         "sync_v2": { "type": "boolean" },
         "sync_events": { "type": "boolean" },
         "session_titles": { "type": "boolean" },
         "key_vault": { "type": "boolean" },
+        "terminals": { "type": "boolean" },
         "web_client": { "type": "boolean" }
       },
       "additionalProperties": true

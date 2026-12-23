@@ -68,6 +68,7 @@ fn api_info_response_contract_names_its_capabilities() {
                 "sync_events": true,
                 "session_titles": true,
                 "key_vault": true,
+                "terminals": true,
                 "web_client": true
             }
         }),

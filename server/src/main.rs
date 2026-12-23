@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod keeper;
 mod runtime;
 mod web;
 
@@ -143,6 +144,13 @@ enum CommandKind {
         #[arg(long, env = "PORTAL_PUBLIC_URL")]
         public_url: Option<String>,
     },
+    /// Keep terminals open while `portal web` restarts: start and end them for it. The web server
+    /// uses this when PORTAL_KEEPER=required is set for it.
+    Keep {
+        /// Only tell whether it is running.
+        #[arg(long)]
+        check: bool,
+    },
     /// Internal recorder used inside detached dtach sessions.
     #[command(hide = true)]
     Record {
@@ -152,6 +160,18 @@ enum CommandKind {
         max_log_bytes: u64,
         #[arg(long)]
         command: String,
+    },
+    /// Internal: what `portal keep` runs inside dtach.
+    #[command(hide = true)]
+    Held {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        command: String,
+        #[arg(long)]
+        log_path: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        max_log_bytes: u64,
     },
 }
 
@@ -336,14 +356,29 @@ fn main() -> Result<()> {
                 control_path: None,
                 replay_bytes,
                 attach_only: false,
+                dtach_keys: true,
             },
         ),
         CommandKind::Web { bind, public_url } => web::run(state.root, bind, public_url),
+        CommandKind::Keep { check: true } => keeper::check(&state.root),
+        CommandKind::Keep { check: false } => keeper::keep(&state.root),
         CommandKind::Record {
             log_path,
             max_log_bytes,
             command,
         } => record_session(&log_path, max_log_bytes, &command),
+        CommandKind::Held {
+            socket,
+            command,
+            log_path,
+            max_log_bytes,
+        } => {
+            let recording = log_path.map(|log_path| keeper::Recording {
+                log_path,
+                max_log_bytes,
+            });
+            keeper::run_when_attached(&socket, &command, recording)
+        }
     }
 }
 
@@ -406,12 +441,7 @@ fn listed_sessions(
 ) -> Result<Vec<ListedSession>> {
     let mut sessions = Vec::new();
     for metadata in state.load_sessions()? {
-        let active = metadata.ended_at.is_none()
-            && runtime::session_live(
-                &state.root,
-                metadata.session_id,
-                metadata.runtime_generation.as_deref(),
-            )?;
+        let active = state.is_running(&metadata)?;
         if active_only && !active {
             continue;
         }
@@ -460,6 +490,9 @@ struct AttachRequest {
     replay_bytes: u64,
     /// Open the session only when it is running; never start it (again).
     attach_only: bool,
+    /// Ctrl+\ leaves the session and Ctrl+Z suspends this command. In a browser both keys are
+    /// for the program in the terminal.
+    dtach_keys: bool,
 }
 
 struct PreparedAttach {
@@ -471,23 +504,24 @@ struct PreparedAttach {
     rows: u16,
     max_log_bytes: u64,
     logging_mode: LoggingMode,
-    socket_path: PathBuf,
     log_path: PathBuf,
     metadata: SessionMetadata,
     should_replay: bool,
     replay_bytes: u64,
     argv: Vec<OsString>,
+    /// What the keeper has to start before anybody can attach to it.
+    start: Option<(keeper::Keeper, keeper::Start)>,
 }
 
 fn attach_session(state: &State, request: AttachRequest) -> Result<()> {
-    let prepared = prepare_attach_session(state, request)?;
+    let mut prepared = prepare_attach_session(state, request)?;
+    prepared.start_in_keeper(state)?;
     let mut command = prepared.command();
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let mut child = command.spawn().context("failed to start dtach")?;
-    let mut prepared = prepared;
     prepared.record_process_id(state, i32::try_from(child.id()).ok())?;
 
     prepared.replay_if_requested()?;
@@ -523,12 +557,10 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
     let socket_path = state.session_socket_path(request.session_id);
     let now = Utc::now();
     let existing = state.load_session(request.session_id)?;
-    let generation = runtime::generation(&state.root)?;
-    let should_replay = existing.as_ref().is_some_and(|session| {
-        session.ended_at.is_none()
-            && session.runtime_generation.as_deref() == Some(generation.as_str())
-            && runtime::live_socket(&socket_path)
-    });
+    let should_replay = match &existing {
+        Some(session) => state.is_running(session)?,
+        None => false,
+    };
     if let Some(session) = &existing
         && !should_replay
     {
@@ -548,7 +580,17 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
     if request.attach_only && !should_replay {
         bail!(SESSION_ENDED);
     }
-    if !should_replay {
+    // Before anything is written: without its keeper the server starts no terminal.
+    let keeper = (keeper::required() && !should_replay)
+        .then(|| keeper::Keeper::reach_patiently(&state.root))
+        .transpose()?;
+    let generation = match &keeper {
+        Some(keeper) => Some(keeper.generation.clone()),
+        None => runtime::generation(&state.root)?,
+    };
+    // The keeper does this by itself, when it starts the session.
+    let starts_here = !should_replay && keeper.is_none();
+    if starts_here {
         remove_file_if_exists(&socket_path)?;
         remove_file_if_exists(state.control_socket_path(request.session_id))?;
     }
@@ -575,33 +617,23 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
             process_id: None,
             runtime_generation: None,
         });
-    metadata.runtime_generation = Some(generation);
+    metadata.runtime_generation = generation;
     state.save_session(&metadata)?;
 
     let log_path = state.session_log_path(request.session_id);
-    if request.logging_mode == LoggingMode::Full && !should_replay {
+    if request.logging_mode == LoggingMode::Full && starts_here {
         remove_file_if_exists(&log_path)?;
     }
 
-    let ssh_command = target_ssh_command(
-        request.rows,
-        request.cols,
-        &state.known_hosts_path(),
-        request.target_port,
-        &request.target_user,
-        &request.target_host,
-        request.identity_file.as_deref(),
-        request.batch_mode,
-        request.host_key_checked,
-        request.control_path.as_deref(),
-    );
-    let argv = attach_command_argv(
+    let start = session_start(&request, &state.known_hosts_path(), &log_path);
+    let mut argv = dtach_argv(
+        if keeper::required() { "-a" } else { "-A" },
         &socket_path,
-        request.logging_mode,
-        &log_path,
-        request.max_log_bytes,
-        &ssh_command,
-    )?;
+        request.dtach_keys,
+    );
+    if !keeper::required() {
+        argv.extend(session_argv(&start)?);
+    }
 
     Ok(PreparedAttach {
         session_id: request.session_id,
@@ -612,13 +644,39 @@ fn prepare_attach_session(state: &State, request: AttachRequest) -> Result<Prepa
         rows: request.rows,
         max_log_bytes: request.max_log_bytes,
         logging_mode: request.logging_mode,
-        socket_path,
         log_path,
         metadata,
         should_replay,
         replay_bytes: request.replay_bytes,
         argv,
+        start: keeper.map(|keeper| (keeper, start)),
     })
+}
+
+/// Everything that starting a session needs, whoever starts it.
+fn session_start(request: &AttachRequest, known_hosts: &Path, log_path: &Path) -> keeper::Start {
+    keeper::Start {
+        session_id: request.session_id,
+        command: target_ssh_command(
+            request.rows,
+            request.cols,
+            known_hosts,
+            request.target_port,
+            &request.target_user,
+            &request.target_host,
+            request.identity_file.as_deref(),
+            request.batch_mode,
+            request.host_key_checked,
+            request.control_path.as_deref(),
+        ),
+        environment: terminal_environment(request.cols, request.rows)
+            .map(|(name, value)| (name.to_string(), value))
+            .into(),
+        recording: (request.logging_mode == LoggingMode::Full).then(|| keeper::Recording {
+            log_path: log_path.to_path_buf(),
+            max_log_bytes: request.max_log_bytes,
+        }),
+    }
 }
 
 /// An ended session is not started again on another target: it would run under the
@@ -634,32 +692,56 @@ fn check_session_target(session: (&str, u16, &str), asked: (&str, u16, &str)) ->
     )
 }
 
-fn attach_command_argv(
-    socket_path: &Path,
-    logging_mode: LoggingMode,
-    log_path: &Path,
-    max_log_bytes: u64,
-    ssh_command: &str,
-) -> Result<Vec<OsString>> {
-    let mut argv = vec![
-        OsString::from("dtach"),
-        OsString::from("-A"),
-        socket_path.as_os_str().to_os_string(),
-        OsString::from("-r"),
-        OsString::from("winch"),
-        OsString::from("sh"),
-        OsString::from("-lc"),
-    ];
+/// `-a` attaches to a session, `-A` also starts it when it is not running.
+fn dtach_argv(mode: &str, socket_path: &Path, dtach_keys: bool) -> Vec<OsString> {
+    let mut argv = vec!["dtach".into(), mode.into(), socket_path.into()];
+    if !dtach_keys {
+        argv.extend(["-E".into(), "-z".into()]);
+    }
+    argv.extend(["-r".into(), "winch".into()]);
+    argv
+}
 
-    let shell_command = match logging_mode {
-        LoggingMode::Full => record_session_command(log_path, max_log_bytes, ssh_command)?,
-        LoggingMode::Disabled => ssh_command.to_string(),
+/// What runs in a session that this process starts itself.
+fn session_argv(start: &keeper::Start) -> Result<[OsString; 3]> {
+    let shell_command = match &start.recording {
+        Some(recording) => {
+            record_session_command(&recording.log_path, recording.max_log_bytes, &start.command)?
+        }
+        None => start.command.clone(),
     };
-    argv.push(shell_command.into());
-    Ok(argv)
+    Ok(["sh".into(), "-lc".into(), shell_command.into()])
+}
+
+fn terminal_environment(cols: u16, rows: u16) -> [(&'static str, String); 5] {
+    [
+        // `script` runs its command with this. Without it, that is the shell of the account,
+        // and an account for a service often has one that only says no (nologin).
+        ("SHELL", "/bin/sh".to_string()),
+        ("TERM", "xterm-256color".to_string()),
+        ("COLORTERM", "truecolor".to_string()),
+        ("COLUMNS", cols.to_string()),
+        ("LINES", rows.to_string()),
+    ]
 }
 
 impl PreparedAttach {
+    /// With a keeper a new session has to run before anybody can attach to it.
+    fn start_in_keeper(&mut self, state: &State) -> Result<()> {
+        let Some((mut keeper, start)) = self.start.take() else {
+            return Ok(());
+        };
+        match keeper.start(start) {
+            Ok(started) => self.should_replay = !started,
+            Err(error) => {
+                self.metadata.ended_at = Some(Utc::now());
+                state.save_session(&self.metadata)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.argv[0]);
         command.args(&self.argv[1..]);
@@ -689,46 +771,26 @@ impl PreparedAttach {
     }
 
     fn apply_env_to_command(&self, command: &mut Command) {
-        for (key, value) in self.env() {
-            command.env(key, value);
-        }
+        command.envs(terminal_environment(self.cols, self.rows));
     }
 
     fn apply_env_to_command_builder(&self, command: &mut CommandBuilder) {
-        for (key, value) in self.env() {
+        for (key, value) in terminal_environment(self.cols, self.rows) {
             command.env(key, value);
         }
     }
-
-    fn env(&self) -> [(&'static OsStr, OsString); 5] {
-        [
-            // `script` runs its command with this. Without it, that is the shell of the account,
-            // and an account for a service often has one that only says no (nologin).
-            (OsStr::new("SHELL"), OsString::from("/bin/sh")),
-            (OsStr::new("TERM"), OsString::from("xterm-256color")),
-            (OsStr::new("COLORTERM"), OsString::from("truecolor")),
-            (OsStr::new("COLUMNS"), OsString::from(self.cols.to_string())),
-            (OsStr::new("LINES"), OsString::from(self.rows.to_string())),
-        ]
-    }
 }
 
-fn finish_attach_session(state: &State, prepared: PreparedAttach, success: bool) -> Result<()> {
+/// Returns whether the session is over, and not only this look at it.
+fn finish_attach_session(state: &State, prepared: PreparedAttach, success: bool) -> Result<bool> {
     let mut updated = state
         .load_session(prepared.session_id)?
         .unwrap_or(prepared.metadata);
     if updated.ended_at.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     updated.updated_at = Utc::now();
-    updated.ended_at = if updated.runtime_generation.as_deref()
-        == Some(runtime::generation(&state.root)?.as_str())
-        && runtime::live_socket(&prepared.socket_path)
-    {
-        None
-    } else {
-        Some(updated.updated_at)
-    };
+    updated.ended_at = (!state.is_running(&updated)?).then_some(updated.updated_at);
     if updated.ended_at.is_some() {
         updated.process_group_id = None;
         updated.process_id = None;
@@ -751,7 +813,8 @@ fn finish_attach_session(state: &State, prepared: PreparedAttach, success: bool)
             "target_user": prepared.target_user,
             "ended": updated.ended_at.is_some(),
         }),
-    )
+    )?;
+    Ok(updated.ended_at.is_some())
 }
 
 fn record_session_command(
@@ -812,8 +875,22 @@ fn portal_executable() -> Result<PathBuf> {
 
 fn record_session(log_path: &Path, max_log_bytes: u64, target_command: &str) -> Result<()> {
     ensure_binary("script").context("install util-linux on the server")?;
+    record_with(
+        Command::new("script"),
+        log_path,
+        max_log_bytes,
+        target_command,
+    )
+}
 
-    let mut child = Command::new("script")
+/// `script` is the command that runs it, still without its arguments.
+fn record_with(
+    mut script: Command,
+    log_path: &Path,
+    max_log_bytes: u64,
+    target_command: &str,
+) -> Result<()> {
+    let mut child = script
         .arg("-q")
         .arg("-f")
         .arg("-a")
@@ -1019,6 +1096,23 @@ fn doctor(state: &State, json: bool) -> Result<()> {
             (None, None)
         }
     };
+    if keeper::required() {
+        let keeper = keeper::Keeper::reach(&state.root);
+        checks.push(DoctorCheck {
+            name: "keeper".into(),
+            ok: keeper.is_ok(),
+            message: match keeper {
+                Ok(keeper) if keeper.version == env!("CARGO_PKG_VERSION") => {
+                    "terminals stay open when Portal restarts".into()
+                }
+                Ok(keeper) => format!(
+                    "terminals stay open when Portal restarts; `portal keep` still has version {}",
+                    keeper.version
+                ),
+                Err(error) => format!("{error:#}"),
+            },
+        });
+    }
     if runtime::require_bootstrap() {
         checks.push(DoctorCheck {
             name: "owner_bootstrap".into(),
@@ -1137,12 +1231,7 @@ fn prune_sessions(
 
     for metadata in state.load_sessions()? {
         let socket_path = state.session_socket_path(metadata.session_id);
-        let active = metadata.ended_at.is_none()
-            && runtime::session_live(
-                &state.root,
-                metadata.session_id,
-                metadata.runtime_generation.as_deref(),
-            )?;
+        let active = state.is_running(&metadata)?;
         let effective_ended_at = metadata
             .ended_at
             .or_else(|| (!active).then_some(metadata.updated_at));
@@ -1584,7 +1673,7 @@ impl State {
 
     fn ensure_dirs(&self) -> Result<()> {
         runtime::private_dir(&self.root)?;
-        runtime::generation(&self.root)?;
+        runtime::generation(&self.root)?; // also makes the runtime directory
         fs::create_dir_all(self.sessions_dir()).context("failed to create sessions directory")?;
         fs::create_dir_all(self.ssh_dir()).context("failed to create ssh state directory")?;
         fs::create_dir_all(self.logs_dir()).context("failed to create logs directory")?;
@@ -1604,16 +1693,20 @@ impl State {
         Ok(())
     }
 
+    fn is_running(&self, session: &SessionMetadata) -> Result<bool> {
+        Ok(session.ended_at.is_none()
+            && runtime::session_live(
+                &self.root,
+                session.session_id,
+                session.runtime_generation.as_deref(),
+            )?)
+    }
+
     fn reconcile_sessions(&self) -> Result<()> {
         for mut metadata in self.load_sessions()? {
             if metadata.ended_at.is_none()
-                && !runtime::session_live(
-                    &self.root,
-                    metadata.session_id,
-                    metadata.runtime_generation.as_deref(),
-                )?
-                && (metadata.runtime_generation.as_deref()
-                    != Some(runtime::generation(&self.root)?.as_str())
+                && !self.is_running(&metadata)?
+                && (metadata.runtime_generation != runtime::generation(&self.root)?
                     || metadata.updated_at < Utc::now() - ChronoDuration::seconds(5))
             {
                 metadata.ended_at = Some(metadata.updated_at);
@@ -1742,6 +1835,7 @@ fn with_temp_extension(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::os::unix::fs::MetadataExt;
 
     fn temp_state() -> State {
@@ -1889,22 +1983,86 @@ mod tests {
     }
 
     #[test]
-    fn attach_command_argv_starts_dtach_directly() {
-        let argv = attach_command_argv(
-            Path::new("/tmp/portal.sock"),
-            LoggingMode::Disabled,
-            Path::new("/tmp/portal.log"),
-            16,
-            "ssh example.com",
-        )
-        .unwrap();
-
-        assert_eq!(argv.first().and_then(|arg| arg.to_str()), Some("dtach"));
-        assert!(!argv.iter().any(|arg| arg == "attach"));
+    fn a_terminal_runs_in_dtach_and_a_browser_keeps_all_its_keys() {
+        let socket = Path::new("/tmp/portal.sock");
         assert_eq!(
-            argv.last().and_then(|arg| arg.to_str()),
-            Some("ssh example.com")
+            dtach_argv("-A", socket, true),
+            ["dtach", "-A", "/tmp/portal.sock", "-r", "winch"]
         );
+        // Ctrl+\ and Ctrl+Z are for the program, not for dtach.
+        assert_eq!(
+            dtach_argv("-a", socket, false),
+            ["dtach", "-a", "/tmp/portal.sock", "-E", "-z", "-r", "winch"]
+        );
+        let mut start = keeper::Start {
+            session_id: Uuid::new_v4(),
+            command: "ssh example.com".into(),
+            environment: Default::default(),
+            recording: None,
+        };
+        assert_eq!(
+            session_argv(&start).unwrap(),
+            ["sh", "-lc", "ssh example.com"]
+        );
+        start.recording = Some(keeper::Recording {
+            log_path: "/tmp/portal.log".into(),
+            max_log_bytes: 16,
+        });
+        let [_, _, recorded] = session_argv(&start).unwrap();
+        let recorded = recorded.to_str().unwrap();
+        assert!(recorded.ends_with("--max-log-bytes 16 --command 'ssh example.com'"));
+    }
+
+    /// After an update an older `portal keep` can go on for weeks. It runs this with what it has,
+    /// in Docker with an older `ssh` too: an option that this `ssh` doesn't know would break every
+    /// new terminal. So look twice when this test fails. `contracts/keeper/README.md` says how.
+    #[test]
+    fn what_an_older_keeper_has_to_run_does_not_change_by_accident() {
+        let pinned: Value =
+            serde_json::from_str(include_str!("../contracts/keeper/protocol-1.json")).unwrap();
+        let mut request = AttachRequest {
+            session_id: Uuid::from_u128(1),
+            target_host: "web-1.example.net".into(),
+            target_port: 2222,
+            target_user: "John Smith".into(),
+            cols: 120,
+            rows: 30,
+            max_log_bytes: 16_777_216,
+            logging_mode: LoggingMode::Full,
+            allowed_targets: Vec::new(),
+            identity_file: Some("/run/portal/web-identities/key".into()),
+            batch_mode: false,
+            host_key_checked: true,
+            control_path: Some("/run/portal/ctl/id".into()),
+            replay_bytes: 0,
+            attach_only: false,
+            dtach_keys: false,
+        };
+        let asked = |request: &AttachRequest| {
+            let known_hosts = Path::new("/var/lib/portal/ssh/known_hosts");
+            let log = Path::new("/var/lib/portal/logs/id.typescript");
+            keeper::as_asked(session_start(request, known_hosts, log))
+        };
+        assert_eq!(asked(&request), pinned["requests"]["start"]);
+        request.identity_file = None;
+        request.logging_mode = LoggingMode::Disabled;
+        assert_eq!(
+            asked(&request),
+            pinned["requests"]["start_without_key_and_log"]
+        );
+
+        // And where both sides look for the rest.
+        let (state, id) = (State::new("/state".into()), request.session_id);
+        for (path, name) in [
+            (state.session_socket_path(id), "session_socket"),
+            (state.control_socket_path(id), "control_socket"),
+        ] {
+            assert_eq!(
+                path.to_str(),
+                pinned["run_directory"][name].as_str(),
+                "{name}"
+            );
+        }
     }
 
     /// The account of a service often has a shell that only says no.
@@ -1921,12 +2079,12 @@ mod tests {
             rows: 24,
             max_log_bytes: 16,
             logging_mode: LoggingMode::Full,
-            socket_path: state.session_socket_path(id),
             log_path: state.session_log_path(id),
             metadata: metadata(id, None),
             should_replay: false,
             replay_bytes: 0,
             argv: vec!["dtach".into()],
+            start: None,
         };
         for controlling_tty in [true, false] {
             let command = prepared.command_builder(controlling_tty);
@@ -2008,7 +2166,7 @@ mod tests {
         let active_id = Uuid::new_v4();
         let ended_id = Uuid::new_v4();
         let mut active = metadata(active_id, None);
-        active.runtime_generation = Some(runtime::generation(&state.root).unwrap());
+        active.runtime_generation = runtime::generation(&state.root).unwrap();
         state.save_session(&active).unwrap();
         state
             .save_session(&metadata(ended_id, Some(Utc::now())))

@@ -2,8 +2,9 @@
 // Portal server and a real SSH server: passkey sign-in, which also opens the vault, a new
 // host, a key that the passkey does not open, signing in with a vault key, the host key
 // question, typing, a file that goes to the host and comes back, resuming after a reload
-// and after a server restart, an edit made while the server is away, signing out and back
-// in. A service on another port of the server's host tries to use the session cookie.
+// and after a server restart, with and without `portal keep`, an edit made while the server
+// is away, signing out and back in. A service on another port of the server's host tries to
+// use the session cookie.
 //
 //   npm ci --prefix web && npm run build --prefix web && cargo build -p portal
 //   nix develop --command node scripts/test-web-client.mjs target/debug/portal
@@ -42,7 +43,7 @@ const state = mkdtempSync("/tmp/ph-");
 const env = { ...process.env, PORTAL_RUN_DIR: join(state, "run"), PORTAL_PUBLIC_URL: origin };
 delete env.SSH_ORIGINAL_COMMAND;
 delete env.SSH_AUTH_SOCK;
-let portal, sshd, browser, neighbour;
+let portal, keeper, sshd, browser, neighbour;
 const check = (ok, message) => { if (!ok) throw new Error("FAILED: " + message); console.log("ok -", message); };
 const js = JSON.stringify;
 
@@ -53,7 +54,7 @@ async function startServer() {
   }
   throw new Error("the server did not start");
 }
-const stop = async (child) => { if (child && child.exitCode === null) { const gone = new Promise((resolve) => child.once("exit", resolve)); child.kill("SIGTERM"); await Promise.race([gone, sleep(5000)]); } };
+const stop = async (child, signal = "SIGTERM") => { if (child && child.exitCode === null && child.signalCode === null) { const gone = new Promise((resolve) => child.once("exit", resolve)); child.kill(signal); await Promise.race([gone, sleep(5000)]); } };
 
 function startSsh() {
   const dir = join(state, "ssh");
@@ -254,6 +255,38 @@ try {
   await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the shell");
   check(true, "a new session starts with Enter and ends with exit");
 
+  // With `portal keep` the sessions are not the server's any more. The shell goes on, in the open tab, without a reload.
+  await stop(portal);
+  env.PORTAL_KEEPER = "required";
+  await startServer();
+  await enter();
+  await see("(portal keep) is not running on the server", "the reason why no terminal opens");
+  await shot("8b-no-keeper");
+  keeper = spawn(PORTAL, ["--state-dir", join(state, "data"), "keep"], { env, stdio: ["ignore", "ignore", "inherit"] });
+  await click("Try again");
+  await connected();
+  await prompt();
+  await type("KEPT=still-here; echo $((6 * 7))-kept");
+  await enter();
+  await printed("42-kept"); // what is typed just before a stop can get lost
+  await evaluate("window.notReloaded = true");
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    const stopping = Date.now();
+    await stop(portal, signal);
+    const took = Date.now() - stopping;
+    check(took < 2000, `an open browser does not hold up the end of the server (${signal}, ${took} ms)`);
+    await waitFor("!!document.querySelector('.term:not([hidden]) :is(.term-cover, .term-pill)')", "the sign that the connection is gone");
+    await startServer();
+    await connected();
+    await type(`echo $KEPT-${signal}`);
+    await enter();
+    check(await printed(`still-here-${signal}`) && await evaluate("window.notReloaded && document.querySelectorAll('.term').length === 1"), `the shell goes on in the open tab after a ${signal}`);
+  }
+  await shot("8c-kept");
+  await type("exit");
+  await enter();
+  await waitFor("!!document.querySelector('.term:not([hidden]) .term-ended')", "the end of the kept shell");
+
   // 8. Signing out.
   await click("Settings");
   await see("This browser never locks"); // the lists above it are there, with buttons for other browsers
@@ -318,6 +351,6 @@ try {
 } finally {
   neighbour?.close();
   neighbour?.closeAllConnections();
-  await Promise.all([browser?.close(), stop(portal), stop(sshd)]);
+  await Promise.all([browser?.close(), stop(portal), stop(keeper), stop(sshd)]);
   rmSync(state, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

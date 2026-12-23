@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 mod common;
+#[path = "ssh_lifecycle/keeper.rs"]
+mod keeper;
 
 fn portal() -> &'static str {
     env!("CARGO_BIN_EXE_portal")
@@ -209,6 +211,24 @@ fn terminal_without_flow_control_is_never_paused() {
     assert!(output.len() >= 3_000_000);
     terminal.type_text("exit\n");
     terminal.read_to_end();
+}
+
+#[test]
+fn every_key_reaches_the_program() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping key test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let mut terminal = server.open_terminal(&fixture, false);
+    terminal.type_text("stty raw -echo; printf 'RE%s' ADS; od -An -v -tx1 -w1\n");
+    terminal.read_until(b"READS", false);
+    // Ctrl+Z and Ctrl+\ mean something to dtach, when they arrive on their own.
+    for (key, shown) in [("\u{1a}", "1a"), ("\u{1c}", "1c"), ("\u{3}", "03")] {
+        terminal.type_text(key);
+        terminal.read_until(shown.as_bytes(), false);
+    }
 }
 
 #[test]
@@ -631,6 +651,8 @@ struct WebServer {
     root: TempDir,
     server: Child,
     port: u16,
+    /// Has to end its terminals before the folder goes, so it is not a variable of its own.
+    keeper: Option<keeper::Keeper>,
 }
 
 impl WebServer {
@@ -639,20 +661,37 @@ impl WebServer {
     const OTHER: (&str, &str) = ("test-other-session", "test-other-key");
 
     fn start() -> Self {
-        let root = TempDir::new("ph");
-        let (server, port) = common::start_web(|| {
+        Self::start_with(TempDir::new("ph"), None, &[])
+    }
+
+    fn start_with(
+        root: TempDir,
+        keeper: Option<keeper::Keeper>,
+        settings: &[(&str, &str)],
+    ) -> Self {
+        let (server, port) = Self::spawn(&root.path, settings);
+        let server = Self {
+            root,
+            server,
+            port,
+            keeper,
+        };
+        server.sign_in();
+        server
+    }
+
+    fn spawn(root: &Path, settings: &[(&str, &str)]) -> (Child, u16) {
+        common::start_web(|| {
             let mut command = Command::new(portal());
             command
                 .arg("--state-dir")
-                .arg(root.path.join("data"))
-                .env("PORTAL_RUN_DIR", root.path.join("run"))
+                .arg(root.join("data"))
+                .env("PORTAL_RUN_DIR", root.join("run"))
+                .envs(settings.iter().copied())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null());
             command
-        });
-        let server = Self { root, server, port };
-        server.sign_in();
-        server
+        })
     }
 
     fn hash(secret: &str) -> String {
@@ -795,6 +834,7 @@ impl Drop for WebServer {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        self.keeper = None;
     }
 }
 
@@ -1198,9 +1238,11 @@ UsePAM no
 PubkeyAuthentication yes
 StrictModes no
 AllowUsers {user}
+SetEnv XDG_CACHE_HOME={cache}
 LogLevel ERROR
 "#,
                 port = port,
+                cache = root.path.join("cache").display(),
                 pid = root.path.join("sshd.pid").display(),
                 authorized_keys = authorized_keys.display(),
                 user = user

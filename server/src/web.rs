@@ -61,6 +61,7 @@ mod owner;
 mod pacing;
 mod sftp;
 mod vault_passkeys;
+use crate::runtime::Identity;
 use connection::HostConnection;
 use known_hosts::{HostKey, KnownKeys};
 use login::{Login, authenticated_login, authenticated_user};
@@ -83,7 +84,11 @@ const WEB_TERMINAL_MESSAGE_MAX_BYTES: usize =
 /// The web client reads the history of a session first and gives up after 20 seconds.
 const WEB_TERMINAL_START_TIMEOUT: Duration = Duration::from_secs(25);
 const WEB_TERMINAL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// Between the last output of the program that is attached to a session and its end.
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WEB_TERMINAL_OS_DETECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often what stays open looks whether the server stops.
+const STOP_INTERVAL: Duration = Duration::from_millis(250);
 /// How long work that follows the sign-in to a host waits for it. Somebody may have to
 /// look up a password first.
 const SIGN_IN_PATIENCE: Duration = Duration::from_secs(5 * 60);
@@ -296,8 +301,10 @@ pub fn run(state_dir: PathBuf, bind: String, public_url: Option<String>) -> Resu
 async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>) -> Result<()> {
     let _service_lock = crate::runtime::service_lock(&state_dir)?;
     let sessions = super::State::new(state_dir.clone());
+    // With a keeper the sessions outlive this server: neither its start nor its end is theirs.
+    let kept = crate::keeper::required();
     sessions.reconcile_sessions()?;
-    crate::runtime::clear_identities(&state_dir)?;
+    crate::runtime::clear_identities(&state_dir, kept)?;
     let db = open_db(&state_dir)?;
 
     let bind_addr: SocketAddr = bind
@@ -358,6 +365,10 @@ async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>)
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     eprintln!("Portal listening on {bind_addr}");
+    thread::spawn({
+        let state_dir = state.state_dir.clone();
+        move || crate::keeper::report(&state_dir)
+    });
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app)
         .tcp_nodelay(true)
@@ -388,15 +399,24 @@ async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>)
     if !server_done {
         let _ = timeout(Duration::from_secs(5), &mut server).await;
     }
-    for metadata in sessions.load_sessions()? {
-        if metadata.ended_at.is_none()
-            && let Err(error) = delete_session(&state.state_dir, metadata.session_id)
-        {
-            eprintln!("Portal session shutdown failed: {error}");
+    if !kept {
+        for metadata in sessions.load_sessions()? {
+            if metadata.ended_at.is_none()
+                && let Err(error) = delete_session(&state.state_dir, metadata.session_id)
+            {
+                eprintln!("Portal session shutdown failed: {error}");
+            }
         }
     }
-    crate::runtime::clear_identities(&state.state_dir)?;
+    crate::runtime::clear_identities(&state.state_dir, kept)?;
     Ok(())
+}
+
+/// Returns soon after the server was told to stop.
+async fn stopping(state: &AppState) {
+    while !state.stopping.load(Ordering::SeqCst) {
+        tokio::time::sleep(STOP_INTERVAL).await;
+    }
 }
 
 fn open_db(state_dir: &Path) -> Result<Connection> {
@@ -590,6 +610,10 @@ async fn api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn api_info(State(state): State<AppState>) -> Response {
+    let state_dir = state.state_dir.clone();
+    let terminals = tokio::task::spawn_blocking(move || {
+        !crate::keeper::required() || crate::keeper::Keeper::reach(&state_dir).is_ok()
+    });
     Json(json!({
         "api_version": 2,
         "version": env!("CARGO_PKG_VERSION"),
@@ -599,6 +623,7 @@ async fn api_info(State(state): State<AppState>) -> Response {
             "sync_events": true,
             "session_titles": true,
             "key_vault": true,
+            "terminals": terminals.await.unwrap_or(false),
             "web_client": client::available()
         },
     }))
@@ -635,7 +660,12 @@ async fn api_session_delete(
         Err(response) => return response,
     };
 
-    match delete_session(&state.state_dir, session_id) {
+    let state_dir = state.state_dir.clone();
+    let deleted = tokio::task::spawn_blocking(move || delete_session(&state_dir, session_id))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|deleted| deleted);
+    match deleted {
         Ok(killed) => {
             audit(
                 &state,
@@ -770,10 +800,18 @@ async fn run_terminal(
         return send_terminal_error(ws_tx, error).await;
     }
 
-    let mut terminal = match spawn_terminal_pty(state, &start) {
+    let start = Arc::new(start);
+    let spawned = tokio::task::spawn_blocking({
+        let (state, start) = (state.clone(), start.clone());
+        move || spawn_terminal_pty(&state, &start)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|terminal| terminal);
+    let mut terminal = match spawned {
         Ok(terminal) => terminal,
         Err(error) => {
-            eprintln!("Portal terminal spawn failed: {error}");
+            eprintln!("Portal terminal spawn failed: {error:#}");
             return send_terminal_error(ws_tx, error).await;
         }
     };
@@ -804,18 +842,15 @@ async fn run_terminal(
 
     let looker = activity::Looker::new(state.activity.clone(), start.session_id);
     let mut pacer = pacing::OutputPacer::new(start.flow_control);
-    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(250));
+    let stopping = stopping(state);
+    tokio::pin!(stopping);
     loop {
         tokio::select! {
-            _ = shutdown_tick.tick() => {
-                if state.stopping.load(Ordering::SeqCst) { break; }
-            }
+            () = &mut stopping => break,
             output = terminal.output_rx.recv(), if !pacer.paused() => {
                 let Some(output) = output else {
-                    let _ = ws_tx
-                        .send(WsMessage::Text(json!({"type": "closed"}).to_string()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    let over = timeout(CLIENT_EXIT_TIMEOUT, terminal.child_exit_rx.recv()).await;
+                    say_closed(ws_tx, over.ok().flatten()).await;
                     break;
                 };
                 let output = pacer.frame(&mut terminal.output_rx, output).await;
@@ -826,15 +861,10 @@ async fn run_terminal(
                 pacer.sent(bytes);
             }
             () = terminal.input.write_waiting(), if terminal.input.is_waiting() => {}
-            child_exit = terminal.child_exit_rx.recv() => {
-                if child_exit.is_some() {
-                    pacing::send_remaining_output(&mut terminal.output_rx, ws_tx).await;
-                    let _ = ws_tx
-                        .send(WsMessage::Text(json!({"type": "closed"}).to_string()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    break;
-                }
+            over = terminal.child_exit_rx.recv() => {
+                pacing::send_remaining_output(&mut terminal.output_rx, ws_tx).await;
+                say_closed(ws_tx, over).await;
+                break;
             }
             Some(reply) = reply_rx.recv() => {
                 if ws_tx
@@ -927,6 +957,16 @@ async fn run_terminal(
                 }
             }
         }
+    }
+}
+
+/// Only when the session is over. When just this look at it ended, for example because the server
+/// is being stopped, the connection drops without a word. Then clients connect again.
+async fn say_closed(ws_tx: &mut TerminalSender, over: Option<bool>) {
+    if over == Some(true) {
+        let closed = json!({"type": "closed"}).to_string();
+        let _ = ws_tx.send(WsMessage::Text(closed)).await;
+        let _ = ws_tx.send(WsMessage::Close(None)).await;
     }
 }
 
@@ -1258,6 +1298,14 @@ async fn check_terminal_target(
     if start.attach_only {
         bail!(super::SESSION_ENDED);
     }
+    if crate::keeper::required() {
+        // Now, because otherwise the owner would answer the question below for nothing.
+        let state_dir = state.state_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::keeper::Keeper::reach_patiently(&state_dir).map(drop)
+        })
+        .await??;
+    }
 
     let port = start.target_port;
     loop {
@@ -1438,8 +1486,10 @@ struct TerminalPty {
     child_killer: Box<dyn ChildKiller + Send + Sync>,
     input: pacing::PtyInput,
     output_rx: mpsc::Receiver<Vec<u8>>,
-    child_exit_rx: mpsc::Receiver<()>,
-    identity_file: Option<PathBuf>,
+    /// Whether the session is over, once nothing is attached here any more.
+    child_exit_rx: mpsc::Receiver<bool>,
+    /// The key that `ssh` signs in with. It goes when the terminal closes.
+    _identity: Option<Identity>,
     connection: HostConnection,
 }
 
@@ -1457,7 +1507,11 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         })
         .context("failed to open terminal pty")?;
 
-    let identity_file = write_web_identity_file(state, start.private_key.as_deref())?;
+    let identity = match &start.private_key {
+        Some(key) => Some(Identity::write(&state.state_dir, start.session_id, key)?),
+        None => None,
+    };
+    let identity_file = identity.as_ref().map(|key| key.path().to_path_buf());
     let sessions = super::State::new(state.state_dir.clone());
     let control_path = sessions.control_socket_path(start.session_id);
     let connection = HostConnection {
@@ -1479,38 +1533,29 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         max_log_bytes: super::configured_max_log_bytes(),
         logging_mode: super::configured_logging_mode(),
         allowed_targets: super::configured_allowed_targets(),
-        identity_file: identity_file.clone(),
+        identity_file,
         batch_mode: false,
         host_key_checked: true,
         control_path: Some(control_path),
         replay_bytes: start.replay_bytes.unwrap_or(0),
         attach_only: start.attach_only,
+        dtach_keys: false,
     };
-    let prepared = super::prepare_attach_session(&sessions, attach_request).inspect_err(|_| {
-        if let Some(path) = &identity_file {
-            let _ = fs::remove_file(path);
-        }
-    })?;
+    let mut prepared = super::prepare_attach_session(&sessions, attach_request)?;
+    prepared.start_in_keeper(&sessions)?;
     let child = match spawn_prepared_attach_command(&*pair.slave, &prepared, true) {
         Ok(child) => child,
         Err(primary_error) => {
             eprintln!(
                 "Portal terminal controlling-tty spawn failed: {primary_error:#}; retrying without controlling tty"
             );
-            spawn_prepared_attach_command(&*pair.slave, &prepared, false)
-                .inspect_err(|_| {
-                    if let Some(path) = &identity_file {
-                        let _ = fs::remove_file(path);
-                    }
-                })
-                .with_context(|| {
-                    format!(
-                        "failed to start Portal terminal session after controlling-tty retry; first error: {primary_error:#}"
-                    )
-                })?
+            spawn_prepared_attach_command(&*pair.slave, &prepared, false).with_context(|| {
+                format!(
+                    "failed to start Portal terminal session after controlling-tty retry; first error: {primary_error:#}"
+                )
+            })?
         }
     };
-    let mut prepared = prepared;
     let is_new = !prepared.should_replay;
     prepared.record_process_id(
         &sessions,
@@ -1527,20 +1572,16 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     let live = state.live.clone();
     thread::spawn(move || {
         let mut child = child;
-        match child.wait() {
-            Ok(status) => {
-                if let Err(error) =
-                    super::finish_attach_session(&sessions, prepared, status.success())
-                {
-                    eprintln!("Portal terminal session finalization failed: {error:#}");
-                }
-            }
-            Err(error) => {
-                eprintln!("Portal terminal session wait failed: {error}");
-            }
-        }
+        let over = child
+            .wait()
+            .context("could not wait for dtach")
+            .and_then(|status| super::finish_attach_session(&sessions, prepared, status.success()))
+            .unwrap_or_else(|error| {
+                eprintln!("Portal terminal session finalization failed: {error:#}");
+                true
+            });
         let _ = live.send(LiveEvent::Sessions);
-        let _ = child_exit_tx.blocking_send(());
+        let _ = child_exit_tx.blocking_send(over);
     });
 
     Ok(TerminalPty {
@@ -1550,7 +1591,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         input: pacing::PtyInput::new(pty),
         output_rx,
         child_exit_rx,
-        identity_file,
+        _identity: identity,
         connection,
     })
 }
@@ -1606,31 +1647,7 @@ impl Drop for TerminalPty {
     fn drop(&mut self) {
         // This only detaches: the session has a process of its own.
         let _ = self.child_killer.kill();
-        if let Some(path) = self.identity_file.take() {
-            let _ = fs::remove_file(path);
-        }
     }
-}
-
-fn write_web_identity_file(state: &AppState, private_key: Option<&str>) -> Result<Option<PathBuf>> {
-    let Some(private_key) = private_key else {
-        return Ok(None);
-    };
-    let key_dir = crate::runtime::ensure(&state.state_dir)?.join("web-identities");
-    let path = key_dir.join(format!("{}.key", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .context("failed to create web identity file")?;
-    file.write_all(private_key.as_bytes())
-        .context("failed to write web identity file")?;
-    if !private_key.ends_with('\n') {
-        file.write_all(b"\n")
-            .context("failed to finish web identity file")?;
-    }
-    Ok(Some(path))
 }
 
 async fn api_sync_v2_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1714,7 +1731,14 @@ async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -
     });
 
     let stream = initial.chain(updates);
-    Sse::new(stream.take_until(async move { login.over(&state).await }))
+    let over = async move {
+        tokio::select! {
+            () = login.over(&state) => {}
+            // Else every open browser holds up a restart until the server gives up on it.
+            () = stopping(&state) => {}
+        }
+    };
+    Sse::new(stream.take_until(over))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -1773,10 +1797,13 @@ fn delete_session(state_dir: &std::path::Path, session_id: Uuid) -> Result<bool>
     let mut metadata = load_session_metadata(state_dir, session_id)?
         .with_context(|| format!("session {session_id} not found"))?;
     let socket_path = sessions_socket_path(state_dir, session_id);
-    let process_signaled = if is_running(state_dir, &metadata)? {
-        crate::runtime::terminate_socket(&socket_path)?
-    } else {
+    let process_signaled = if !is_running(state_dir, &metadata)? {
         false
+    } else if crate::keeper::required() {
+        // The keeper can be in another container, where its processes have other numbers.
+        crate::keeper::Keeper::reach_patiently(state_dir)?.end(session_id)?
+    } else {
+        crate::runtime::terminate_socket(&socket_path)?
     };
     remove_file_if_exists(&socket_path)?;
     remove_file_if_exists(
@@ -2552,13 +2579,20 @@ mod tests {
     fn identities_are_private_and_ephemeral_and_stale_pid_is_never_signaled() {
         use std::os::unix::fs::PermissionsExt;
         let state = test_state();
-        let identity = write_web_identity_file(&state, Some("test-only-private-key"))
-            .unwrap()
-            .unwrap();
+        let written = |session_id| {
+            Identity::write(&state.state_dir, session_id, "test-only-private-key").unwrap()
+        };
+        let closed = written(Uuid::new_v4());
+        let path = closed.path().to_path_buf();
+        assert_eq!(fs::read(&path).unwrap(), b"test-only-private-key\n");
+        drop(closed);
+        assert!(!path.exists());
+        let left_behind = written(Uuid::new_v4());
+        let identity = left_behind.path();
         assert!(identity.starts_with(crate::runtime::run_dir(&state.state_dir)));
         assert!(!state.state_dir.join("web-identities").exists());
         assert_eq!(
-            fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
+            fs::metadata(identity).unwrap().permissions().mode() & 0o777,
             0o600
         );
         let sessions = crate::State::new(state.state_dir.clone());
@@ -2592,7 +2626,7 @@ mod tests {
         assert!(ended.ended_at.is_some());
         assert!(ended.process_id.is_none());
         assert!(ended.process_group_id.is_none());
-        crate::runtime::clear_identities(&state.state_dir).unwrap();
+        crate::runtime::clear_identities(&state.state_dir, false).unwrap();
         assert!(!identity.exists());
         fs::remove_dir_all(&state.state_dir).unwrap();
     }
@@ -2657,7 +2691,6 @@ mod tests {
             rows: 30,
             max_log_bytes: 1024,
             logging_mode: crate::LoggingMode::Full,
-            socket_path: state.state_dir.join("sockets").join(session_id.to_string()),
             log_path,
             metadata: crate::SessionMetadata {
                 schema_version: crate::METADATA_SCHEMA_VERSION,
@@ -2677,6 +2710,7 @@ mod tests {
             should_replay: true,
             replay_bytes: 1024,
             argv: vec![std::ffi::OsString::from("dtach")],
+            start: None,
         };
         let (tx, mut rx) = mpsc::channel(4);
 

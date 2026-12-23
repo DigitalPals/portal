@@ -31,7 +31,7 @@
     {
       "name": "container",
       "about": "The container smoke test, when the image or that test changed: on The Beast, in a throwaway lease, as the image's build needs the internet and The Dragon's firewall gives containers none.",
-      "when": ["deploy/Dockerfile", "scripts/test-container.py", "scripts/on-beast.sh"],
+      "when": ["deploy/Dockerfile", "scripts/test-container.py", "scripts/terminal.py", "scripts/on-beast.sh"],
       "worksOn": "beast",
       "run": "scripts/on-beast.sh 'Portal container smoke test' python3 scripts/test-container.py portal:dev --build",
       "timeout": 40

@@ -89,6 +89,12 @@ maintainer with:
   settings: let it lock its own screen.
 - Disconnecting never ends the terminal session on the server. End the session itself to
   stop what runs in it.
+- An update or restart of Portal does not end terminals either. They keep the `ssh` that they
+  were started with. After a security update of OpenSSH, end them and open them again. In
+  Docker new terminals get it once `update` ran while none was open; `status` tells.
+- `portal keep`, which holds the terminals, runs what the web server asks for. Both have
+  the same user and see the same files, so it gives an attacker who has one of them nothing
+  new. It has no network port and answers no other user.
 - To connect with a vault key, the web client decrypts it in the browser and sends
   it to the server for that session, which keeps it in memory-backed storage when
   `PORTAL_RUN_DIR` is a tmpfs, and removes it afterwards.

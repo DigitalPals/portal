@@ -1,0 +1,76 @@
+{
+  "about": "Protocol 1 of `portal keep`, the first one. See README.md before you change anything here.",
+  "requests": {
+    "hello": {
+      "protocol": 1,
+      "request": "hello"
+    },
+    "start": {
+      "protocol": 1,
+      "request": "start",
+      "session_id": "00000000-0000-0000-0000-000000000001",
+      "command": "stty rows 30 cols 120 2>/dev/null || true; exec ssh -F /dev/null -tt -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o 'HostKeyAlias=[web-1.example.net]:2222' -o UserKnownHostsFile=/var/lib/portal/ssh/known_hosts -p 2222 -l 'John Smith' -o ControlMaster=auto -o ControlPath=/run/portal/ctl/id -i /run/portal/web-identities/key -- web-1.example.net",
+      "environment": {
+        "COLORTERM": "truecolor",
+        "COLUMNS": "120",
+        "LINES": "30",
+        "SHELL": "/bin/sh",
+        "TERM": "xterm-256color"
+      },
+      "recording": {
+        "log_path": "/var/lib/portal/logs/id.typescript",
+        "max_log_bytes": 16777216
+      }
+    },
+    "start_without_key_and_log": {
+      "protocol": 1,
+      "request": "start",
+      "session_id": "00000000-0000-0000-0000-000000000001",
+      "command": "stty rows 30 cols 120 2>/dev/null || true; exec ssh -F /dev/null -tt -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o IdentitiesOnly=no -o StrictHostKeyChecking=yes -o 'HostKeyAlias=[web-1.example.net]:2222' -o UserKnownHostsFile=/var/lib/portal/ssh/known_hosts -p 2222 -l 'John Smith' -o ControlMaster=auto -o ControlPath=/run/portal/ctl/id -- web-1.example.net",
+      "environment": {
+        "COLORTERM": "truecolor",
+        "COLUMNS": "120",
+        "LINES": "30",
+        "SHELL": "/bin/sh",
+        "TERM": "xterm-256color"
+      }
+    },
+    "end": {
+      "protocol": 1,
+      "request": "end",
+      "session_id": "00000000-0000-0000-0000-000000000001"
+    }
+  },
+  "answers": {
+    "hello": {
+      "protocol": 1,
+      "version": "0.8.0",
+      "generation": "5b0e4b8e-6f0f-4a53-9b8f-1f1c4b1f2a11"
+    },
+    "started": {
+      "protocol": 1,
+      "version": "0.8.0",
+      "started": true
+    },
+    "running_already": {
+      "protocol": 1,
+      "version": "0.8.0",
+      "started": false
+    },
+    "ended": {
+      "protocol": 1,
+      "version": "0.8.0",
+      "ended": true
+    },
+    "error": {
+      "protocol": 1,
+      "version": "0.8.0",
+      "error": "dtach failed: …"
+    }
+  },
+  "run_directory": {
+    "session_socket": "/state/run/sockets/00000000-0000-0000-0000-000000000001",
+    "control_socket": "/state/run/ctl/00000000-0000-0000-0000-000000000001",
+    "key": "web-identities/00000000-0000-0000-0000-000000000001.*.key"
+  }
+}

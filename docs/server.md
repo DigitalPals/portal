@@ -1,8 +1,9 @@
 # How the server works
 
 One executable, `portal`, is the whole server. `portal web` serves the web client, signs the owner in, keeps the synced
-data and runs the terminals. It listens on HTTP; Tailscale Serve puts private HTTPS in front of it. The build embeds the
-web client when `web/dist` exists. Without it the server still builds, passes its tests and says so on `/`.
+data and opens the terminals. It listens on HTTP; Tailscale Serve puts private HTTPS in front of it. A second process,
+`portal keep`, keeps the terminals open while `portal web` restarts. The build embeds the web client when `web/dist`
+exists. Without it the server still builds, passes its tests and says so on `/`.
 
 ## Sessions
 
@@ -17,6 +18,30 @@ A session keeps its target. Ending one from the web client signals the process o
 one: the server looks up who listens on the session's socket, verifies the executable and its arguments, and signals
 through a pidfd, so a reused process ID is never hit. This needs `/proc` and Linux 5.3 or newer. No root capability is
 needed, and when the check fails nothing is signalled.
+
+### `portal keep`
+
+A process ends with the service or the container that it runs in. So the terminals that `portal web` starts itself end
+when it stops. That is how it works without further settings, and it is good enough for development.
+
+With `PORTAL_KEEPER=required` another process starts and ends the terminals: `portal keep`, in a service or container of
+its own. Then `portal web` can restart, crash or make way for a new version, and open browsers return to the same
+shells. The installer and the example services set this up.
+
+- The web server works out what has to run and asks the keeper for it, over `keeper.sock` in the runtime directory. Then
+  it attaches to the terminal by itself. A terminal that runs needs neither of the two.
+- The keeper has no port, no database and no settings but its two directories, `PORTAL_STATE_DIR` and `PORTAL_RUN_DIR`.
+  They must be the web server's. It listens to its own user only.
+- Without a keeper the server opens no new terminal. It says so in the terminal, in its log, in `portal doctor` and as
+  `terminals` in `/api/info`. It never starts one by itself then, because its next restart would end it.
+- Nothing runs before the web server has attached, so that no output gets lost. A terminal that nobody opens within a
+  minute does not start at all.
+- On SIGTERM the keeper ends its terminals. On SIGHUP it goes on as the version that is on the disk by then, and they
+  stay open.
+- An update can leave the keeper as it is, for weeks. So a new web server has to get along with an old one, and what
+  they say to each other has a version: [`server/contracts/keeper`](../server/contracts/keeper/README.md). A keeper that
+  doesn't fit is turned down with a message that says what to do. `portal keep --check` tells whether one is running,
+  and its version.
 
 ## Owner setup and sign-in
 
@@ -65,9 +90,13 @@ the audit log `sync/audit.log`.
 it (mode 0600, in directories with mode 0700). Give it a tmpfs, so that no key reaches the disk. Without the variable it
 is `run/` in the state directory. Keep the path short: Unix sockets allow about 100 characters.
 
-A generation ID ties the temporary files to this boot and this container. Sessions of another generation have ended, and
-the server cleans up after them when it starts. Replacing the container therefore ends all sessions. A session that is
-just being started has five seconds of grace.
+A key goes when its terminal closes in the browser. When the web server stops while `ssh` still has to read one, the
+keeper removes it, seconds after the sign-in and five minutes after it was written at the latest.
+
+A generation ID ties the temporary files to this boot and to the container that the terminals run in: the keeper's, or
+without one the server's own. Sessions of another generation have ended, and the server cleans up after them when it
+starts. Replacing that container therefore ends all sessions. A session that is just being started has five seconds of
+grace.
 
 The database moves itself to the current form at the start. The first start on the data of Portal Hub also removes what
 only its apps used (`server/src/web/cut_over.rs`): [Coming from Portal Hub](manual-install.md#coming-from-portal-hub).
@@ -76,10 +105,12 @@ only its apps used (`server/src/web/cut_over.rs`): [Coming from Portal Hub](manu
 
 `portal doctor --json` checks the tools, the directories, the database, process signalling and that the server does not
 run as root. `PORTAL_NETWORK_MODE=sidecar` tells it that Tailscale runs next to the server, so it does not look for it.
-With `PORTAL_REQUIRE_BOOTSTRAP=true` it fails until the owner has a passkey. The installer sets both.
+With `PORTAL_REQUIRE_BOOTSTRAP=true` it fails until the owner has a passkey. With `PORTAL_KEEPER=required` it looks for
+`portal keep` and tells when that has another version. The installer sets all three.
 
-On SIGTERM or SIGINT the server takes no new sessions, gives connections five seconds, ends the sessions and removes
-temporary keys. Allow at least 15 seconds, and use an init process (`init: true` in Docker) that cleans up orphans.
+On SIGTERM or SIGINT the server takes no new sessions, gives connections five seconds and removes temporary keys.
+Without a keeper it also ends the sessions; else the keeper does that when it stops itself. Allow each of them at least
+15 seconds, and use an init process (`init: true` in Docker) that cleans up orphans.
 
 Old sessions are removed at the start and every hour: ended sessions after 14 days, and output beyond
 `PORTAL_MAX_LOG_BYTES`. Stop the server before you copy its files as a backup.

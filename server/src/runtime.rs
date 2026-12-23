@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,7 @@ fn private_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-/// Exclusive ownership of a runtime directory by one web process.
+/// Exclusive ownership of a runtime directory by one web process, or by one keeper.
 pub struct ServiceLock(File);
 
 impl Drop for ServiceLock {
@@ -77,11 +78,22 @@ impl Drop for ServiceLock {
 
 /// Held by the web process, and automatically released on crash or termination.
 pub fn service_lock(state_dir: &Path) -> Result<ServiceLock> {
-    let file = private_file(&ensure(state_dir)?.join("web.lock"))?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("another Portal process owns this runtime directory");
-    }
-    Ok(ServiceLock(file))
+    only_one(state_dir, "web.lock")?.context("another Portal process owns this runtime directory")
+}
+
+/// Held by `portal keep` in the same way.
+pub fn keeper_lock(state_dir: &Path) -> Result<ServiceLock> {
+    only_one(state_dir, "keeper.lock")?.context("another `portal keep` owns this runtime directory")
+}
+
+fn only_one(state_dir: &Path, name: &str) -> Result<Option<ServiceLock>> {
+    let file = private_file(&ensure(state_dir)?.join(name))?;
+    Ok(lock(&file).then(|| ServiceLock(file)))
+}
+
+/// False when another open file has the lock.
+fn lock(file: &File) -> bool {
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,7 +113,19 @@ fn namespace_identity() -> Result<String> {
     ))
 }
 
-pub fn generation(state_dir: &Path) -> Result<String> {
+/// The generation that a session must have to be running. `None` when `portal keep` has not
+/// started yet, because then no session runs.
+pub fn generation(state_dir: &Path) -> Result<Option<String>> {
+    if crate::keeper::required() {
+        // The sessions live where the keeper lives, and that can be another container.
+        let stored = stored_generation(&ensure(state_dir)?.join("generation.json"))?;
+        return Ok(stored.map(|generation| generation.id));
+    }
+    own_generation(state_dir).map(Some)
+}
+
+/// The generation of sessions that this process starts itself.
+pub fn own_generation(state_dir: &Path) -> Result<String> {
     let dir = ensure(state_dir)?;
     let lock = private_file(&dir.join("generation.lock"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -109,18 +133,10 @@ pub fn generation(state_dir: &Path) -> Result<String> {
     }
     let path = dir.join("generation.json");
     let namespace = namespace_identity()?;
-    if let Ok(mut file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+    if let Some(existing) = stored_generation(&path)?
+        && existing.namespace == namespace
     {
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)?;
-        if let Ok(existing) = serde_json::from_str::<Generation>(&contents)
-            && existing.namespace == namespace
-        {
-            return Ok(existing.id);
-        }
+        return Ok(existing.id);
     }
     let generation = Generation {
         id: Uuid::new_v4().to_string(),
@@ -138,6 +154,19 @@ pub fn generation(state_dir: &Path) -> Result<String> {
     Ok(generation.id)
 }
 
+fn stored_generation(path: &Path) -> Result<Option<Generation>> {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return Ok(None);
+    };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(serde_json::from_str(&contents).ok())
+}
+
 pub fn live_socket(path: &Path) -> bool {
     match connect_socket(path) {
         Ok(_) => true,
@@ -147,7 +176,8 @@ pub fn live_socket(path: &Path) -> bool {
     }
 }
 
-fn connect_socket(path: &Path) -> std::io::Result<UnixStream> {
+/// Connected, and without blocking: neither this nor what follows waits for the other side.
+pub fn connect_socket(path: &Path) -> std::io::Result<UnixStream> {
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
@@ -188,8 +218,28 @@ fn connect_socket(path: &Path) -> std::io::Result<UnixStream> {
 
 pub fn session_live(state_dir: &Path, id: Uuid, recorded_generation: Option<&str>) -> Result<bool> {
     let generation = generation(state_dir)?;
-    Ok(recorded_generation == Some(generation.as_str())
+    Ok(generation.is_some()
+        && recorded_generation == generation.as_deref()
         && live_socket(&run_dir(state_dir).join("sockets").join(id.to_string())))
+}
+
+/// The user on the other end of a Unix socket.
+pub fn peer_user(stream: &UnixStream) -> std::io::Result<u32> {
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(peer.uid)
 }
 
 /// Only signal the dtach server authenticated by a live private socket, through
@@ -207,21 +257,7 @@ pub fn terminate_socket(path: &Path) -> Result<bool> {
         }
         Err(error) => return Err(error.into()),
     };
-    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut peer as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if peer.uid != unsafe { libc::geteuid() } {
+    if peer_user(&stream)? != unsafe { libc::geteuid() } {
         bail!("session socket is not owned by the service user");
     }
     // dtach binds before daemonizing, so SO_PEERCRED.pid can be its exited
@@ -359,22 +395,126 @@ pub fn check_process_signaling() -> Result<()> {
     Ok(())
 }
 
-pub fn clear_identities(state_dir: &Path) -> Result<()> {
-    let current = ensure(state_dir)?.join("web-identities");
+/// `ssh` reads its key once, to sign in. A host that takes longer than this has failed.
+const SIGN_IN_TIME: Duration = Duration::from_secs(5 * 60);
+/// A key is written right before its session starts.
+const JUST_WRITTEN: Duration = Duration::from_secs(5);
+
+/// The private key that the `ssh` of one session signs in with, as a file that only this user can
+/// read. It goes when this is dropped.
+///
+/// The file is locked as long as this exists. A lock ends with its process, also after a crash, so
+/// whoever finds a key without one knows that nobody looks after it any more.
+pub struct Identity {
+    path: PathBuf,
+    run_dir: PathBuf,
+    file: File,
+}
+
+impl Identity {
+    pub fn write(state_dir: &Path, session_id: Uuid, private_key: &str) -> Result<Self> {
+        let run_dir = ensure(state_dir)?;
+        // Named after its session, so that others can see whether it is still needed.
+        let name = format!("{session_id}.{}.key", Uuid::new_v4());
+        let path = run_dir.join("web-identities").join(name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .context("failed to create web identity file")?;
+        lock(&file);
+        let mut identity = Self {
+            path,
+            run_dir,
+            file,
+        };
+        let end = if private_key.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        for part in [private_key, end] {
+            identity
+                .file
+                .write_all(part.as_bytes())
+                .context("failed to write web identity file")?;
+        }
+        Ok(identity)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        // With a keeper the session goes on without this process, and then `ssh` may still have to
+        // read its key. The keeper removes that one a moment later.
+        if !crate::keeper::required() || !signs_in_with(&self.run_dir, &self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Whether the session of this key is running and has not signed in to its host yet.
+fn signs_in_with(run_dir: &Path, key: &Path) -> bool {
+    let session = key
+        .file_name()
+        .and_then(|name| name.to_str()?.split_once('.'))
+        .and_then(|(session, _)| Uuid::parse_str(session).ok());
+    session.is_some_and(|session| {
+        age(key) < SIGN_IN_TIME
+            && live_socket(&run_dir.join("sockets").join(session.to_string()))
+            // `ssh` listens here from the moment that the host has accepted the sign-in.
+            && !run_dir.join("ctl").join(session.to_string()).exists()
+    })
+}
+
+/// Old when that can't be told: a key must not stay because of a clock.
+fn age(path: &Path) -> Duration {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|written| written.elapsed().ok())
+        .unwrap_or(Duration::MAX)
+}
+
+/// Remove keys that were left behind. With a keeper a session can still be signing in with one.
+pub fn clear_identities(state_dir: &Path, with_keeper: bool) -> Result<()> {
+    let run_dir = ensure(state_dir)?;
     // Legacy versions wrote keys into durable state. Clean these on migration too.
-    for dir in [current, state_dir.join("web-identities")] {
+    for dir in [
+        run_dir.join("web-identities"),
+        state_dir.join("web-identities"),
+    ] {
         if !dir.exists() {
             continue;
         }
         private_dir(&dir)?;
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "key") {
-                fs::remove_file(path)?;
+            if path.extension().is_none_or(|ext| ext != "key")
+                || (with_keeper && is_looked_after(&run_dir, &path))
+            {
+                continue;
+            }
+            match fs::remove_file(path) {
+                // Its own web server was faster.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
             }
         }
     }
     Ok(())
+}
+
+fn is_looked_after(run_dir: &Path, key: &Path) -> bool {
+    age(key) < JUST_WRITTEN
+        || signs_in_with(run_dir, key)
+        || File::open(key).is_ok_and(|file| !lock(&file))
 }
 
 #[cfg(test)]
@@ -396,10 +536,11 @@ mod tests {
     #[test]
     fn generation_changes_after_runtime_replacement_or_namespace_change() {
         let fixture = Fixture::new();
-        let first = generation(&fixture.0).unwrap();
-        assert_eq!(generation(&fixture.0).unwrap(), first);
+        let first = own_generation(&fixture.0).unwrap();
+        assert_eq!(own_generation(&fixture.0).unwrap(), first);
+        assert_eq!(generation(&fixture.0).unwrap().as_ref(), Some(&first));
         fs::remove_dir_all(run_dir(&fixture.0)).unwrap();
-        let second = generation(&fixture.0).unwrap();
+        let second = own_generation(&fixture.0).unwrap();
         assert_ne!(first, second);
         let manifest = run_dir(&fixture.0).join("generation.json");
         fs::write(
@@ -411,13 +552,13 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_ne!(generation(&fixture.0).unwrap(), second);
+        assert_ne!(own_generation(&fixture.0).unwrap(), second);
     }
 
     #[test]
     fn socket_liveness_and_generation_are_both_required() {
         let fixture = Fixture::new();
-        let generation = generation(&fixture.0).unwrap();
+        let generation = own_generation(&fixture.0).unwrap();
         let id = Uuid::new_v4();
         let socket = run_dir(&fixture.0).join("sockets").join(id.to_string());
         fs::write(&socket, "stale file").unwrap();
@@ -475,6 +616,56 @@ mod tests {
         fs::remove_dir(&identities).unwrap();
         std::os::unix::fs::symlink(&fixture.0, &identities).unwrap();
         assert!(ensure(&fixture.0).is_err());
+    }
+
+    #[test]
+    fn a_key_that_was_left_stays_only_while_its_session_signs_in() {
+        let fixture = Fixture::new();
+        let run_dir = ensure(&fixture.0).unwrap();
+        let keys = run_dir.join("web-identities");
+        let written = |path: &Path, seconds_ago: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(seconds_ago);
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let key = |session: Uuid, seconds_ago: u64| {
+            let path = keys.join(format!("{session}.{}.key", Uuid::new_v4()));
+            fs::write(&path, "key").unwrap();
+            written(&path, seconds_ago);
+            path
+        };
+        let [signing_in, signed_in, over] = [(); 3].map(|()| Uuid::new_v4());
+        let _sessions = [signing_in, signed_in].map(|session| {
+            let socket = run_dir.join("sockets").join(session.to_string());
+            std::os::unix::net::UnixListener::bind(socket).unwrap()
+        });
+        fs::write(run_dir.join("ctl").join(signed_in.to_string()), "").unwrap();
+        // The web server that wrote this one is alive.
+        let held = Identity::write(&fixture.0, over, "key").unwrap();
+        written(held.path(), 3600);
+
+        let stay = [
+            key(signing_in, 60),
+            // Its session is about to start.
+            key(over, 0),
+            held.path().to_path_buf(),
+        ];
+        // Of version 0.7.0, which gave them other names.
+        let old_name = keys.join(format!("{}.key", Uuid::new_v4()));
+        fs::write(&old_name, "key").unwrap();
+        written(&old_name, 60);
+        let go = [
+            key(signing_in, 301),
+            key(signed_in, 60),
+            key(over, 60),
+            old_name,
+        ];
+        clear_identities(&fixture.0, true).unwrap();
+        assert_eq!(stay.each_ref().map(|path| path.exists()), [true; 3]);
+        assert_eq!(go.each_ref().map(|path| path.exists()), [false; 4]);
+        // Without a keeper no session outlives the server, so nothing stays.
+        clear_identities(&fixture.0, false).unwrap();
+        assert_eq!(fs::read_dir(&keys).unwrap().count(), 0);
     }
 
     #[test]

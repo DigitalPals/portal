@@ -156,12 +156,14 @@ POST /webauthn/setup/finish     {"flow_id": "...", "credential": {...}}  -> {"ok
     "sync_events": true,
     "session_titles": true,
     "key_vault": true,
+    "terminals": true,
     "web_client": true
   }
 }
 ```
 
-`web_client` is false in a server that was built without the web client.
+`web_client` is false in a server that was built without the web client. `terminals` is false while the server can't open
+new terminals, because it needs a [`portal keep`](server.md#portal-keep) that is not running or does not fit.
 
 ## Sync
 
@@ -260,6 +262,9 @@ removed and after a passkey reset. The same happens when the login [locks](#lock
 
 After `started`, `{"type":"ping"}` gets `{"type":"pong"}` back. Page scripts cannot send
 WebSocket pings, so this is how the web client notices a connection that died silently.
+
+When the server stops, it also drops the connection without a word. `{"type":"closed"}` only comes when the session is
+over, so a client that did not get it connects again.
 
 After `started`, clients may upload a clipboard image or other temporary file
 with `{"type":"upload_file","request_id":"...","filename":"portal-paste-....png","contents_base64":"..."}`.
