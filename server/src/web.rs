@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt as FuturesStreamExt};
-use portable_pty::{ChildKiller, PtySize, native_pty_system};
+use portable_pty::{PtySize, native_pty_system};
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ mod owner;
 mod pacing;
 mod sftp;
 mod vault_passkeys;
-use crate::runtime::Identity;
+use crate::runtime::{Identity, Process};
 use connection::HostConnection;
 use known_hosts::{HostKey, KnownKeys};
 use login::{Login, authenticated_login, authenticated_user};
@@ -210,6 +210,16 @@ struct WebTerminalStart {
     attach_only: bool,
 }
 
+impl WebTerminalStart {
+    /// The key as a file, for as long as an `ssh` signs in with it.
+    fn identity(&self, state_dir: &Path) -> Result<Option<Identity>> {
+        self.private_key
+            .as_deref()
+            .map(|key| Identity::write(state_dir, self.session_id, key))
+            .transpose()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WebTerminalControl {
@@ -256,6 +266,8 @@ struct WebTerminalHostKeyVerification {
 #[derive(Debug, PartialEq, Eq)]
 struct TargetOsDetection {
     uname: String,
+    /// What the machine calls itself.
+    node: Option<String>,
     os_release: Option<String>,
 }
 
@@ -790,7 +802,7 @@ async fn run_terminal(
     let Some(Ok(WsMessage::Text(start_message))) = start_message else {
         return send_terminal_error(ws_tx, "missing terminal start request").await;
     };
-    let start: WebTerminalStart = match serde_json::from_str(&start_message) {
+    let mut start: WebTerminalStart = match serde_json::from_str(&start_message) {
         Ok(start) => start,
         Err(error) => {
             let message = format!("invalid terminal start request: {error}");
@@ -798,7 +810,7 @@ async fn run_terminal(
         }
     };
 
-    if let Err(error) = check_terminal_target(state, &start, ws_tx, ws_rx).await {
+    if let Err(error) = check_terminal_target(state, &mut start, ws_tx, ws_rx).await {
         return send_terminal_error(ws_tx, error).await;
     }
 
@@ -844,11 +856,14 @@ async fn run_terminal(
 
     let looker = activity::Looker::new(state.activity.clone(), start.session_id);
     let mut pacer = pacing::OutputPacer::new(start.flow_control);
+    let connection = terminal.connection.clone();
+    let accepted = connection.accepted();
     let stopping = stopping(state);
-    tokio::pin!(stopping);
+    tokio::pin!(accepted, stopping);
     loop {
         tokio::select! {
             () = &mut stopping => break,
+            () = &mut accepted, if terminal.identity.is_some() => terminal.identity = None,
             output = terminal.output_rx.recv(), if !pacer.paused() => {
                 let Some(output) = output else {
                     let over = timeout(CLIENT_EXIT_TIMEOUT, terminal.child_exit_rx.recv()).await;
@@ -906,10 +921,16 @@ async fn run_terminal(
                                 contents_base64,
                             }) => {
                                 let target = terminal.connection.clone();
+                                let (state_dir, start) = (state.state_dir.clone(), start.clone());
                                 let reply_tx = reply_tx.clone();
                                 tokio::spawn(async move {
-                                    let upload =
-                                        upload_file_to_target(target, filename, contents_base64);
+                                    let upload = upload_file_to_target(
+                                        &state_dir,
+                                        &start,
+                                        target,
+                                        filename,
+                                        contents_base64,
+                                    );
                                     let mut reply = json!({
                                         "type": "upload_file_result",
                                         "request_id": request_id,
@@ -999,6 +1020,8 @@ async fn coalesce_terminal_output(
 }
 
 async fn upload_file_to_target(
+    state_dir: &Path,
+    start: &WebTerminalStart,
     target: HostConnection,
     filename: String,
     contents_base64: String,
@@ -1014,45 +1037,15 @@ async fn upload_file_to_target(
         bail!("upload payload is too large");
     }
 
-    let mut command = target_upload_ssh_command(&target, &filename);
-    command.stdin(Stdio::piped());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command.kill_on_drop(true);
-
-    let mut child = command
-        .spawn()
-        .context("failed to start target upload SSH command")?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("failed to open target upload stdin"))?;
-
-    let stream_result = {
-        use tokio::io::AsyncWriteExt;
-        timeout(WEB_TERMINAL_UPLOAD_TIMEOUT, async {
-            stdin
-                .write_all(&contents)
-                .await
-                .context("failed to stream upload payload to target")?;
-            stdin
-                .shutdown()
-                .await
-                .context("failed to close target upload stdin")?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("target upload timed out while streaming payload")?
-    };
-    if let Err(error) = stream_result {
-        drop(stdin);
-        let output = wait_for_target_upload(child).await?;
-        return Err(target_upload_stream_error(error, &output));
+    let over_session = target.ssh_over_session();
+    let mut output = save_on_target(over_session, &target, &filename, &contents).await?;
+    // From ssh itself. Some hosts take one command per connection, which the terminal is. There the
+    // image signs in for itself, with the key that the browser sent when it opened this terminal.
+    if output.status.code() == Some(255) {
+        let key = start.identity(state_dir)?;
+        let again = target_sign_in_command(&target, key.as_ref().map(Identity::path));
+        output = save_on_target(again, &target, &filename, &contents).await?;
     }
-    drop(stdin);
-
-    let output = wait_for_target_upload(child).await?;
-
     if !output.status.success() {
         bail!(
             "target upload failed: {}",
@@ -1073,6 +1066,54 @@ async fn upload_file_to_target(
     }
 
     Ok(path.to_string())
+}
+
+/// Runs the command that saves an image, and gives it the contents. The answer can also say that it
+/// did not work.
+async fn save_on_target(
+    mut ssh: TokioCommand,
+    target: &HostConnection,
+    filename: &str,
+    contents: &[u8],
+) -> Result<std::process::Output> {
+    let mut child = ssh
+        .arg("--")
+        .arg(&target.target_host)
+        .arg(remote_upload_shell_command(filename))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to start target upload SSH command")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("failed to open target upload stdin"))?;
+
+    let stream_result = {
+        use tokio::io::AsyncWriteExt;
+        timeout(WEB_TERMINAL_UPLOAD_TIMEOUT, async {
+            stdin
+                .write_all(contents)
+                .await
+                .context("failed to stream upload payload to target")?;
+            stdin
+                .shutdown()
+                .await
+                .context("failed to close target upload stdin")?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("target upload timed out while streaming payload")?
+    };
+    drop(stdin);
+    let output = wait_for_target_upload(child).await?;
+    match stream_result {
+        // A command that did not read all of it says why.
+        Err(error) if output.status.success() => Err(error),
+        _ => Ok(output),
+    }
 }
 
 async fn wait_for_target_upload(child: tokio::process::Child) -> Result<std::process::Output> {
@@ -1105,41 +1146,22 @@ async fn limited_output(mut child: tokio::process::Child) -> Result<std::process
     })
 }
 
-fn target_upload_stream_error(
-    stream_error: anyhow::Error,
-    output: &std::process::Output,
-) -> anyhow::Error {
-    if output.status.success() {
-        return stream_error;
-    }
-
-    anyhow!(
-        "target upload failed before reading payload: {}",
-        command_output_message(&output.stderr)
-    )
-}
-
-/// A command next to a running terminal. It normally goes through the terminal's own
-/// SSH connection; without that, the target must have the key the owner trusts.
-fn target_upload_ssh_command(target: &HostConnection, filename: &str) -> TokioCommand {
+/// Signs in to the host of a terminal once more. The host must have the key that the owner trusts.
+fn target_sign_in_command(target: &HostConnection, key: Option<&Path>) -> TokioCommand {
     let mut command = target.ssh();
     command
         .arg("-o")
-        .arg(if target.identity_file.is_some() {
+        .arg(if key.is_some() {
             "IdentitiesOnly=yes"
         } else {
             "IdentitiesOnly=no"
         })
         .arg("-o")
         .arg("ConnectTimeout=10");
-    if let Some(identity_file) = &target.identity_file {
-        command.arg("-i").arg(identity_file);
+    if let Some(key) = key {
+        command.arg("-i").arg(key);
     }
     command.arg("-o").arg("ControlMaster=auto");
-    command
-        .arg("--")
-        .arg(&target.target_host)
-        .arg(remote_upload_shell_command(filename));
     command
 }
 
@@ -1184,7 +1206,7 @@ fn target_os_detection_ssh_command(target: &HostConnection) -> TokioCommand {
 /// not know the language of `sh`.
 fn target_os_shell_command() -> String {
     let script = concat!(
-        "uname -s 2>/dev/null; ",
+        "printf \"%s\\n\" \"$(uname -s 2>/dev/null)\" \"$(uname -n 2>/dev/null)\"; ",
         "printf \"__PORTAL_OS_RELEASE__\\n\"; ",
         "if [ -r /etc/os-release ]; then cat /etc/os-release; fi"
     );
@@ -1194,17 +1216,26 @@ fn target_os_shell_command() -> String {
 fn parse_target_os_output(output: &[u8]) -> Result<TargetOsDetection> {
     let output =
         std::str::from_utf8(output).context("target OS detection returned non-UTF-8 output")?;
-    let (uname, os_release) = output
+    let (names, os_release) = output
         .split_once(OS_RELEASE_MARKER)
         .ok_or_else(|| anyhow!("target OS detection output is missing its marker"))?;
-    let uname = uname.trim();
+    // The shell of the account can say something first.
+    let names = names.strip_suffix('\n').unwrap_or(names);
+    let mut names = names.rsplit('\n').map(str::trim);
+    let node = names.next().unwrap_or_default();
+    let uname = names.next().unwrap_or_default();
     if uname.is_empty() {
         bail!("target OS detection returned an empty uname");
     }
+    let is_name = |name: &str| {
+        let fits = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+        (1..=253).contains(&name.len()) && name.chars().all(fits)
+    };
     let os_release = os_release.trim();
 
     Ok(TargetOsDetection {
         uname: uname.to_string(),
+        node: is_name(node).then(|| node.to_string()),
         os_release: (!os_release.is_empty()).then(|| os_release.to_string()),
     })
 }
@@ -1272,7 +1303,7 @@ fn drain_ready_terminal_output(output_rx: &mut mpsc::Receiver<Vec<u8>>, output: 
 /// confirm a host key that is new or has changed.
 async fn check_terminal_target(
     state: &AppState,
-    start: &WebTerminalStart,
+    start: &mut WebTerminalStart,
     ws_tx: &mut TerminalSender,
     ws_rx: &mut TerminalReceiver,
 ) -> Result<()> {
@@ -1282,6 +1313,11 @@ async fn check_terminal_target(
     // could only fail, and hosts lock out who asks too often.
     if let Some(session) = load_session_metadata(&state.state_dir, start.session_id)? {
         if is_running(&state.state_dir, &session)? {
+            // It opens by its ID alone. What happens in it is told about the host that it is on,
+            // whatever a client says.
+            start.target_host = session.target_host;
+            start.target_port = session.target_port;
+            start.target_user = session.target_user;
             return Ok(());
         }
         super::check_session_target(
@@ -1481,13 +1517,14 @@ struct TerminalPty {
     /// Whether this started the session, instead of coming back to it.
     is_new: bool,
     master: Box<dyn portable_pty::MasterPty + Send>,
-    child_killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The `dtach` that shows the session here. Not the session.
+    client: Process,
     input: pacing::PtyInput,
     output_rx: mpsc::Receiver<Vec<u8>>,
     /// Whether the session is over, once nothing is attached here any more.
     child_exit_rx: mpsc::Receiver<bool>,
-    /// The key that `ssh` signs in with. It goes when the terminal closes.
-    _identity: Option<Identity>,
+    /// The key that `ssh` signs in with. The file goes with this.
+    identity: Option<Identity>,
     connection: HostConnection,
 }
 
@@ -1505,11 +1542,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         })
         .context("failed to open terminal pty")?;
 
-    let identity = match &start.private_key {
-        Some(key) => Some(Identity::write(&state.state_dir, start.session_id, key)?),
-        None => None,
-    };
-    let identity_file = identity.as_ref().map(|key| key.path().to_path_buf());
+    let identity = start.identity(&state.state_dir)?;
     let sessions = super::State::new(state.state_dir.clone());
     let control_path = sessions.control_socket_path(start.session_id);
     let connection = HostConnection {
@@ -1517,7 +1550,6 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         target_port: start.target_port,
         target_user: start.target_user.clone(),
         known_hosts_path: known_hosts_path(&state.state_dir),
-        identity_file: identity_file.clone(),
         control_path: control_path.clone(),
         session_socket: sessions.session_socket_path(start.session_id),
     };
@@ -1531,7 +1563,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         max_log_bytes: super::configured_max_log_bytes(),
         logging_mode: super::configured_logging_mode(),
         allowed_targets: super::configured_allowed_targets(),
-        identity_file,
+        identity_file: identity.as_ref().map(|key| key.path().to_path_buf()),
         batch_mode: false,
         host_key_checked: true,
         control_path: Some(control_path),
@@ -1541,7 +1573,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     };
     let mut prepared = super::prepare_attach_session(&sessions, attach_request)?;
     prepared.start_in_keeper(&sessions)?;
-    let child = match spawn_prepared_attach_command(&*pair.slave, &prepared, true) {
+    let mut child = match spawn_prepared_attach_command(&*pair.slave, &prepared, true) {
         Ok(child) => child,
         Err(primary_error) => {
             eprintln!(
@@ -1555,11 +1587,19 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         }
     };
     let is_new = !prepared.should_replay;
-    prepared.record_process_id(
-        &sessions,
-        child.process_id().and_then(|id| i32::try_from(id).ok()),
-    )?;
-    let child_killer = child.clone_killer();
+    let process_id = child.process_id().and_then(|id| i32::try_from(id).ok());
+    // Nobody has waited for it yet, so its number is still its own.
+    let client = match process_id
+        .context("dtach has no process ID")
+        .and_then(|id| Process::open(id).context("a terminal needs pidfd, so Linux 5.3 or newer"))
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = child.kill();
+            return Err(error);
+        }
+    };
+    prepared.record_process_id(&sessions, process_id)?;
     drop(pair.slave);
 
     let pty = pacing::open_pty(&*pair.master).context("failed to open terminal pty")?;
@@ -1585,11 +1625,11 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     Ok(TerminalPty {
         is_new,
         master: pair.master,
-        child_killer,
+        client,
         input: pacing::PtyInput::new(pty),
         output_rx,
         child_exit_rx,
-        _identity: identity,
+        identity,
         connection,
     })
 }
@@ -1643,8 +1683,10 @@ fn spawn_prepared_attach_command(
 
 impl Drop for TerminalPty {
     fn drop(&mut self) {
-        // This only detaches: the session has a process of its own.
-        let _ = self.child_killer.kill();
+        // This only detaches: the session has a process of its own. It is a signal that `dtach`
+        // can't handle, because its handler sometimes waits for itself, for ever, when the
+        // session ends at the same moment.
+        let _ = self.client.signal(libc::SIGKILL);
     }
 }
 
@@ -2528,7 +2570,7 @@ fn page(title: &str, body: &str) -> String {
           <main>
             <section class="brand" aria-label="Portal">
               <pre class="logo">{}</pre>
-              <p class="brand-copy">A private command center for persistent sessions, synced SSH profiles, and encrypted key material.</p>
+              <p class="brand-copy">Your SSH terminals, hosts and keys, from your own server.</p>
             </section>
             {}
           </main>
@@ -2772,14 +2814,12 @@ mod tests {
             target_port: 2222,
             target_user: "john".into(),
             known_hosts_path: "/state/ssh/known_hosts".into(),
-            identity_file: None,
             control_path: "/run/ctl/id".into(),
             session_socket: "/run/sockets/id".into(),
         };
-        for command in [
-            target_upload_ssh_command(&target, "paste.png"),
-            target_os_detection_ssh_command(&target),
-        ] {
+        let mut again = target_sign_in_command(&target, Some(Path::new("/run/key")));
+        again.args(["--", &target.target_host, "true"]);
+        for command in [again, target_os_detection_ssh_command(&target)] {
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -2796,6 +2836,36 @@ mod tests {
             }
             assert_eq!(args[args.len() - 3..args.len() - 1], ["--", "0:0::1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn an_image_that_was_not_saved_says_why() {
+        let target = HostConnection {
+            target_host: "web-1".into(),
+            target_port: 22,
+            target_user: "john".into(),
+            known_hosts_path: "/known_hosts".into(),
+            control_path: "/ctl".into(),
+            session_socket: "/socket".into(),
+        };
+        // More than a pipe holds, so somebody has to read it.
+        let contents = vec![0; 1 << 20];
+        let save = |script: &str| {
+            let mut ssh = TokioCommand::new("sh");
+            ssh.args(["-c", script]);
+            save_on_target(ssh, &target, "paste.png", &contents)
+        };
+        let refused = save("echo 'Permission denied (publickey).' >&2; exit 255");
+        let refused = refused.await.unwrap();
+        assert_eq!(refused.status.code(), Some(255));
+        assert_eq!(
+            command_output_message(&refused.stderr),
+            "Permission denied (publickey)."
+        );
+        let error = save("exit 0").await.unwrap_err();
+        assert!(error.to_string().contains("failed to stream"), "{error:#}");
+        let saved = save("cat > /dev/null; echo /home/john/paste.png").await;
+        assert_eq!(saved.unwrap().stdout, b"/home/john/paste.png\n");
     }
 
     #[tokio::test]
@@ -2906,19 +2976,22 @@ mod tests {
             assert!(output.status.success(), "{shell}: {error}");
             let found = parse_target_os_output(&output.stdout).unwrap();
             assert_eq!(found.uname, "Linux", "{shell}");
+            let node = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+            assert_eq!(found.node.as_deref(), Some(node.trim()), "{shell}");
         }
     }
 
     #[test]
     fn target_os_detection_parses_linux_distribution_data() {
         let detection =
-            parse_target_os_output(b"Linux\n__PORTAL_OS_RELEASE__\nID=ubuntu\nID_LIKE=debian\n")
+            parse_target_os_output(b"Welcome back!\nLinux\nweb-1.example.net\n__PORTAL_OS_RELEASE__\nID=ubuntu\nID_LIKE=debian\n")
                 .unwrap();
 
         assert_eq!(
             detection,
             TargetOsDetection {
                 uname: "Linux".to_string(),
+                node: Some("web-1.example.net".to_string()),
                 os_release: Some("ID=ubuntu\nID_LIKE=debian".to_string()),
             }
         );
@@ -2926,42 +2999,24 @@ mod tests {
 
     #[test]
     fn target_os_detection_accepts_non_linux_without_os_release() {
-        let detection = parse_target_os_output(b"FreeBSD\n__PORTAL_OS_RELEASE__\n").unwrap();
-
-        assert_eq!(
-            detection,
-            TargetOsDetection {
-                uname: "FreeBSD".to_string(),
-                os_release: None,
-            }
-        );
+        // Neither does it need a name, and one that is none does not count.
+        for node in ["", "two words", "\x1b[31mred"] {
+            let output = format!("FreeBSD\n{node}\n__PORTAL_OS_RELEASE__\n");
+            assert_eq!(
+                parse_target_os_output(output.as_bytes()).unwrap(),
+                TargetOsDetection {
+                    uname: "FreeBSD".to_string(),
+                    node: None,
+                    os_release: None,
+                }
+            );
+        }
     }
 
     #[test]
     fn target_os_detection_rejects_malformed_output() {
-        assert!(parse_target_os_output(b"Linux\nID=ubuntu\n").is_err());
+        assert!(parse_target_os_output(b"Linux\nweb-1\nID=ubuntu\n").is_err());
         assert!(parse_target_os_output(b"__PORTAL_OS_RELEASE__\nID=ubuntu\n").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn target_upload_stream_error_prefers_ssh_stderr() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(255 << 8),
-            stdout: Vec::new(),
-            stderr: b"Permission denied (publickey,password).\n".to_vec(),
-        };
-        let error = target_upload_stream_error(
-            anyhow!("failed to stream upload payload to target"),
-            &output,
-        );
-
-        assert_eq!(
-            error.to_string(),
-            "target upload failed before reading payload: Permission denied (publickey,password)."
-        );
     }
 
     #[test]

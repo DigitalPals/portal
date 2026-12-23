@@ -118,15 +118,17 @@ export function deleteGroup(id: string): Promise<void> {
 // address, so every browser has it. A copy stays here: the next visit starts with the icons.
 // Entries by the ID of a host are from before the server kept them.
 
-export interface HostFacts { os?: string; connected?: string }
+export interface HostFacts { os?: string; name?: string; connected?: string }
 const FACTS = "portal.hosts";
 const [facts, setFacts] = createStore<Record<string, HostFacts>>(readStorage(localStorage, FACTS, {}));
 /** User names keep their case, host names have none. */
 const place = (host: { username: string; hostname: string; port: number }) => address({ ...host, hostname: host.hostname.toLowerCase() });
 export const hostOs = (host: Host | undefined): string | undefined => host && (facts[place(host)]?.os ?? facts[host.id]?.os);
 export const lastConnected = (host: Host): string | undefined => facts[place(host)]?.connected ?? facts[host.id]?.connected;
+/** What the machine at this address calls itself. */
+export const machineName = (target: Parameters<typeof place>[0]): string | undefined => facts[place(target)]?.name;
 /** Whether the server still has to find out what system this address runs. */
-export const unknownOs = (target: { username: string; hostname: string; port: number }): boolean => !facts[place(target)]?.os;
+export const unknownOs = (target: Parameters<typeof place>[0]): boolean => !facts[place(target)]?.os;
 
 export function startFacts(): () => void {
   let gone = false;
@@ -136,7 +138,7 @@ export function startFacts(): () => void {
     const byId = Object.fromEntries(Object.entries(facts).filter(([key]) => !key.includes("@")));
     const byPlace = Object.fromEntries(all.map((fact) => [
       place({ username: fact.target_user, hostname: fact.target_host, port: fact.target_port }),
-      { ...(fact.uname && { os: detectOs(fact.uname, fact.os_release) }), ...(fact.connected_at && { connected: fact.connected_at }) },
+      { ...(fact.uname && { os: detectOs(fact.uname, fact.os_release) }), ...(fact.node && { name: fact.node }), ...(fact.connected_at && { connected: fact.connected_at }) },
     ]));
     setFacts(reconcile({ ...byId, ...byPlace }));
     writeStorage(localStorage, FACTS, facts);

@@ -91,7 +91,8 @@ describe("Shift+Enter", () => {
 });
 
 describe("typing on a phone keyboard", () => {
-  const line = (text: string) => { const caret = text.indexOf("|"); return caret < 0 ? { text, caret: [...text].length } : { text: text.replace("|", ""), caret: [...text.slice(0, caret)].length }; };
+  const count = (text: string) => [...text.replace(/[\p{M}\u200d\ufe0f]/gu, "")].length;
+  const line = (text: string) => { const caret = text.indexOf("|"); return caret < 0 ? { text, caret: count(text) } : { text: text.replace("|", ""), caret: count(text.slice(0, caret)) }; };
   const steps = (count: number) => (count < 0 ? "<" : ">").repeat(Math.abs(count));
   const typed = (from: string, to: string) => { const { walk, removed, added, after } = change(line(from), line(to)); return steps(walk) + "⌫".repeat(removed) + added + steps(after); };
   it("sends each letter once, and only what a suggestion changes", () => {
@@ -105,6 +106,10 @@ describe("typing on a phone keyboard", () => {
     expect(typed("git push", "git pus")).toBe("⌫");
     expect(typed("git push", "git ")).toBe("⌫⌫⌫⌫");
     expect(typed("ok 👍🏽é", "ok ")).toBe("⌫⌫⌫");
+    // What has no width goes with the sign before it, as in a shell.
+    expect(typed("a ❤️", "a ")).toBe("⌫");
+    expect(typed("cafe\u0301", "caf")).toBe("⌫");
+    expect(typed("👩‍💻", "")).toBe("⌫⌫");
   });
   it("needs no arrow keys at the end of the line, also when the ends look alike", () => {
     expect(typed("cat", "coat")).toBe("⌫⌫oat");
@@ -211,7 +216,13 @@ it("knows from the last lines why a session ended, also on a narrow screen", asy
   expect(await after("Read from remote host 10.0.0.1: Connection reset by peer\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("lost");
   expect(await after("$ sudo reboot\r\nConnection to 10.0.0.1 closed by remote host.\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("closed");
   expect(await after("$ exit\r\nlogout\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("exit");
+  // It writes behind the prompt where the shell was waiting, and behind what somebody had typed there.
+  expect(await after("john@web-1:~$ Timeout, server 127.0.0.1 not responding.\r\n")).toBe("lost");
+  expect(await after("$ sudo rebTimeout, server 10.0.0.1 not responding.\r\n")).toBe("lost");
+  expect(await after("$ Connection to 10.0.0.1 closed by remote host.\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("closed");
+  expect(await after("$ client_loop: send disconnect: Broken pipe\r\n")).toBe("lost");
   // Not what a program printed before the shell ended.
+  expect(await after("$ ./watch\r\nTimeout, server 10.0.0.9 not responding.\r\n$ exit\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("exit");
   expect(await after("$ curl http://10.0.0.9\r\ncurl: (28) Connection timed out after 5000 milliseconds, server 10.0.0.9 not responding\r\n$ exit\r\nConnection to 10.0.0.1 closed.\r\n")).toBe("exit");
 });
 

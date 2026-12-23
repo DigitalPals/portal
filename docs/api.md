@@ -263,9 +263,9 @@ first client message, due within 25 seconds, is a JSON terminal start request wi
 stored log output the server writes before attaching to an existing live session; it
 defaults to `0` so web clients resume without replay. With `"attach_only": true` the server
 answers with an error when the session has ended. Without it the server starts a new session
-under the same id, which replaces the recorded output. A session keeps its target:
-another `target_host`, `target_port` or `target_user` than `GET /api/sessions` shows
-for it is an error, also after it has ended. `flow_control` is described
+under the same id, which replaces the recorded output. A session keeps its target. One that is
+running opens by its id alone: another `target_host`, `target_port` or `target_user` than
+`GET /api/sessions` shows for it changes nothing. Once it has ended, that is an error. `flow_control` is described
 below. The server replies with `{"type":"started"}` or `{"type":"error"}`.
 Before `started`, the server may send `{"type":"host_key_verification","host":"example.internal","port":22,"fingerprint":"SHA256:...","key_type":"ssh-ed25519","old_fingerprint":"SHA256:..."}` when the target SSH host key is unknown or changed. The client must answer with `{"type":"host_key_response","accepted":true}` to trust the shown key, or `accepted:false` to deny the connection.
 The server stores only the key it showed and replaces what it knew about that host and
@@ -281,7 +281,7 @@ instead of a question, and SSH itself deals with `@cert-authority`.
 `target_host` is a DNS name, an IPv4 address or an IPv6 address without brackets
 (`fe80::1%eth0` with a zone). `target_user` is any name that `ssh` accepts, such as
 `John Smith` or `DOMAIN\user`, up to 256 characters: no `-` at the start or after a
-space, no `\` at the end, no control characters and none of ``'`";&<>|(){}``.
+space, no `\` at the end, none of ``'`";&<>|(){}``, and no control characters or others that nobody can see.
 Anything else is refused. Some versions of `ssh`, such as Ubuntu's, also refuse `\` and `$` and say so in the terminal.
 
 Binary WebSocket messages carry terminal input and output. Resize control
@@ -338,8 +338,8 @@ event `key_install` with the address, the fingerprint and whether it worked.
 `{"type":"watching","visible":true}` says that the owner is looking at this terminal, and `false` that they are not any
 more. What happens in a terminal that somebody looks at needs no alert.
 
-With `"detect_os": true` in the start request the server asks the host which system it runs, once the owner has signed in
-to it. The answer is a [host fact](#host-facts).
+With `"detect_os": true` in the start request the server asks the host which system it runs and what it calls itself, once
+the owner has signed in to it. The answer is a [host fact](#host-facts).
 
 ## Files
 
@@ -375,7 +375,7 @@ for when the server does not know: many shells only say it in the title of the w
 `Content-Length`. The answer is `{"path": "...", "size": 1204}`. The server writes to a hidden file in the same folder,
 `.portal-upload-…`, and gives it its name when it is complete. When the upload stops, it removes that file. Something that has the
 name already is a `409` with the code `exists`. With `replace=true` a file makes room, and the new one gets its permissions and, where
-the host allows that, its owner. A link stays, and the file that it leads to is replaced. Only links that root or the owner of that file made are followed.
+the host allows that, its owner and group. A link is never replaced, and neither is what it leads to.
 
 `POST /api/sessions/{id}/files/folder {"path": "..."}` makes a folder and answers `{"path": "..."}`.
 
@@ -386,7 +386,9 @@ of the login that asked for it, from the server's own origin. A download that br
 which the server sends when it knows the size.
 
 At most five transfers of a session run at the same time, and the next ones wait. A transfer ends when the login ends, when the
-browser goes away, when the server stops, and when nothing has moved for a minute. Uploads, downloads and new folders
+browser goes away, when the server stops, and when nothing has moved for a minute. One that runs when the login
+[locks](#lock) goes on. When the session itself ends during an upload, nobody can reach the host any more, and
+`.portal-upload-…` stays there. Uploads, downloads and new folders
 are in the audit log with the path and the size.
 
 Errors are `{"error": "...", "code": "..."}`:
@@ -399,7 +401,7 @@ Errors are `{"error": "...", "code": "..."}`:
 | 403 | `denied` | The user of the terminal has no permission |
 | 409 | `exists` | The name is taken |
 | 409 | `not-a-file` | A folder or a device, where a file is needed |
-| 409 | `foreign-link` | The file to replace is a link that another user made |
+| 409 | `link` | The name to replace is a link |
 | 409 | `folder` | A relative path, and the server does not know where the shell is |
 | 400 | `path` | No path, or a name that is too long |
 | 411 | `length` | An upload without `Content-Length` |
@@ -412,8 +414,8 @@ Errors are `{"error": "...", "code": "..."}`:
 
 `GET /api/hosts/facts` returns what the server learned about addresses by connecting to them:
 `{"facts": [{"target_user": "john", "target_host": "web-1.example.net", "target_port": 22, "uname": "Linux",
-"os_release": "ID=debian", "connected_at": "..."}]}`. `connected_at` is the start of the last new session. Fields that the
-server does not know are missing. Facts belong to an address and not to a host in the synced list, so every browser has
+"node": "web-1", "os_release": "ID=debian", "connected_at": "..."}]}`. `node` is what the machine calls itself (`uname -n`), and
+`connected_at` is the start of the last new session. Fields that the server does not know are missing. Facts belong to an address and not to a host in the synced list, so every browser has
 them, and saving them never conflicts with an edit.
 
 ## Alerts
@@ -462,7 +464,8 @@ DELETE /api/web/session          -> 204, and the cookie is cleared
 DELETE /api/web/session?everywhere=true
                                  -> 204, and every browser is signed out; or 401, or 423
 POST   /api/web/session/confirm/start    {}  -> like /start
-POST   /api/web/session/confirm/finish   like /finish  -> like GET /api/web/session
+POST   /api/web/session/confirm/finish   like /finish, and with "only_open": true for the lock
+                                 -> like GET /api/web/session
 POST   /api/web/session/active   {"installed": false, "touch": false}  -> 204
 ```
 
@@ -487,7 +490,9 @@ POST   /api/web/session/active   {"installed": false, "touch": false}  -> 204
 ### Confirming
 
 `confirm` is a passkey ceremony by a browser that is signed in. It proves that the owner is there now. It makes no new
-login: only the login that started it can finish it, and only that one is confirmed, for five minutes. What needs it answers
+login: only the login that started it can finish it, and only that one is confirmed, for five minutes. When the login was
+[locked](#lock), or the page was and says so with `only_open`, it only opens it and confirms nothing. What needs a
+confirmation answers
 `403` with `"code": "confirm"` without it: adding a passkey, removing one, and a later lock or none. Signing in
 does not count as confirming. A passkey that is not accepted gives `400`; `401` means that the login itself has ended.
 
@@ -495,7 +500,8 @@ does not count as confirming. A passkey that is not accepted gives `400`; `401` 
 
 Each login can lock after a time without the owner. It then answers every request with `423` and `"code": "locked"`, except
 `GET /api/web/session` (with `"locked": true`), confirming and signing itself out. Its terminals and event streams
-disconnect: with the first request that finds it locked, or else within a minute. The sessions go on. Confirming opens it again.
+disconnect: with the first request that finds it locked, or else within a minute. The sessions go on, and so do uploads and
+downloads that are under way. Confirming opens it again.
 
 - The server decides. The client says with `active` that somebody touched, typed or clicked, at most once a minute. A page
   that only stays open says nothing. `active` can't open a locked login.

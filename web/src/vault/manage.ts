@@ -62,7 +62,8 @@ export async function reopenVaultKey(key: VaultKey, privateKey: string): Promise
 }
 
 /** Goes with every copy of a private key. */
-export const KEEP_SAFE = "Whoever has the file can sign in to your hosts, without your passkey, so keep it where only you can get at it.";
+export const KEEP_SAFE = "Whoever has the file can sign in to your hosts, without your passkey, so keep it in a safe place.";
+export const FIRST_600 = "On a computer, run chmod 600 on this file first, or ssh refuses it.";
 
 /** Let the browser save a private key as the file it came from, or would have come from. */
 export function saveKeyFile(name: string, privateKey: string): void {

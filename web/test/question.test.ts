@@ -44,11 +44,11 @@ describe("a question for a password", () => {
     "Password for john@EXAMPLE.COM: ", "Password for 'https://john@github.com': ", "Mot de passe de john@EXAMPLE.COM : ",
     // Dressed up as this machine
     "john@10.0.0.5@evil's password: ", "x john@10.0.0.5's password: ",
-  ])("%j is about something else than this machine", (line) => expect(ask(line)).toEqual({ kind: "password", elsewhere: true }));
+  ])("%j is about something else than this machine", (line) => expect(ask(line)).toMatchObject({ kind: "password", elsewhere: true }));
 
   it("knows this machine by the name that ssh uses", () => {
     expect(ask("john@[10.0.0.5]:2222's password: ", { ...machine, port: 2222 })).toEqual(here);
-    expect(ask("john@10.0.0.5's password: ", { ...machine, port: 2222 })).toEqual({ ...here, elsewhere: true });
+    expect(ask("john@10.0.0.5's password: ", { ...machine, port: 2222 })).toMatchObject({ ...here, elsewhere: true });
     expect(ask("john@Web-1.example.net's password: ", { ...machine, hostname: "web-1.EXAMPLE.net" })).toEqual(here);
     expect(ask("John Smith@nas's password: ", { username: "John Smith", hostname: "nas", port: 22 })).toEqual(here);
     expect(ask("john@fe80::1%eth0's password: ", { ...machine, hostname: "fe80::1%eth0" })).toEqual(here);
@@ -108,7 +108,8 @@ describe("a terminal that is watched", () => {
     vi.useFakeTimers();
     term = new Terminal({ cols: 45, rows: 6, scrollback: 20, allowProposedApi: true });
     seen = [];
-    watch = watchQuestions(term, machine, (question) => seen.push(question));
+    let gone = false;
+    watch = watchQuestions(term, machine, (question) => seen.push(question), { gone: () => gone, go: () => { gone = true; } });
   });
   afterEach(() => { watch.stop(); term.dispose(); vi.useRealTimers(); });
 
@@ -119,6 +120,26 @@ describe("a terminal that is watched", () => {
     await print("\r\nWelcome\r\njohn@web:~$ ");
     expect(seen).toEqual([here, undefined]);
     expect(watch.check(seen[0]!)).toBe(false);
+  });
+
+  it("does not trust any question once somebody went on to another machine", async () => {
+    await print("[sudo] password for john: ");
+    expect(last()).toEqual({ kind: "password", elsewhere: false });
+    await type("\r");
+    // git asks about a service, and the shell stays where it is.
+    await print("\r\nPassword for 'https://john@github.com': ");
+    expect(last()).toEqual({ kind: "password", elsewhere: true });
+    await type("\r");
+    await print("\r\n[sudo] password for john: ");
+    expect(last()).toEqual({ kind: "password", elsewhere: false });
+    await type("\r");
+    await print("\r\njohn@web:~$ ssh nas\r\njohn@nas's password: ");
+    expect(last()).toMatchObject({ kind: "password", elsewhere: true });
+    await type("\r");
+    // The same words as before, but who asks?
+    await print("\r\n[sudo] password for john: ");
+    expect(last()).toEqual({ kind: "password", elsewhere: true });
+    expect(watch.check(last()!)).toBe(true);
   });
 
   it("waits a moment, because a program can go on", async () => {

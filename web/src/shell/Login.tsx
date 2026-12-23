@@ -40,7 +40,7 @@ export function Login(props: { locked: boolean }): JSX.Element {
       <Show when={props.locked}><Button variant="ghost" onClick={() => void signOut()}>Sign out</Button></Show>
       <p class="gate-error" role="alert">{error()}</p>
       <small>
-        <Show when={props.locked} fallback={<>Lost your passkey? Make a new one on the server: <code>sudo python3 portal-installer.py passkey --reset</code></>}>
+        <Show when={props.locked} fallback={<>Lost your passkey? Make a new one on the server: <code>sudo python3 portal-installer.py passkey --reset</code> or, without Docker, <code>portal owner-setup --mode reset</code></>}>
           This browser locks when you have been away for a while. You can change that in Settings.
         </Show>
       </small>

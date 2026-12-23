@@ -16,6 +16,7 @@
 .term-head .truncate { flex: 1; }
 .term-head .icon-btn { width: 22px; height: 22px; opacity: 0; }
 .term:is(:hover, :focus-within) .term-head .icon-btn { opacity: 1; }
+@media (hover: none) { .term-head .icon-btn { opacity: 1; } }
 .term[data-in-use] .term-head { color: var(--text); box-shadow: inset 0 2px var(--accent); }
 .term-divider { position: absolute; z-index: 15; touch-action: none; }
 .term-divider[data-axis="x"] { width: 9px !important; margin-left: -6px; cursor: col-resize; }
@@ -58,6 +59,7 @@
 
 /* Find, links, uploads, paste */
 .term-find { position: absolute; top: 10px; right: 20px; z-index: 13; display: flex; align-items: center; gap: 2px; height: 38px; padding: 0 6px 0 4px; border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: rise 110ms var(--ease); }
+.term[data-shares] .term-find { top: 35px; right: 10px; } /* below the buttons of that terminal */
 .term-find input { width: 210px; height: 30px; padding: 0 8px; border: 0; border-radius: 7px; background: none; font-size: 13px; outline: 0; }
 .term-find:focus-within { box-shadow: var(--shadow), 0 0 0 1px var(--ring); }
 .term-find-count { min-width: 74px; padding-right: 6px; text-align: right; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -68,8 +70,8 @@
 .term-link { position: absolute; left: 0; bottom: 0; z-index: 11; display: flex; align-items: center; gap: 10px; max-width: min(720px, 100%); padding: 4px 10px; border-top-right-radius: var(--r); font-size: 12px; background: var(--surface); color: var(--text-2); box-shadow: 0 0 0 1px var(--line); pointer-events: none; }
 .term-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* What is on its way, over the screen. It has no height of its own, so it ends above whatever comes below it: the keys of a phone, the text box. */
-.term-corner { position: relative; z-index: 12; flex: none; top: -14px; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end; gap: 10px; height: 0; padding: 0 20px; }
-.term-corner > * { flex: none; }
+.term-corner { position: relative; z-index: 12; flex: none; height: 0; }
+.term-corner > div { position: absolute; right: 20px; bottom: 14px; display: grid; justify-items: end; gap: 10px; }
 .term-upload { display: grid; gap: 7px; width: 220px; padding: 10px 13px; border-radius: 10px; font-size: 12.5px; font-weight: 550; background: var(--surface); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: toast-in 200ms var(--ease); }
 .term-upload progress { appearance: none; width: 100%; height: 4px; border: 0; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, var(--text-3) 25%, transparent); }
 .term-upload progress::-webkit-progress-bar { background: none; }
@@ -79,12 +81,11 @@
 
 /* Keys a phone keyboard lacks */
 @media (pointer: coarse) { .term-ended kbd { display: none; } }
-.term-keys { display: grid; gap: 5px; padding: 5px 6px max(5px, env(safe-area-inset-bottom)); background: var(--frame); }
-.term-key-row { display: flex; gap: 5px; }
-.term-keys button { flex: 1 1 0; display: grid; place-items: center; min-width: 0; height: 38px; border-radius: 7px; font-size: 13.5px; font-weight: 550; color: var(--text); background: var(--surface); user-select: none; -webkit-user-select: none; touch-action: manipulation; }
-/* The first rows fit every phone. The rarest keys are in a last one that scrolls. */
-.term-key-row:nth-child(4) { overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
-.term-key-row:nth-child(4) button { flex: 0 0 calc((100vw - 12px) / 8.5 - 5px); min-width: 38px; touch-action: pan-x; } /* half a key shows that there are more */
+.term-keys { container-type: inline-size; display: grid; gap: 5px; padding: 5px 6px max(5px, env(safe-area-inset-bottom)); background: var(--frame); }
+.term-key-row { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+.term-keys button { flex: 1 0 31px; display: grid; place-items: center; min-width: 0; height: 38px; border-radius: 7px; font-size: 13.5px; font-weight: 550; color: var(--text); background: var(--surface); user-select: none; -webkit-user-select: none; touch-action: pan-x; }
+/* The first rows fit every phone, unless its text is very large. The rarest keys are in a last one that scrolls. */
+.term-key-row:nth-child(4) button { flex: 0 0 calc((100cqw - 12px) / 8.5 - 5px); min-width: 38px; max-width: 64px; } /* half a key shows that there are more */
 .term-keys button[data-long] { font-size: 12px; letter-spacing: -.02em; }
 .term-keys button:active { background: var(--hover); }
 .term-keys [data-state="once"] { color: var(--accent); background: var(--accent-wash); }
@@ -93,11 +94,15 @@
 /* The text box over the keys */
 .term-compose { display: grid; gap: 6px; padding: 8px; background: var(--panel); color: var(--text); border-top: 1px solid var(--line); animation: rise 110ms var(--ease); }
 .term-compose textarea { width: 100%; min-height: 64px; max-height: min(200px, 34dvh); padding: 9px 11px; border: 0; border-radius: var(--r); outline: 0; resize: none; field-sizing: content; font: 450 14px/1.45 var(--font); background: var(--surface); box-shadow: inset 0 0 0 1px var(--edge); }
+.term-compose .row { flex-wrap: wrap; justify-content: flex-end; }
 .term-compose textarea:focus { box-shadow: inset 0 0 0 1.5px var(--ring); }
 @media (pointer: coarse) { .term-compose textarea { font-size: 16px; } } /* stops iOS from zooming in on focus */
 
 @media (max-width: 720px) {
-  .term-corner { align-items: stretch; padding: 0 12px; }
+  /* No corner to spare here: it has a place of its own, as the text box has, and lies on nothing. */
+  .term-corner { height: auto; }
+  .term-corner > div { position: static; justify-items: stretch; gap: 0; }
+  .term .term-corner :is(.term-upload, .transfer) { width: auto; padding: 7px 12px 9px 14px; border-radius: 0; background: var(--panel); border-top: 1px solid var(--line); box-shadow: none; animation: none; }
   .term-upload { width: auto; }
   .term-find { left: 8px; right: 8px; top: 8px; }
   .term-find input { flex: 1; width: 0; font-size: 16px; }

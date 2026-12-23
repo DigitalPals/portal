@@ -161,12 +161,13 @@ async function tidyUp(waiting: Set<string>, all: boolean): Promise<void> {
 /** The start of what a program says. The rest is in its terminal. */
 const start = (text: string) => (text.length > 90 ? `${text.slice(0, 88).replace(/\s+\S*$/, "")}…` : text);
 
-/** A message in Portal, for who is here but looks at something else. Returns its text. */
-function tell(item: Session): string {
-  const activity = item.activity!, message = activity.message;
-  const text = `${sessionName(item)}: ${headline(activity)}${message ? `. ${start(message)}` : ""}`;
-  toast(text, { action: { label: "Go to it", run: () => go({ tab: item.session_id }) } });
-  return text;
+/** A message in Portal, for who is here but looks at something else. What it was about, and its text. */
+interface Told { what?: string; text?: string }
+function tell(item: Session): Told {
+  const activity = item.activity!, { message } = activity, what = headline(activity);
+  const text = `${sessionName(item)}: ${what}${message ? `. ${start(message)}` : ""}`;
+  toast(text, { action: { label: "Go to it", run: () => go({ tab: item.session_id }), leads: true } });
+  return { what, text };
 }
 
 let offered: string | undefined;
@@ -180,15 +181,15 @@ function offer(app: string): void {
     duration: 30_000,
     action: can === "yes"
       ? { label: "Turn on", run: () => { turnOn().then(() => toast("Alerts are on for this device.", { kind: "ok" }), (error: Error) => toast(error.message, { kind: "error" })); } }
-      : { label: "Show how", run: () => go({ page: "settings" }) },
+      : { label: "Show how", run: () => go({ page: "settings" }), leads: true },
   });
 }
 
 /** Runs while somebody is signed in. Returns a function that stops it. */
 export function startAlerts(): () => void {
   const listeners = new AbortController();
-  /** The messages about needs, by session. A need is told once. */
-  const told = new Map<string, string | undefined>();
+  /** The messages about needs, by session. A need is told once, and again when it becomes another one. */
+  const told = new Map<string, Told>();
   let first = true;
 
   const dispose = createRoot((dispose) => {
@@ -196,16 +197,21 @@ export function startAlerts(): () => void {
       if (!allSessions.ready) return;
       const list = needing(), front = currentTab(), waiting = new Set(list.map(({ session_id }) => session_id));
       navigator.setAppBadge?.(list.length).catch(() => {});
-      for (const [id, message] of told) {
+      for (const [id, { text }] of told) {
         if (waiting.has(id)) continue;
-        if (message) takeBack(message);
+        if (text) takeBack(text);
         told.delete(id);
       }
       for (const item of list) {
         const id = item.session_id;
         // Who opens Portal sees what waits in the lists. On the page with all sessions a card says it.
-        if (first || id === front || currentPage() === "sessions") { if (!told.has(id)) told.set(id, undefined); }
-        else if (!told.has(id) && looking()) told.set(id, tell(item));
+        if (first || id === front || currentPage() === "sessions") { if (!told.has(id)) told.set(id, {}); }
+        else if (!told.has(id)) { if (looking()) told.set(id, tell(item)); }
+        else {
+          // It failed after all, or it needs something else now.
+          const { what, text } = told.get(id)!;
+          if (text && what !== headline(item.activity!)) { takeBack(text); told.set(id, tell(item)); }
+        }
       }
       first = false;
       tidyUp(waiting, looking()).catch(() => {});
@@ -220,10 +226,9 @@ export function startAlerts(): () => void {
   });
 
   navigator.serviceWorker?.addEventListener("message", ({ data, ports }) => {
-    if (data?.type === "open") go({ tab: data.session });
     if (data?.type === "renewed") keepUp().catch(() => {});
     // An alert is not needed for who is here and has the message above. This page may not have heard of it.
-    ports[0]?.postMessage(data?.type === "open" || (looking() && needing().some(({ session_id }) => session_id === data?.session)));
+    if (data?.type === "alert") ports[0]?.postMessage(looking() && needing().some(({ session_id }) => session_id === data.session));
   }, { signal: listeners.signal });
   navigator.serviceWorker?.startMessages();
   keepUp().catch(() => {});

@@ -68,7 +68,7 @@ describe("a key that goes onto a host", () => {
     expect(keyUnderway(tab!.id)).toBeUndefined();
     expect(hosts()[0]).toMatchObject({ name: "host-1", tags: ["a", "b"], auth: { type: "public_key", vault_key_id: "k" } });
     const [{ text, options }] = state.toasts as [{ text: string; options: any }];
-    expect(text).toBe("john@portal is on host-1 now, and signs in there from now on.");
+    expect(text).toBe("The key john@portal is on host-1. You sign in with it from now on.");
     options.action.run();
     await settle();
     expect(tabs[1]).toMatchObject({ hostId: hosts()[0]!.id, keyId: "k" });
@@ -94,6 +94,17 @@ describe("a key that goes onto a host", () => {
     expect(asked).toHaveLength(1);
     expect(keyUnderway(here.id)).toBe("john@portal");
     expect(keyUnderway(elsewhere.id)).toBeUndefined();
+  });
+
+  it("changes the host that was chosen, also when the open terminal is of another one with the same address", async () => {
+    set("services", "hosts", "payload", "hosts", 1, { ...host(2, { auth: { type: "password" } }), hostname: hosts()[0]!.hostname });
+    updateTab(open().id, { status: "connected" });
+    const done = putOnHost(key, hosts()[1]!);
+    await settle();
+    asked[0]!.done();
+    await done;
+    expect(hosts().map((item) => item.auth.type)).toEqual(["password", "public_key"]);
+    expect(state.toasts[0]!.text).toBe("The key john@portal is on host-2. You sign in with it from now on.");
   });
 
   it("opens nothing when the passkey does not open the key", async () => {
@@ -147,7 +158,7 @@ describe("a key that goes onto a host", () => {
       await done;
       expect(hosts()[0]!.auth).toEqual({ type: "password" });
       const { text, options } = state.toasts.at(-1)!;
-      expect(text).toMatch(/is on .* now\. Save the host/);
+      expect(text).toMatch(/^The key john@portal is on .+\. Save the host/);
       options.action.run();
       expect(state.overlays.at(-1)).toEqual({ kind: "host", draft: { hostname: "h1.example.net", port: 22, username: "john", auth: { type: "public_key", vault_key_id: "k" } } });
     }
@@ -161,7 +172,7 @@ describe("a key that goes onto a host", () => {
     state.refuse = new Error("host-1 was deleted on another device.");
     asked[0]!.done();
     await done;
-    expect(state.toasts[0]).toMatchObject({ text: "john@portal is on host-1 now, but the host still signs in as before. host-1 was deleted on another device.", options: { kind: "error" } });
+    expect(state.toasts[0]).toMatchObject({ text: "The key john@portal is on host-1, but you still sign in as before. host-1 was deleted on another device.", options: { kind: "error" } });
   });
 
   it("puts its name behind the key, on one line and not cut in the middle of a letter", async () => {

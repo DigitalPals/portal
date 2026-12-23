@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeServer, FakeStream, host, json } from "./fake-server";
 import {
-  deleteGroup, deleteHost, duplicateHost, findHost, hostOs, lastConnected, newGroup, newHost, restoreHost, saveGroup, saveHost, startFacts, unknownOs, validateHost,
+  deleteGroup, deleteHost, duplicateHost, findHost, hostOs, lastConnected, machineName, newGroup, newHost, restoreHost, saveGroup, saveHost, startFacts, unknownOs, validateHost,
 } from "../src/data/hosts";
 import { announce } from "../src/data/live";
 import { deleteSnippet, newSnippet, restoreSnippet, saveSnippet } from "../src/data/snippets";
@@ -89,13 +89,14 @@ describe("hosts", () => {
   });
 
   it("gets the system and the last connection of an address from the server", async () => {
-    let facts: object[] = [{ target_user: "john", target_host: "h1.example.net", target_port: 22, uname: "Linux", os_release: "ID=debian", connected_at: "2026-12-21T10:00:00Z" }];
+    let facts: object[] = [{ target_user: "john", target_host: "h1.example.net", target_port: 22, uname: "Linux", node: "srv-17", os_release: "ID=debian", connected_at: "2026-12-21T10:00:00Z" }];
     server.other = (_, path) => (path === "/api/hosts/facts" ? json({ facts }) : undefined);
     const stopFacts = startFacts();
     expect(unknownOs(findHost(id(1))!)).toBe(true);
     announce("facts");
     await vi.waitFor(() => expect(hostOs(findHost(id(1)))).toBe("debian"));
     expect(lastConnected(findHost(id(1))!)).toBe("2026-12-21T10:00:00Z");
+    expect([machineName(findHost(id(1))!), machineName(host(2))]).toEqual(["srv-17", undefined]);
     // The same address in another spelling; another port is another machine.
     expect(hostOs(host(1, { hostname: "H1.Example.NET" }))).toBe("debian");
     expect(hostOs(host(1, { id: "other", port: 2222 }))).toBeUndefined();

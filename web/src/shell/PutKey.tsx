@@ -27,8 +27,8 @@ export function PutKey(props: { tab: Tab; onClose: () => void }): JSX.Element {
     void putFromTab(key, tab);
   };
   return (<>
-    <Dialog title={`Sign in to ${place} with a key`} onClose={props.onClose} onSubmit={put}
-      description={`Portal puts the public half of the key on ${place}, over the connection of this terminal. Next time the key signs in, without a password.`}
+    <Dialog title={`Put a key on ${place}`} onClose={props.onClose} onSubmit={put}
+      description={`Next time you sign in with this key, without a password. Only its public half goes to ${place}, over the connection of this terminal.`}
       footer={<>
         <Button onClick={props.onClose}>Cancel</Button>
         <Button type="submit" variant="primary" icon="key" autofocus>{keys().length ? "Put key on host" : "Make a new key"}</Button>

@@ -201,6 +201,51 @@ class UpdateTests(TerminalCase):
         self.assertEqual(self.serve.read_text(), opened)
         self.assertNotIn("operation", self.record())
 
+    def test_an_update_that_is_broken_off_once_https_is_closed_is_put_right_by_the_next_one(self):
+        self.ready(terminals=1)
+        opened = self.serve.read_text()
+        manager = self.manager("update", image=NEXT)
+        manager.stop = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            manager.execute()
+        self.assertEqual(json.loads(self.serve.read_text()), {})
+        self.assertEqual(self.record()["operation"]["kind"], "update")
+        self.assertEqual(self.ids(), self.before)
+        self.run_action("update", image=NEXT)
+        self.assertEqual(json.loads(self.serve.read_text()), json.loads(opened))
+        self.assertNotIn("operation", self.record())
+        self.assertEqual(self.record()["image_id"], NEW)
+
+    def test_https_opens_again_when_the_update_is_broken_off_while_it_closes(self):
+        self.ready(terminals=1)
+        opened = self.serve.read_text()
+        # In the last moment of it.
+        manager = self.manager("update", image=NEXT)
+        close = manager.close_https
+
+        def closed():
+            close()
+            raise KeyboardInterrupt
+        manager.close_https = closed
+        with self.assertRaises(KeyboardInterrupt):
+            manager.execute()
+        self.assertEqual(self.serve.read_text(), opened)
+        self.assertNotIn("operation", self.record())
+        for broken in (KeyboardInterrupt(), d.DeployError("command_timeout", "Command exceeded its deadline: docker")):
+            manager = self.manager("update", image=NEXT)
+            tailscale = manager.tailscale
+
+            def hangs(*args, **kwargs):
+                if args[:2] == ("serve", "status") and json.loads(self.serve.read_text()) == {}:
+                    raise broken
+                return tailscale(*args, **kwargs)
+            manager.tailscale = hangs
+            with self.subTest(type(broken).__name__), self.assertRaises(type(broken)):
+                manager.execute()
+            self.assertEqual(self.serve.read_text(), opened)
+            self.assertEqual(self.ids(), self.before)
+            self.assertNotIn("operation", self.record())
+
     def test_a_setup_that_is_not_finished_updates_too(self):
         self.install()
         self.before = self.ids()

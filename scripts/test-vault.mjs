@@ -37,14 +37,19 @@ const stop = async (child) => { if (child && child.exitCode === null) { const go
 const until = async (test, label, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) { const value = await test(); if (value) return value; } throw new Error(`timed out waiting for ${label}`); };
 
 /** What signs in "the old way" is a key that only this server's own agent has. */
-async function startSsh() {
-  for (const dir of [home, ssh, downloads, join(home, "bin")]) mkdirSync(dir, { recursive: true });
-  for (const name of ["host", "old"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", join(ssh, name)]);
-  writeFileSync(join(ssh, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(ssh, "host")}\nPidFile none\nAuthorizedKeysFile ${join(ssh, "old.pub")} "${authorized}"\n`
-    + `SetEnv "HOME=${home}"\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel INFO\n`);
+async function startAgent() {
+  rmSync(env.SSH_AUTH_SOCK, { force: true });
   agent = spawn(tool("ssh-agent"), ["-D", "-a", env.SSH_AUTH_SOCK], { stdio: "ignore" });
   await until(() => existsSync(env.SSH_AUTH_SOCK), "the agent");
   execFileSync("ssh-add", ["-q", join(ssh, "old")], { env, stdio: "ignore" });
+}
+
+async function startSsh() {
+  for (const dir of [home, ssh, downloads, join(home, "bin")]) mkdirSync(dir, { recursive: true });
+  for (const name of ["host", "old"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", join(ssh, name)]);
+  writeFileSync(join(ssh, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nListenAddress 127.0.0.2\nHostKey ${join(ssh, "host")}\nPidFile none\nAuthorizedKeysFile ${join(ssh, "old.pub")} "${authorized}"\n`
+    + `SetEnv "HOME=${home}"\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel INFO\n`);
+  await startAgent();
   const log = [];
   sshd = spawn(tool("sshd"), ["-D", "-e", "-f", join(ssh, "config")], { stdio: ["ignore", "ignore", "pipe"] });
   sshd.stderr.on("data", (data) => log.push(data.toString()));
@@ -145,7 +150,7 @@ try {
   await see("First connection to test server", 20000);
   check(!existsSync(join(home, ".ssh")), "nothing happens on the host before the owner has signed in");
   await click("Trust and connect");
-  await see("john@portal is on test server now", 20000);
+  await see("The key john@portal is on test server.", 20000);
   await shot("vault-2-key-on-host");
   check(readFileSync(authorized, "utf8") === `${made.public_key} john@portal\n`, "the host has the public key, with the name of the key");
   check((statSync(join(home, ".ssh")).mode & 0o777) === 0o700 && (statSync(authorized).mode & 0o777) === 0o600, "and nobody else can read or change it there");
@@ -154,7 +159,10 @@ try {
   check(true, "the host signs in with this key from now on");
   // The old way is gone, so only the key can open the next session.
   await stop(agent);
+  const old = readFileSync(join(ssh, "old.pub"));
   writeFileSync(join(ssh, "old.pub"), "");
+  // A tap that comes with the message itself was meant for something else.
+  await sleep(450);
   await click("Try it");
   await until(() => host.signIns() === 2, "the sign-in with the key", 20000);
   await connected();
@@ -164,11 +172,14 @@ try {
 
   // 4. The same from the terminal. The key is there already, so the file stays as it is.
   const before = readFileSync(authorized, "utf8");
+  // In the one that signed in without a key. The other one has no need for it.
+  await click("test server", ".tab:first-child");
+  await connected();
   await click("Session menu");
-  await click("Sign in with a key next time…");
-  await see("Sign in to test server with a key");
+  await click("Put a key on this host…");
+  await see("Put a key on test server");
   await enter();
-  await waitFor("[...document.querySelectorAll('.toast')].some((node) => node.innerText.includes('john@portal is on test server now'))", "the message that the key is there");
+  await waitFor("[...document.querySelectorAll('.toast')].some((node) => node.innerText.includes('The key john@portal is on test server.'))", "the message that the key is there");
   await sleep(1500);
   check(readFileSync(authorized, "utf8") === before && host.signIns() === 2, "a key that is there is not added twice, and nobody signs in for it");
 
@@ -220,21 +231,23 @@ try {
   await printed("granted-again");
   check(true, "a question that waits is still a question after a reload");
 
-  // 7. A question about another machine takes a choice. A code and a decision get no offer.
-  await run("ask-hop four");
-  await offered("Choose a password to type on test server");
-  // Held down for a while, the key opens the list. It must not choose from it too.
-  const hold = (autoRepeat) => page("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: CTRL_SHIFT, text: "\r", autoRepeat });
-  await hold(false);
-  const list = () => evaluate("document.activeElement?.role === 'menuitem' && document.activeElement.innerText.trim() === 'sudo here'");
-  for (let turn = 0; turn < 40 && !(await list()); turn++) await hold(true);
-  for (let turn = 0; turn < 10; turn++) await hold(true);
-  await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: CTRL_SHIFT });
-  await sleep(600);
-  check(await list() && !(await output()).includes("-four"), "a key that is held down opens the list and chooses nothing");
-  await shot("vault-5-choice");
+  // Another browser did not see where this session went. There one tap is enough only once the machine says its name.
+  await evaluate("sessionStorage.removeItem('portal.machines')");
+  await page("Page.reload");
+  await connected();
+  await run("ask-sudo far");
+  await offered("Choose a password to type Another machine than test server may be asking");
+  await type("wrong");
   await enter();
-  await printed("granted-four");
+  await printed("denied-far");
+  await run(`printf '\\033]2;me@%s: ~\\007' "$(uname -n)"; ask-sudo near`);
+  await offered("Type sudo here on test server");
+  await sleep(500);
+  await click("Type sudo here", ".fill-offer button");
+  await printed("granted-near");
+  check(true, "in a session that was running already, one tap is enough only when its machine says its name");
+
+  // 7. A code and a decision get no offer.
   for (const [command, answer] of [["ask-code five", "123456"], ["ask-sure six", "yes"]]) {
     await run(command);
     await sleep(700);
@@ -282,7 +295,29 @@ try {
   await printed("still-42");
   check(passkeys.used === 2, "a password that comes too late is not typed into the shell");
 
-  // 9. The sign-in of ssh itself, on a host that names its password. This server can't check one, so it says no and asks again.
+  // 9. A question about another machine takes a choice.
+  await run("ask-hop four");
+  await offered("Choose a password to type Another machine than test server may be asking");
+  // Held down for a while, the key opens the list. It must not choose from it too.
+  const hold = (autoRepeat) => page("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: CTRL_SHIFT, text: "\r", autoRepeat });
+  await hold(false);
+  const list = () => evaluate("document.activeElement?.role === 'menuitem' && document.activeElement.innerText.trim() === 'sudo here'");
+  for (let turn = 0; turn < 40 && !(await list()); turn++) await hold(true);
+  for (let turn = 0; turn < 10; turn++) await hold(true);
+  await page("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: CTRL_SHIFT });
+  await sleep(600);
+  check(await list() && !(await output()).includes("-four"), "a key that is held down opens the list and chooses nothing");
+  await shot("vault-5-choice");
+  await enter();
+  await printed("granted-four");
+  // From now on every question here can come from that machine, whatever its words are.
+  await run("ask-sudo there");
+  await offered("Choose a password to type Another machine");
+  await page("Page.reload");
+  await offered("Choose a password to type Another machine");
+  check(true, "after that nothing in this terminal is one tap away, also not after a reload");
+
+  // 10. The sign-in of ssh itself, on a host that names its password. This server can't check one, so it says no and asks again.
   await click("Hosts");
   await click("New host");
   await field("Address", `ssh nobody@127.0.0.1 -p ${sshPort}`);
@@ -300,7 +335,7 @@ try {
   await offered("Type sudo here on by password");
   check((await profile()).hosts.payload.hosts.find((item) => item.name === "by password").auth.vault_password_id === entry.id, "a host can name its password, and the sign-in of ssh is offered that one, each time it asks");
 
-  // 10. A host that refuses says why in plain words, and keeps its setting.
+  // 11. A host that refuses says why in plain words, and keeps its setting.
   chmodSync(authorized, 0o400);
   await click("Vault");
   await click("Add key");
@@ -315,11 +350,53 @@ try {
   await shot("vault-8-refused");
   check(readFileSync(authorized, "utf8") === before && (await profile()).hosts.payload.hosts[0].auth.vault_key_id === made.id, "a key that could not be added changes nothing");
 
-  // 11. What Portal wrote down. The answers were typed into terminals that record everything they show.
+  // 12. The same key for a host that is not in the list yet. Its form comes in between, and then everything goes on.
+  chmodSync(authorized, 0o600);
+  writeFileSync(join(ssh, "old.pub"), old);
+  await startAgent();
+  await click("Vault");
+  await click("More for second");
+  await click("Put on a host…");
+  await click("New host", "[role=option]");
+  await field("Address", `ssh ${user}@127.0.0.2 -p ${sshPort}`);
+  await field("Name", "brand new");
+  await shot("vault-9-new-host");
+  await click("Save and go on");
+  await see("First connection to brand new", 20000);
+  await click("Trust and connect");
+  await see("The key second is on brand new.", 20000);
+  const { hosts: known } = (await profile()).hosts.payload, { keys: all } = (await profile()).vault.payload;
+  const second = all.find((item) => item.name === "second"), brandNew = known.find((item) => item.name === "brand new");
+  check(readFileSync(authorized, "utf8") === `${before}${second.public_key} second\n` && brandNew.hostname === "127.0.0.2" && brandNew.auth.vault_key_id === second.id, "a key goes onto a host that is added on the way");
+
+  // 13. And the other way around: a key that is made in the form of a host.
+  await click("Hosts");
+  await click("New host");
+  await field("Address", "third.example");
+  await choose("Key", "Add a key…");
+  await click("Make a new key");
+  await field("Name", "third");
+  await click("Make key", "dialog button");
+  await see("third is in your vault");
+  await click("Continue", "dialog button");
+  await waitFor("document.querySelectorAll('dialog[open]').length === 1 && [...document.querySelectorAll('dialog select')].some((node) => node.selectedOptions[0]?.text === 'third')", "the form with the new key");
+  await shot("vault-10-key-in-form");
+  // However the last dialog closes, this is the key that was asked for.
+  await choose("Key", "Add a key…");
+  await click("Make a new key");
+  await field("Name", "fourth");
+  await click("Make key", "dialog button");
+  await see("fourth is in your vault");
+  await press("Escape", 27);
+  await waitFor("document.querySelectorAll('dialog[open]').length === 1 && [...document.querySelectorAll('dialog select')].some((node) => node.selectedOptions[0]?.text === 'fourth')", "the form with the last key");
+  await click("Cancel", "dialog button");
+  check(true, "the form of a host makes a key and goes on with it");
+
+  // 14. What Portal wrote down. The answers were typed into terminals that record everything they show.
   const files = written(), secrets = [PASSWORD, "Tr0ub4dor", readFileSync(copy, "utf8").split("\n")[3]];
   check(files.length > 3 && files.some((file) => file.includes("granted-two")) && !files.some((file) => secrets.some((secret) => file.includes(secret))), "neither the password nor the private key is in any file of the server");
   const events = JSON.parse(execFileSync("sh", ["-c", `python3 -I -c 'import json, sqlite3, sys; print(json.dumps([json.loads(row[0]) for row in sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True).execute("SELECT detail FROM audit_events WHERE event = ?", ("key_install",))]))' "$1"`, "sh", join(state, "data/portal.db")]).toString());
-  check(events.length === 3 && events[0].installed && events[0].fingerprint === made.fingerprint && !events[2].installed, "the audit log has every key that went to a host");
+  check(js(events.map((event) => event.installed)) === js([true, true, false, true]) && events[0].fingerprint === made.fingerprint && events[3].target_host === "127.0.0.2", "the audit log has every key that went to a host");
   const unexpected = problems.filter((text) => !/status of 401/.test(text));
   check(unexpected.length === 0, `no errors in the console${unexpected.length ? ": " + unexpected.join("\n") : ""}`);
   console.log("PASS: keys and passwords work from the vault to the host in Chromium");

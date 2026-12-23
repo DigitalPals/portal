@@ -40,7 +40,8 @@ export function FilesDialog(props: { tab: Tab; files?: File[]; path?: string; on
   const [fetching, setFetching] = createSignal<FileItem[]>([]);
   const [waiting, setWaiting] = createSignal<File[]>(props.files ?? []);
   /** Those of them that the folder has already. The owner has to say what happens then. */
-  const [taken, setTaken] = createSignal<string[]>();
+  /** Names of waiting files that are in this folder already. `link`: one of them is a link, which nothing replaces. */
+  const [taken, setTaken] = createSignal<{ names: string[]; link: boolean }>();
   const [dropping, setDropping] = createSignal(false);
   const menu = createMenu();
   let filter!: HTMLInputElement, rows!: HTMLDivElement, trail: HTMLElement | undefined, picker!: HTMLInputElement;
@@ -164,7 +165,7 @@ export function FilesDialog(props: { tab: Tab; files?: File[]; path?: string; on
   const actions = (item: FileItem): MenuItem[] => [
     isFolder(item) ? { label: "Open", icon: "folder", onSelect: () => choose(item) } : { label: "Download", icon: "download", disabled: !isFile(item), onSelect: () => choose(item) },
     { label: "Copy path", icon: "copy", onSelect: () => void copy(pathOf(item)) },
-    { label: "Type its path", icon: "terminal", disabled: tab.status !== "connected", onSelect: () => { const path = pathOf(item); close(); typePaths(tab, [path]); } },
+    { label: "Insert its path", icon: "terminal", disabled: tab.status !== "connected", onSelect: () => { const path = pathOf(item); close(); typePaths(tab, [path]); } },
   ];
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -207,7 +208,7 @@ export function FilesDialog(props: { tab: Tab; files?: File[]; path?: string; on
     // A folder can't make room for a file, so next to that the file gets a number without a question.
     const isTaken = (file: File) => { const item = there.get(hostName(file.name)); return item !== undefined && isFile(item); };
     const double = waiting().filter(isTaken);
-    if (double.length && !answer) return void setTaken(double.map((file) => visible(file.name)));
+    if (double.length && !answer) return void setTaken({ names: double.map((file) => visible(file.name)), link: double.some((file) => there.get(hostName(file.name))!.kind === "link") });
     startUpload(tab, at.path, waiting().filter((file) => answer !== "skip" || !isTaken(file)).map((file) => ({ file, replace: answer === "replace" && isTaken(file) })));
     const fromTerminal = props.files?.includes(waiting()[0]!);
     batch(() => { setWaiting([]); setTaken(undefined); });
@@ -319,10 +320,10 @@ export function FilesDialog(props: { tab: Tab; files?: File[]; path?: string; on
               <Button variant="primary" icon="upload" autofocus={!touch} busy={arriving()} disabled={failed()} onClick={() => begin()}>Upload here</Button>
             </>}>
               {(double) => <>
-                <p role="alert"><strong>{names(double())}</strong><span>{double().length > 1 ? "are" : "is"} in this folder already.</span></p>
+                <p role="alert"><strong>{names(double().names)}</strong><span>{double().names.length > 1 ? "are" : "is"} in this folder already{double().link ? ", and a link can't be replaced" : ""}.</span></p>
                 <Button variant="ghost" onClick={() => begin("skip")}>Skip</Button>
                 <Button ref={(node) => queueMicrotask(() => node.focus())} onClick={() => begin("number")}>Keep both</Button>
-                <Button variant="danger" onClick={() => begin("replace")}>Replace</Button>
+                <Show when={!double().link}><Button variant="danger" onClick={() => begin("replace")}>Replace</Button></Show>
               </>}
             </Show>
           </section>

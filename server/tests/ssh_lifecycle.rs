@@ -773,6 +773,30 @@ fn a_key_goes_onto_a_host_over_the_open_connection_and_signs_in_there() {
     assert_eq!(fixture.sign_ins(), before, "it signed in again");
     terminal.assert_answers_ping();
 
+    // A session that runs opens by its ID, whatever address a client gives. The audit log
+    // names the host that got the key.
+    let mut start = fixture.start_request();
+    start["session_id"] = server.sessions()[0]["session_id"].clone();
+    let real = (start["target_port"].clone(), start["target_user"].clone());
+    start["target_host"] = "other.example".into();
+    start["target_port"] = 2222.into();
+    start["target_user"] = "nobody".into();
+    let mut other = server.connect();
+    other.send_json(&start);
+    assert_eq!(other.read_json()["type"], "started");
+    assert_eq!(install(&mut other, public_key.trim()), "");
+    let db = rusqlite::Connection::open(server.root.path.join("data/portal.db")).unwrap();
+    let last =
+        "SELECT detail FROM audit_events WHERE event = 'key_install' ORDER BY id DESC LIMIT 1";
+    let logged: String = db.query_row(last, [], |row| row.get(0)).unwrap();
+    let logged: serde_json::Value = serde_json::from_str(&logged).unwrap();
+    assert_eq!(logged["target_host"], "127.0.0.1");
+    assert_eq!(
+        (&logged["target_port"], &logged["target_user"]),
+        (&real.0, &real.1)
+    );
+    drop(other);
+
     // Only the new key is left, and it opens a session.
     fs::remove_file(fixture.root.path.join("authorized_keys")).unwrap();
     let mut start = fixture.start_request();
@@ -794,7 +818,32 @@ fn a_key_goes_onto_a_host_over_the_open_connection_and_signs_in_there() {
     let error = install(&mut alone, public_key.trim());
     assert!(error.contains("does not take another command"), "{error}");
     assert_eq!(fixture.sign_ins(), before, "it knocked on the door");
+    // An image that somebody pastes signs in for itself, with the key that the browser sent. Its
+    // file is there while that lasts and no longer.
+    let keys = server.root.path.join("run/web-identities");
+    let no_keys = || fs::read_dir(&keys).unwrap().next().is_none();
+    wait_until("the key goes once the host has accepted it", no_keys);
+    alone.send_json(&serde_json::json!({
+        "type": "upload_file",
+        "request_id": uuid::Uuid::new_v4(),
+        "filename": "pasted.png",
+        "contents_base64": "cG5n",
+    }));
+    let reply = alone.read_json();
+    let path = Path::new(reply["path"].as_str().unwrap_or_else(|| panic!("{reply}")));
+    assert!(path.starts_with(&home), "{reply}");
+    assert_eq!(fs::read(path).unwrap(), b"png");
+    assert_eq!(fixture.sign_ins(), before + 1);
+    assert!(no_keys(), "a key is left");
     alone.assert_answers_ping();
+}
+
+fn wait_until(what: &str, mut happens: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !happens() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The server with two browsers that are signed in.

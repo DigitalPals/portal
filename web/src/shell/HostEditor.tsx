@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show, untrack, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack, useContext, type JSX } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { AuthMethod, Host } from "../api/types";
 import { connect, defaultKeyId, splitAddress } from "../data/connect";
@@ -6,19 +6,19 @@ import { findHost, newGroup, newHost, saveGroup, saveHost, validateHost, type Ho
 import { plain, same } from "../data/patch";
 import { sync } from "../data/sync";
 import { sections } from "../lib/hostlist";
-import { go } from "../lib/router";
 import { byName } from "../lib/text";
 import { errorText, isMac } from "../lib/util";
 import { Button, Dialog, Field, Icon, TagInput, toast } from "../ui";
+import { Resting } from "../ui/resting";
 import { removeHost } from "./remove";
 import { vaultKey, vaultKeys } from "../vault/entries";
 import { vaultPassword, vaultPasswords } from "../vault/passwords";
 import { openOverlay } from "./overlays";
-import { VaultPasswordEditor } from "./vaultDialogs";
+import { VaultKeyEditor, VaultPasswordEditor } from "./vaultDialogs";
 import "../styles/overlays.css";
 
 type SignIn = AuthMethod["type"];
-const NEW_GROUP = "new", NEW_PASSWORD = "new";
+const NEW_GROUP = "new", NEW_PASSWORD = "new", NEW_KEY = "new";
 
 const keys = vaultKeys;
 /** The key for hosts without one of their own. */
@@ -32,7 +32,8 @@ const firstAuth = (): AuthMethod => {
  * Create or change a host. `focus: "username"` is for a host that cannot connect
  * because it has no username yet.
  */
-export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: "username"; left?: string; onClose: () => void }): JSX.Element {
+export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: "username"; left?: string; then?: (host: Host) => void; onClose: () => void }): JSX.Element {
+  const { then } = props;
   const saved = untrack(() => findHost(props.host?.id));
   const base = saved && plain(saved);
   const start: Host = untrack(() => ({ ...(base ?? newHost({ auth: firstAuth() })), ...plain(props.draft ?? (base ? {} : props.host) ?? {}) }));
@@ -61,8 +62,12 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   const choosePassword = (id: string) => { if (draft.auth.type === "password") setAuth({ ...draft.auth, vault_password_id: id || undefined }); };
   const passwordHint = () => (!chosenPassword() ? "You type it in the terminal. Portal does not store it."
     : vaultPassword(chosenPassword()) ? "One tap types it when the terminal asks." : "It is no longer in the vault, so you type it in the terminal.");
-  /** The question for a new password, over this form. */
-  const [adding, setAdding] = createSignal(false);
+  const chooseKey = (id: string) => { setErrors("key", undefined); if (draft.auth.type === "public_key") setAuth({ ...draft.auth, vault_key_id: id }); };
+  /** The question for a new key or password, over this form. */
+  const [adding, setAdding] = createSignal<"key" | "password">();
+  // This form waits behind the lock, but a key or a password that is being typed does not.
+  const resting = useContext(Resting);
+  createEffect(() => { if (resting()) setAdding(undefined); });
   const signInHint = (): string => {
     switch (signIn()) {
       // These have a field of their own.
@@ -123,8 +128,9 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
     done = true;
     props.onClose();
     // The change is on screen already. When the server refuses it, offer the text back.
-    Promise.all(work).catch((error) => toast(errorText(error), { kind: "error", action: { label: "Edit again", run: () => openOverlay({ kind: "host", host: base, draft: next }) } }));
-    if (andConnect) connect(next);
+    Promise.all(work).catch((error) => toast(errorText(error), { kind: "error", action: { label: "Edit again", run: () => openOverlay({ kind: "host", host: base, draft: next }), leads: true } }));
+    if (then) then(next);
+    else if (andConnect) connect(next);
   };
   const close = () => {
     if (done) return;
@@ -132,7 +138,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
     const changed = !same(next, { ...start, name: start.name || next.hostname });
     done = true;
     props.onClose();
-    if (changed) toast("Your changes are not saved.", { action: { label: "Continue editing", run: () => openOverlay({ kind: "host", host: base, draft: next }) } });
+    if (changed) toast("Your changes are not saved.", { action: { label: "Continue editing", run: () => openOverlay({ kind: "host", host: base, draft: next, then }), leads: true } });
   };
 
   const connectFirst = props.focus === "username";
@@ -140,18 +146,19 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   const atUsername = connectFirst || (!base && Boolean(start.hostname) && !start.username);
   // The main button is the last one.
   const buttons = () => {
+    if (then) return <Button type="submit" variant="primary">Save and go on</Button>;
     const connects = <Button type={connectFirst ? "submit" : "button"} variant={connectFirst ? "primary" : undefined} onClick={() => { if (!connectFirst) save(true); }}>Save and connect</Button>;
     const saves = <Button type={connectFirst ? "button" : "submit"} variant={connectFirst ? undefined : "primary"} onClick={() => { if (connectFirst) save(); }}>Save host</Button>;
     return base && !connectFirst ? saves : connectFirst ? [saves, connects] : [connects, saves];
   };
 
   return (<>
-    <Dialog title={base ? `Edit ${base.name}` : "New host"} width={540} onClose={close} onSubmit={() => save(connectFirst)} footer={<>
+    <Dialog title={base ? `Edit ${base.name}` : "New host"} width={540} onClose={close} onSubmit={() => save(connectFirst || then !== undefined)} footer={<>
       <Show when={base}><Button variant="ghost" class="start delete" icon="trash" onClick={() => { done = true; props.onClose(); removeHost(base!); }}>Delete</Button></Show>
       <Button onClick={close}>Cancel</Button>
       {buttons()}
     </>}>
-      <div class="fields" ref={form} onKeyDown={(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); save(connectFirst); } }}>
+      <div class="fields" ref={form} onKeyDown={(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); save(connectFirst || then !== undefined); } }}>
         <div class="two-thirds">
           <Field label="Address" error={errors.hostname} hint={left() && <>Left out: <span class="mono">{left()}</span></>}>
             {(id) => <input id={id} class="input code" type="text" inputmode="url" autofocus={!atUsername} autocomplete="off" autocapitalize="off" spellcheck={false} placeholder="server.example.com" value={draft.hostname}
@@ -192,7 +199,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
                 <select id={id} class="select" value={chosenPassword() ?? ""} onChange={({ currentTarget: select }) => {
                   if (select.value !== NEW_PASSWORD) return choosePassword(select.value);
                   select.value = chosenPassword() ?? "";
-                  setAdding(true);
+                  setAdding("password");
                 }}>
                   <option value="">I type it myself</option>
                   <Show when={chosenPassword() && !vaultPassword(chosenPassword())}><option value={chosenPassword()}>A password that was deleted</option></Show>
@@ -205,13 +212,18 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
           <Show when={signInHint()}><p class="field-hint sign-in-hint">{signInHint()}</p></Show>
           <Show when={signIn() === "public_key"}>
             <Show when={keys().length} fallback={
-              <p class="field-hint sign-in-hint">Your vault has no keys yet. <button type="button" class="link" onClick={() => { close(); go({ page: "vault" }); }}>Open the vault</button></p>
+              <p class="field-hint sign-in-hint">Your vault has no keys yet. <button type="button" class="link" onClick={() => setAdding("key")}>Add a key</button></p>
             }>
               <Field label="Key" error={errors.key}>
                 {(id) => (
-                  <select id={id} class="select" value={chosenKey() ?? ""} onChange={(event) => { setErrors("key", undefined); setDraft("auth", (auth) => ({ ...auth, vault_key_id: event.currentTarget.value }) as AuthMethod); }}>
+                  <select id={id} class="select" value={chosenKey() ?? ""} onChange={({ currentTarget: select }) => {
+                    if (select.value !== NEW_KEY) return chooseKey(select.value);
+                    select.value = chosenKey() ?? "";
+                    setAdding("key");
+                  }}>
                     <Show when={!keys().some((key) => key.id === chosenKey())}><option value={chosenKey() ?? ""}>{chosenKey() ? "A key that was deleted" : "Choose a key"}</option></Show>
                     <For each={keys()}>{(key) => <option value={key.id}>{key.name}</option>}</For>
+                    <option value={NEW_KEY}>Add a key…</option>
                   </select>
                 )}
               </Field>
@@ -245,6 +257,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
         </Field>
       </div>
     </Dialog>
-    <Show when={adding()}><VaultPasswordEditor done={choosePassword} onClose={() => setAdding(false)} /></Show>
+    <Show when={adding() === "password"}><VaultPasswordEditor done={choosePassword} onClose={() => setAdding(undefined)} /></Show>
+    <Show when={adding() === "key"}><VaultKeyEditor done={chooseKey} onClose={() => setAdding(undefined)} /></Show>
   </>);
 }

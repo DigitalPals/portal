@@ -198,18 +198,16 @@ fn an_upload_arrives_whole_and_only_replaces_when_asked() {
     // Except for the bit that lends the rights of the owner to everybody.
     assert_eq!(mode(&path), 0o751);
 
-    // A link stays a link, and leads to the new contents.
+    // A link stays, and so does what it leads to.
     symlink("../files/big file", files.join("link")).unwrap();
     symlink("nowhere", files.join("broken")).unwrap();
     for link in ["link", "broken"] {
         let link = files.join(link);
         assert_eq!(host.upload(&link, false, b"").problem(), (409, "exists"));
-        assert_eq!(host.upload(&link, true, b"through").status, 200);
-        assert_eq!(fs::read(&link).unwrap(), b"through");
+        assert_eq!(host.upload(&link, true, b"x").problem(), (409, "link"));
+        assert!(link.is_symlink());
     }
-    assert!(files.join("link").is_symlink());
-    assert_eq!(fs::read(&path).unwrap(), b"through");
-    assert_eq!(mode(&path), 0o751);
+    assert_eq!(fs::read(&path).unwrap(), b"other");
     assert!(!files.join("nowhere").exists());
 
     // Places where nothing can go.
@@ -300,6 +298,26 @@ fn an_upload_that_stops_leaves_nothing_behind() {
     nothing_left();
     drop(stream);
     assert_eq!(host.look(files.to_str().unwrap()).status, 200);
+
+    // A browser that only locks lets it go on: nobody touches a phone during a long upload.
+    // It can't begin another one.
+    let slow = files.join("slow");
+    let url = files_url(
+        &host.session,
+        &format!("?path={}", encode(slow.to_str().unwrap())),
+    );
+    let data = noise(3_000_000);
+    let head = format!("Content-Length: {}\r\n", data.len());
+    let mut stream = host.connect("PUT", &url, Some(BROWSER), &head);
+    stream.write_all(&data[..2_000_000]).unwrap();
+    wait_until("the unfinished file", || !leftovers(&files).is_empty());
+    host.set_lock(BROWSER, Some(15));
+    assert_eq!(host.look(files.to_str().unwrap()).status, 423);
+    std::thread::sleep(Duration::from_millis(300));
+    stream.write_all(&data[2_000_000..]).unwrap();
+    assert_eq!(Reply::read(stream).status, 200);
+    assert!(fs::read(&slow).unwrap() == data);
+    host.set_lock(BROWSER, None);
 
     // Portal stops, and has a moment to clean up.
     let stream = half(BROWSER);
@@ -421,6 +439,12 @@ fn a_download_link_is_worth_nothing_to_anybody_else() {
     // The owner's own click. It has no key, because a link can't send one.
     assert_eq!(from("same-origin", BROWSER.0), 200);
 
+    // Behind the lock it is worth nothing either.
+    let locked = ticket();
+    host.set_lock(BROWSER, Some(15));
+    assert_eq!(host.fetch(&locked, BROWSER).status, 401);
+    host.set_lock(BROWSER, None);
+
     // When the login ends, so do the links that it made.
     let late = ticket();
     host.request("DELETE", "/api/web/session", Some(BROWSER), b"");
@@ -454,12 +478,17 @@ fn downloads_that_nobody_reads_take_no_more_than_their_places() {
     ));
     assert_eq!(host.look(files.to_str().unwrap()).status, 200);
     wait_until("just the five", || host.side_commands() == 5);
+    // It keeps waiting when the browser locks meanwhile.
+    host.set_lock(BROWSER, Some(15));
+    assert_eq!(host.look(files.to_str().unwrap()).status, 423);
+    std::thread::sleep(Duration::from_millis(1200));
     // Whoever stops reading makes room at once.
     open.truncate(2);
     waiting
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     assert_eq!(Reply::read(waiting).body.len(), 30_000_000);
+    host.set_lock(BROWSER, None);
     // When the session ends, less arrives than the browser was told, so it can tell.
     let end = format!("/api/sessions/{}", host.session);
     assert_eq!(host.request("DELETE", &end, Some(BROWSER), b"").status, 200);
@@ -763,6 +792,15 @@ impl Host {
         self.request("GET", &url, Some(BROWSER), b"")
     }
 
+    /// Nobody has touched this browser for a while, or the passkey opened it again.
+    fn set_lock(&self, browser: (&str, &str), after_minutes: Option<i64>) {
+        let db = rusqlite::Connection::open(self.root.join("data/portal.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let lock = "UPDATE web_sessions SET lock_after_minutes = ?1, active_at = NULL WHERE token_hash = ?2";
+        let changed = db.execute(lock, rusqlite::params![after_minutes, hash(browser.0)]);
+        assert_eq!(changed.unwrap(), 1);
+    }
+
     fn upload(&self, path: &Path, replace: bool, data: &[u8]) -> Reply {
         let path = encode(path.to_str().unwrap());
         let url = files_url(&self.session, &format!("?path={path}&replace={replace}"));
@@ -811,10 +849,6 @@ impl Drop for Host {
         }
         let _ = self.sshd.kill();
         let _ = self.sshd.wait();
-        // Now and then dtach hangs when its session and its terminal end at the same moment.
-        // No other process has the name of this folder in its command.
-        let root = self.root.to_str().unwrap();
-        let _ = Command::new("pkill").args(["-KILL", "-f", root]).status();
         // Folders that a test closed.
         let _ = Command::new("chmod")
             .args(["-R", "u+rwX"])
@@ -824,12 +858,13 @@ impl Drop for Host {
     }
 }
 
-fn sign_in(root: &Path) {
+fn hash(secret: &str) -> String {
     use sha2::Digest;
-    let hash = |secret: &str| -> String {
-        let hash = sha2::Sha256::digest(secret);
-        hash.iter().map(|byte| format!("{byte:02x}")).collect()
-    };
+    let hash = sha2::Sha256::digest(secret);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sign_in(root: &Path) {
     let db = rusqlite::Connection::open(root.join("data/portal.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let owner = "INSERT INTO users (id, username, created_at) VALUES ('owner-id', 'owner', '')";

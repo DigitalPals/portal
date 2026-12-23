@@ -5,9 +5,10 @@ import { openOverlay } from "../../shell/overlays";
 import { Button, Switch, toast } from "../../ui";
 import { Group, Row } from "./parts";
 
-const EVENTS: { key: keyof AlertEvents; label: string; note: string }[] = [
+const MARKS = "https://github.com/digitalpals/portal/blob/main/docs/server.md#alerts";
+const EVENTS: { key: keyof AlertEvents; label: string; note: JSX.Element }[] = [
   { key: "attention", label: "A program needs you", note: "It has a question, is done or has failed. Also notifications that programs send." },
-  { key: "commands", label: "A long command has ended", note: "After 30 seconds or more, in shells that mark their commands, such as fish." },
+  { key: "commands", label: "A long command has ended", note: <>After 30 seconds or more. fish tells Portal when one ends, <a class="link" href={MARKS} target="_blank" rel="noopener noreferrer">other shells need a setting</a>.</> },
   { key: "bell", label: "The bell rings", note: "Some programs ring it often." },
 ];
 const failed = (error: unknown) => toast(error instanceof Error ? error.message : String(error), { kind: "error" });

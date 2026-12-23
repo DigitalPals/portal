@@ -20,17 +20,23 @@ phone: the shells keep running on the server.
 
 ## What it does
 
-- **Terminals that stay.** Sessions run on the server. Closing a tab, losing Wi-Fi or changing device only detaches.
-- **Passkeys only.** No passwords and nothing to install. Your passkey opens your key vault too, and a second one in
-  Settings is your spare.
+- **Terminals that stay.** Sessions run on the server. Closing a tab, losing Wi-Fi or changing device only detaches, and
+  an update of Portal does not end them either.
+- **Alerts when a terminal needs you.** Claude Code has a question, or another program is done: Portal shows it, and tells
+  your phone when you turn that on.
+- **Good on a phone.** The keys that a phone keyboard lacks, and a text box to write or dictate a whole message.
+- **Files, both ways.** Drop files on a terminal to upload them. Click a file, or Ctrl+click its path in the terminal, to
+  download it.
+- **An encrypted vault for keys and passwords.** Make a key in the browser and put it on a host, or let one tap type a
+  password. Your browser encrypts them; the server can't read them.
+- **Passkeys only.** Nothing to install. Your passkey opens your vault too, and a second one in Settings is your spare.
 - **Locks when you are away.** A phone asks for your passkey again after an hour. Settings lists every signed-in browser
   and signs out a lost one.
 - **Hosts, groups, tags and snippets**, the same in every browser.
-- **An encrypted key vault.** Keys are encrypted in your browser. The server only stores them, and can't read them.
 - **An app when you want one.** Install it from the browser menu for a window or an icon of its own.
-- **Search, clickable links, image paste, six themes and full keyboard control.**
+- **Terminals side by side, search, clickable links, image paste, six themes and full keyboard control.**
 
-Portal does SSH terminals only. It has no file transfer, remote desktop (VNC), port forwarding or jump hosts.
+Portal does SSH terminals and the files on those hosts. It has no remote desktop (VNC), port forwarding or jump hosts.
 
 ## Install
 
@@ -65,10 +71,11 @@ Rather no Docker? See [installing by hand](docs/manual-install.md).
 | `… logs` | Shows the latest messages |
 | `… uninstall` | Removes Portal and keeps its data, unless you add `--delete-data` |
 
-Updates and backups stop Portal for a moment and so close the terminals that are open. The installer asks first.
+Updates and backups stop Portal for a moment. Terminals stay open, and browsers return to them by themselves. When an
+update has to close them, the installer asks first.
 
-**Keep your key files, and add a second passkey in Settings.** Only your passkeys open the vault, and nobody can recover
-the keys without them.
+**Keep your key files, know your passwords, and add a second passkey in Settings.** Only your passkeys open the vault, and
+nobody can recover what is in it without them.
 
 ## Coming from Portal Hub or the apps
 

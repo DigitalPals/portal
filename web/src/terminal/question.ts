@@ -7,8 +7,10 @@ import type { Terminal } from "@xterm/xterm";
 export interface PasswordQuestion {
   /** A passphrase belongs to a key or a disk, so the password of an account does not fit. */
   kind: "password" | "passphrase";
-  /** It is about another machine or service than the one that the terminal is connected to. */
+  /** It is, or can be, about another machine or service than the one that the terminal is connected to. */
   elsewhere: boolean;
+  /** ssh asks it, on the way to another machine. */
+  goesOn?: boolean;
 }
 
 /** The machine that the terminal is connected to. */
@@ -37,8 +39,8 @@ export function passwordQuestion(line: string, machine?: Machine): PasswordQuest
   // In tmux another pane can be on the left. In French a space that does not break stands before the colon.
   let text = line.slice(line.search(/[^│┃║]*$/)).replace(/\s+/g, " ").trim();
   if (text.length > LONGEST || !/[:：]$/.test(text)) return undefined;
-  let elsewhere = false;
-  const about = (_: string, name: string) => { elsewhere ||= !isMachine(name, machine); return ""; };
+  let elsewhere = false, goesOn = false;
+  const about = (_: string, name: string) => { if (!isMachine(name, machine)) elsewhere = goesOn = true; return ""; };
   text = text
     // From ssh itself: "john@web's password:", or "(john@web) Password:" when the host words the question.
     .replace(/^(\S.*@\S+)'s (?=(?:old |new )?password:$)/i, about).replace(/^\((\S.*?@\S+)\) /, about)
@@ -51,7 +53,7 @@ export function passwordQuestion(line: string, machine?: Machine): PasswordQuest
   // And so can the name of an account.
   const rest = behind!.replace(/^((?: ?\([^()]*\))* (?:for|of|voor|van|für|von|de|pour)(?: (?:user|gebruiker|benutzer|l['’]utilisateur))?) ([^\s(]+)/, (_, start: string, name: string) => { elsewhere ||= name.includes("@"); return start; });
   if (TELLS.test(rest) || OTHER.test(`${before} ${rest}`)) return undefined;
-  return { kind: passphrase ? "passphrase" : "password", elsewhere };
+  return { kind: passphrase ? "passphrase" : "password", elsewhere, ...(goesOn ? { goesOn } : {}) };
 }
 
 /** ssh calls a host by the name that the server gave it, with the port when that is another one than 22. */
@@ -81,8 +83,9 @@ const QUIET = 150;
  * Follows the last line of a terminal. `onChange` gets the question that the program waits at, a new object
  * for every question, and undefined as soon as it is gone. What the owner types on the line is no question:
  * someone who types "password:" in an editor is not asked for one, and whoever began to type the answer goes on.
+ * `other`: once somebody went on to another machine from this terminal, every question can come from there.
  */
-export function watchQuestions(term: Terminal, machine: Machine, onChange: (question: PasswordQuestion | undefined) => void): { check(question: PasswordQuestion): boolean; answered(): void; stop(): void } {
+export function watchQuestions(term: Terminal, machine: Machine, onChange: (question: PasswordQuestion | undefined) => void, other: { gone(): boolean; go(): void }): { check(question: PasswordQuestion): boolean; answered(): void; stop(): void } {
   type Asked = { question: PasswordQuestion; text: string };
   let now: Asked | undefined;
   /** Seen, but the program may still go on. */
@@ -102,7 +105,8 @@ export function watchQuestions(term: Terminal, machine: Machine, onChange: (ques
     const text = beforeCursor(term);
     if (text === undefined || (typed?.row === row() && text.startsWith(typed.text))) return undefined;
     const question = passwordQuestion(text, machine);
-    return question && { question, text };
+    if (question?.goesOn) other.go();
+    return question && { question: { ...question, elsewhere: question.elsewhere || other.gone() }, text };
   };
   const look = () => {
     const next = read();

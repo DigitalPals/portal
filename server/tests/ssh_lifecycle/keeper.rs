@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::net::TcpListener;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -59,6 +59,16 @@ impl Drop for Keeper {
     }
 }
 
+/// As an update does it. With `fs::copy`, a process that another test starts at that moment
+/// would hold the new file open, and a file that is being written can't be run.
+fn put_in_place(program: &Path) {
+    let install = Command::new("install")
+        .args(["-m", "0755", portal()])
+        .arg(program)
+        .status();
+    assert!(install.unwrap().success());
+}
+
 fn check(root: &Path) -> std::process::Output {
     Command::new(portal())
         .arg("--state-dir")
@@ -75,14 +85,6 @@ fn processes_with(argument: &str) -> usize {
         .filter_map(|entry| fs::read(entry.ok()?.path().join("cmdline")).ok())
         .filter(|arguments| String::from_utf8_lossy(arguments).contains(argument))
         .count()
-}
-
-fn wait_until(what: &str, mut happens: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !happens() {
-        assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 impl WebServer {
@@ -373,7 +375,7 @@ fn a_keeper_does_not_depend_on_its_file_and_can_take_a_new_one() {
     let fixture = SshFixture::start().expect("start local sshd fixture");
     let root = TempDir::new("ph");
     let program = root.path.join("portal");
-    fs::copy(portal(), &program).unwrap();
+    put_in_place(&program);
     let keeper = Keeper::start_as(&program, &root.path);
     let process = keeper.process.id();
     let reload = || assert_eq!(unsafe { libc::kill(process as i32, libc::SIGHUP) }, 0);
@@ -395,7 +397,18 @@ fn a_keeper_does_not_depend_on_its_file_and_can_take_a_new_one() {
 
     let running = || fs::metadata(format!("/proc/{process}/exe")).unwrap();
     let before = running().ino();
-    fs::copy(portal(), &program).unwrap();
+    // One that can't run here, such as a build for another system, would end every terminal.
+    fs::write(
+        &program,
+        "#!/bin/sh\necho 'GLIBC_9.99 not found' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    reload();
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(running().ino(), before);
+    assert!(check(&server.root.path).status.success());
+    put_in_place(&program);
     // Twice: the second signal can arrive while the new program is starting.
     reload();
     wait_until("the keeper runs the new file", || running().ino() != before);
@@ -482,16 +495,13 @@ fn a_key_stays_until_ssh_has_used_it_and_no_longer() {
 
     // Nobody looks after this file any more, so the keeper does.
     wait_until("the used key is removed", || keys(&server).is_empty());
-    // A web server that is alive keeps it for as long as the terminal is open, as ever.
+    // A web server that is alive does it itself, and the terminal goes on.
     let mut start = fixture.start_request();
     start["target_port"] = port.into();
     let mut terminal = server.connect();
     terminal.send_json(&start);
     assert_eq!(terminal.read_json()["type"], "started");
     terminal.wait_for_shell(false);
-    assert_eq!(keys(&server).len(), 1);
-    drop(terminal);
-    wait_until("the key goes with the terminal", || {
-        keys(&server).is_empty()
-    });
+    wait_until("the used key is removed", || keys(&server).is_empty());
+    terminal.assert_answers_ping();
 }

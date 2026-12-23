@@ -14,7 +14,7 @@ self.addEventListener("pushsubscriptionchange", (event) => event.waitUntil(renew
 
 const pages = () => self.clients.matchAll({ type: "window", includeUncontrolled: true });
 
-/** Ask a page of Portal to do it. `false` when it is not up to that: signed out, locked, or not loaded yet. */
+/** Ask a page of Portal to do it. `false` when it is not up to that, because it has not loaded yet for example. */
 const ask = (page, message) => new Promise((resolve) => {
   const { port1, port2 } = new MessageChannel();
   port1.onmessage = ({ data }) => resolve(data === true);

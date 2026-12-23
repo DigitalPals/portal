@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -1513,6 +1514,40 @@ class RunnerTests(unittest.TestCase):
     def test_multiline_private_keys_are_redacted(self):
         value = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----"
         self.assertNotIn("abc", d.redact(value))
+
+
+class SignalTests(unittest.TestCase):
+    """What can end the installer in the middle of its work."""
+    def setUp(self):
+        for name in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, name, signal.getsignal(name))
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def main(self, sent):
+        did = []
+
+        class Installer:
+            def __init__(self, _options):
+                pass
+
+            def status(self):
+                try:
+                    signal.raise_signal(sent)
+                    did.append("went on")
+                except KeyboardInterrupt:
+                    did.append("cleaned up")
+                    raise
+        with mock.patch.object(d, "Installer", Installer), mock.patch.object(d.os, "geteuid", return_value=0), contextlib.redirect_stderr(io.StringIO()):
+            return d.main(["status"]), did
+
+    def test_a_lost_connection_ends_it_like_ctrl_c(self):
+        for sent in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sent.name):
+                self.assertEqual(self.main(sent), (1, ["cleaned up"]))
+
+    def test_with_nohup_it_goes_on(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.assertEqual(self.main(signal.SIGHUP), (0, ["went on"]))
 
 
 if __name__ == "__main__":

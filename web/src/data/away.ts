@@ -1,8 +1,9 @@
 import { createEffect, createRoot, untrack } from "solid-js";
 import { request } from "../api/http";
 import { checkSession, device, lock, session } from "../api/session";
+import { go } from "../lib/router";
 import { readStorage, writeStorage } from "../lib/util";
-import { closeOverlay, overlay } from "../shell/overlays";
+import { closeOverlay, overlay, type Overlay } from "../shell/overlays";
 
 // Portal locks when nobody has used it for a while. The server decides that, so it hears
 // when somebody touches, types or clicks. This page keeps an eye on the time as well: a
@@ -16,6 +17,9 @@ const AGAIN = 10_000;
 const SPARE = 5000;
 /** All tabs of this browser have one sign-in, so they share when it was used. */
 const KEY = "portal.used";
+
+/** These wait behind the lock, with what is typed in them. Every other dialog closes: it can hold a key or a password. */
+const WAIT: Overlay["kind"][] = ["host", "group", "snippet"];
 
 /** When the server said that Portal is open. */
 let open = 0;
@@ -51,13 +55,21 @@ export function watchUse(): void {
   document.addEventListener("visibilitychange", back);
   for (const type of ["pageshow", "focus", "online"]) addEventListener(type, back);
   setInterval(() => look(false), MINUTE / 2);
+  // A tap on an alert, also behind the lock: the terminal shows once Portal is open. Without an answer
+  // the service worker loads the page again, and what was half written in it is gone.
+  navigator.serviceWorker?.addEventListener("message", ({ data, ports }) => {
+    if (data?.type !== "open") return;
+    go({ tab: data.session });
+    ports[0]?.postMessage(true);
+  });
+  navigator.serviceWorker?.startMessages();
   createRoot(() => createEffect(() => {
     const { state } = session();
     if (state === "signed-in") open = Date.now();
     if (state !== "locked") return;
     // A menu lies above everything, also when it belongs to a dialog that waits.
     for (const menu of document.querySelectorAll<HTMLElement>(":popover-open")) menu.hidePopover();
-    // An open dialog waits with what is typed in it, but not when that is a private key.
-    if (untrack(overlay)?.kind.startsWith("vault")) closeOverlay();
+    const dialog = untrack(overlay);
+    if (dialog && !WAIT.includes(dialog.kind)) closeOverlay();
   }));
 }

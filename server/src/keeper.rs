@@ -119,6 +119,18 @@ struct Answer {
     ended: Option<bool>,
 }
 
+/// A keeper that this web server can't use. Waiting doesn't help.
+#[derive(Debug)]
+struct Unfit(String);
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unfit {}
+
 fn socket_path(state_dir: &Path) -> PathBuf {
     runtime::run_dir(state_dir).join(SOCKET)
 }
@@ -138,7 +150,7 @@ impl Keeper {
         // about the host of the terminal.
         let stream = runtime::connect_socket(&socket_path(state_dir)).context(NOT_RUNNING)?;
         if runtime::peer_user(&stream)? != unsafe { libc::geteuid() } {
-            bail!("`portal keep` runs as another user than this");
+            bail!(Unfit("`portal keep` runs as another user than this".into()));
         }
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(PATIENCE))?;
@@ -151,12 +163,12 @@ impl Keeper {
         };
         let answer = keeper.ask(&Request::Hello)?;
         if !UNDERSTOOD.contains(&answer.protocol) {
-            bail!(
+            bail!(Unfit(format!(
                 "`portal keep` has version {}, which Portal {} can't work with; bring it up to date \
                  as docs/manual-install.md, \"Updating\", describes",
                 answer.version,
                 env!("CARGO_PKG_VERSION")
-            );
+            )));
         }
         keeper.protocol = answer.protocol;
         keeper.version = answer.version;
@@ -166,12 +178,13 @@ impl Keeper {
         Ok(keeper)
     }
 
-    /// Like [`Self::reach`], but gives a keeper that is just being restarted a moment.
+    /// Like [`Self::reach`], but gives a keeper that is just being restarted a moment. It can
+    /// also go away between the greeting and the answer.
     pub fn reach_patiently(state_dir: &Path) -> Result<Self> {
         let deadline = Instant::now() + RESTART_PATIENCE;
         loop {
             match Self::reach(state_dir) {
-                Err(error) if error.to_string() == NOT_RUNNING && Instant::now() < deadline => {
+                Err(error) if !error.is::<Unfit>() && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 result => return result,
@@ -468,6 +481,9 @@ impl Sessions {
             Ok(program) => program,
             Err(error) => return error,
         };
+        if let Err(error) = try_out(&program).await {
+            return error;
+        }
         eprintln!("Portal keeps terminals open with {}", program.display());
         // The new program needs a moment before it handles this signal. A second one in that
         // moment would end it, and every terminal with it. What is ignored stays so.
@@ -481,6 +497,24 @@ impl Sessions {
         unsafe { libc::sigaction(libc::SIGHUP, &before, std::ptr::null_mut()) };
         error.into()
     }
+}
+
+/// One that was built for another system, or that refuses a setting, would take every terminal
+/// with it. Then this one goes on.
+async fn try_out(program: &Path) -> Result<()> {
+    let version = tokio::process::Command::new(program)
+        .arg("version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(PATIENCE, version)
+        .await
+        .context("it takes too long to start")??;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        bail!("it does not run here: {}", said.trim());
+    }
+    Ok(())
 }
 
 /// Everything that runs for a session has its name somewhere in its arguments. This is good enough

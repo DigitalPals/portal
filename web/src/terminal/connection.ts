@@ -21,8 +21,8 @@ export interface Screen {
   size(): Size;
   /** Live output. Call `done` once it is processed. */
   write(data: Uint8Array, done: () => void): void;
-  /** Output from the past: the terminal must not answer the questions in it. `fresh` starts from an empty terminal. */
-  restore(data: Uint8Array, fresh: boolean): Promise<void>;
+  /** Output from the past: the terminal must not answer the questions in it. `fresh` starts from an empty terminal, `cut`: there was more before it. */
+  restore(data: Uint8Array, fresh: boolean, cut: boolean): Promise<void>;
   /** A program draws the whole screen itself (alternate buffer). */
   fullScreen(): boolean;
 }
@@ -50,6 +50,8 @@ export interface ConnectionOptions {
 }
 
 const HISTORY = 512 * 1024;
+/** There was more before it. The server cuts at a line. */
+const isCut = (log: Uint8Array): boolean => log.length > HISTORY - 8192;
 const CATCH_UP = 64 * 1024;
 const ACK = 64 * 1024;
 /** Longest silence while connecting. The server itself gives a host 5 seconds to show its key. */
@@ -396,7 +398,7 @@ export class Connection {
       if (!attach) return;
       if (restored !== "nothing") void this.catchUp();
       // The log can start after the program last drew the whole screen.
-      const cut = (history?.length ?? 0) > HISTORY - 8192;
+      const cut = history !== undefined && isCut(history);
       // dtach must have attached before it passes on a size change.
       if (restored !== "rest" && (restored === "nothing" || cut || options.screen.fullScreen())) this.later(150, () => this.redraw());
     };
@@ -516,7 +518,7 @@ export class Connection {
     if (at < 0) this.seen.clear();
     const data = at < 0 ? log : log.subarray(at);
     this.seen.push(data);
-    if (data.length || at < 0) await this.options.screen.restore(data, at < 0);
+    if (data.length || at < 0) await this.options.screen.restore(data, at < 0, at < 0 && isCut(log));
     return at < 0 ? "all" : "rest";
   }
 
@@ -549,7 +551,7 @@ export class Connection {
     const missed = gap.subarray(0, gap.length - tail);
     if (missed.length) {
       this.seen.push(missed);
-      void this.options.screen.restore(missed, false);
+      void this.options.screen.restore(missed, false, false);
     }
     this.show(live, live.length);
     if (this.over) this.end(false);

@@ -1,6 +1,6 @@
 import { tabName } from "../data/names";
-import { changeSplit, leaveGroup, mayJoin, splitOf } from "../data/splits";
-import { canSplit, groupOf, hostOf, openTab, type Tab } from "../data/tabs";
+import { changeSplit, leaveGroup, splitOf } from "../data/splits";
+import { canSplit, groupOf, hostOf, mayJoin, openTab, type Tab } from "../data/tabs";
 import { openFiles } from "../files/open";
 import { go } from "../lib/router";
 import { address } from "../lib/util";
@@ -24,11 +24,11 @@ function splitMenu(tab: Tab): MenuItem[] {
   const count = groupOf(tab).length, { direction } = splitOf(tab);
   return [
     "separator",
-    { label: count > 1 ? "Add another beside it" : "Split right", icon: "columns", disabled: !mayJoin(tab), onSelect: beside("row") },
+    { label: "Open another beside it", icon: "columns", also: "split right view", disabled: !mayJoin(tab), onSelect: beside("row") },
     ...(count > 1 ? [
-      ...(count < 4 ? [{ label: direction === "row" ? "Put on top of each other" : "Put beside each other", icon: direction === "row" ? "rows" as const : "columns" as const, onSelect: () => changeSplit(tab, { direction: direction === "row" ? "column" : "row" }) }] : []),
-      { label: "Show alone", icon: "expand" as const, onSelect: () => { leaveGroup(tab.id); go({ tab: tab.id }); } },
-    ] : [{ label: "Split down", icon: "rows" as const, onSelect: beside("column") }]),
+      ...(count < 4 ? [{ label: direction === "row" ? "Put them below each other" : "Put them beside each other", also: "split view", icon: direction === "row" ? "rows" as const : "columns" as const, onSelect: () => changeSplit(tab, { direction: direction === "row" ? "column" : "row" }) }] : []),
+      { label: "Show this one alone", icon: "expand" as const, also: "split view", onSelect: () => { leaveGroup(tab.id); go({ tab: tab.id }); } },
+    ] : [{ label: "Open another below it", icon: "rows" as const, also: "split down view", onSelect: beside("column") }]),
   ];
 }
 
@@ -50,11 +50,12 @@ export function sessionMenu(tab: Tab): MenuItem[] {
   return [
     { label: "Find in terminal", icon: "search", onSelect: act((handle) => handle.openSearch()) },
     { label: "Insert a snippet", icon: "code", onSelect: () => openOverlay({ kind: "palette", scope: { ask: "insert" } }) },
-    { label: "Write a message", icon: "compose", disabled: tab.status === "ended", onSelect: act((handle) => handle.write()) },
+    { label: "Write a message", icon: "compose", also: "dictate text box long", disabled: tab.status === "ended", onSelect: act((handle) => handle.write()) },
     { label: "Files", icon: "folder", also: "upload download sftp scp", disabled: tab.status !== "connected", onSelect: () => openFiles(tab) },
     { label: "Paste", icon: "clipboard", onSelect: act((handle) => void handle.pasteClipboard()) },
     { label: "Clear", icon: "eraser", onSelect: act((handle) => { handle.clear(); if (!touch.matches) handle.focus(); }) },
-    { label: "Sign in with a key next time…", icon: "key", disabled: tab.status !== "connected", onSelect: () => openOverlay({ kind: "put-key", tab }) },
+    // Who signs in with a key already finds the others in the vault.
+    ...(tab.keyId ? [] : [{ label: "Put a key on this host…", icon: "key" as const, also: "sign in without password ssh-copy-id authorized_keys", disabled: tab.status !== "connected", onSelect: () => openOverlay({ kind: "put-key", tab }) }]),
     "separator",
     ...tabMenu(tab),
   ];

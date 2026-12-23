@@ -15,8 +15,9 @@ import { AddPasskey } from "./AddPasskey";
 import { arrive } from "./jump";
 import { Group, Row } from "./parts";
 
-/** Passkeys, signed-in browsers and the lock. */
-export function Account(): JSX.Element {
+export type AccountState = ReturnType<typeof createAccount>;
+/** What the server knows about passkeys, browsers and the lock, kept up to date for as long as the page is open. */
+export function createAccount() {
   const [state, setState] = createStore<{ account?: AccountData; error?: string }>({});
   // What is there stays when a later look fails. Rows that did not change stay too, with a name that is being typed.
   const refresh = (): Promise<void> => readAccount().then(
@@ -26,11 +27,17 @@ export function Account(): JSX.Element {
   const back = () => { if (document.visibilityState === "visible") void refresh(); };
   onMount(() => { void refresh(); document.addEventListener("visibilitychange", back); });
   onCleanup(() => document.removeEventListener("visibilitychange", back));
+  return { state, refresh };
+}
+
+/** Passkeys and signed-in browsers. */
+export function Account(props: { of: AccountState }): JSX.Element {
+  const { state, refresh } = props.of;
   return (
     <Show when={state.account} fallback={
       <Show when={state.error} fallback={
         // As high as the lists mostly are, or a click on something below them could end up in them.
-        <For each={[["Passkeys", 116], ["Browsers", 174], ["Lock", 82]] as const}>
+        <For each={[["Passkeys", 116], ["Browsers", 174]] as const}>
           {([title, height]) => <section class="section loading" aria-busy="true"><h2 class="section-title">{title}</h2><div class="skeleton" style={{ height: `${height}px` }} /></section>}
         </For>
       }>
@@ -41,7 +48,6 @@ export function Account(): JSX.Element {
         <>
           <Passkeys all={data().passkeys} refresh={refresh} />
           <Browsers all={data().browsers} refresh={refresh} />
-          <Lock after={data().lock.after_minutes} refresh={refresh} />
         </>
       )}
     </Show>
@@ -78,7 +84,7 @@ function Passkeys(props: { all: Passkey[]; refresh: Refresh }): JSX.Element {
         </li>
       </ul>
       <Show when={openers() === 1 && vaultKeys().length > 0}>
-        <p class="callout account-warning" data-tone="warn"><Icon name="alert" /><span>Only one passkey opens your vault. When you lose it, the keys in your vault are lost too.</span></p>
+        <p class="callout account-warning" data-tone="warn"><Icon name="alert" /><span>Only one passkey opens your vault. When you lose it, everything in your vault is lost too.</span></p>
       </Show>
       <Show when={adding()}><AddPasskey onAdded={() => void props.refresh()} onClose={() => setAdding(false)} /></Show>
     </section>
@@ -205,9 +211,13 @@ const LOCKS: { after: number | null; label: string; time: string }[] = [
 ];
 const handheld = matchMedia("(pointer: coarse)").matches;
 
-function Lock(props: { after: AccountData["lock"]["after_minutes"]; refresh: Refresh }): JSX.Element {
+/** When this browser asks for the passkey again. */
+export function Lock(props: { of: AccountState }): JSX.Element {
+  const { state, refresh } = props.of;
   const [busy, setBusy] = createSignal(false);
-  const chosen = createMemo(() => LOCKS.find((item) => item.after === props.after));
+  /** What this page knows about it before the server has answered. */
+  const after = () => { const now = session(); return state.account ? state.account.lock.after_minutes : now.state === "signed-in" ? now.user.lock_after_minutes ?? null : null; };
+  const chosen = createMemo(() => LOCKS.find((item) => item.after === after()));
   const note = () => (chosen()?.after
     ? `This browser locks when nobody has used it for ${chosen()!.time}. Whoever picks it up then can't open your servers. Your sessions keep running.`
     : handheld ? "This browser never locks. Whoever picks up this device unlocked can open all your servers, so an hour is wiser."
@@ -217,22 +227,20 @@ function Lock(props: { after: AccountData["lock"]["after_minutes"]; refresh: Ref
     setBusy(true);
     try {
       await confirmed(() => api("PUT", "/api/account/lock", { after_minutes }));
-      await props.refresh();
+      await refresh();
       // This page keeps an eye on the time too.
       await checkSession();
     } catch (error) {
-      select.value = String(props.after ?? "");
+      select.value = String(after() ?? "");
       failed("The lock is as it was.", error);
     }
     setBusy(false);
   };
   return (
-    <Group title="Lock">
-      <Row label="Ask for the passkey again" for="lock-after" note={note()}>
-        <select id="lock-after" class="select account-lock" aria-busy={busy() || undefined} value={String(props.after ?? "")} onChange={(event) => void choose(event.currentTarget)}>
-          <For each={LOCKS}>{(item) => <option value={item.after ?? ""}>{item.label}</option>}</For>
-        </select>
-      </Row>
-    </Group>
+    <Row label="Ask for the passkey again" for="lock-after" note={note()}>
+      <select id="lock-after" class="select account-lock" disabled={!state.account} aria-busy={busy() || undefined} value={String(after() ?? "")} onChange={(event) => void choose(event.currentTarget)}>
+        <For each={LOCKS}>{(item) => <option value={item.after ?? ""}>{item.label}</option>}</For>
+      </select>
+    </Row>
   );
 }

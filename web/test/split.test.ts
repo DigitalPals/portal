@@ -1,7 +1,7 @@
 import "./browser";
 import { beforeEach, describe, expect, it } from "vitest";
-import { changeSplit, joinTab, leaveGroup, mayJoin, splitOf } from "../src/data/splits";
-import { closeTab, groupOf, moveTab, openTab, shownTabs, tabs } from "../src/data/tabs";
+import { changeSplit, joinTab, leaveGroup, splitOf } from "../src/data/splits";
+import { closeTab, groupOf, mayJoin, moveTab, openTab, shownTabs, tabs } from "../src/data/tabs";
 import { currentTab, go } from "../src/lib/router";
 import { boxes, EVEN, half, lines, neighbour } from "../src/lib/split";
 

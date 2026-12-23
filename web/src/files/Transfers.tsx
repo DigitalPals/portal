@@ -1,4 +1,4 @@
-import { Show, type JSX } from "solid-js";
+import { createEffect, Show, type JSX } from "solid-js";
 import type { Tab } from "../data/tabs";
 import { IconButton } from "../ui/controls";
 import { visible } from "./paths";
@@ -6,8 +6,9 @@ import { stopUploads, uploadsOf } from "./transfers";
 import "../styles/files.css";
 
 /** The files that are on their way to a host. In a corner of its terminal, and in the dialog with its files. */
-export default function Transfers(props: { tab: Tab }): JSX.Element {
+export default function Transfers(props: { tab: Tab; /** It came or went. */ moved?: () => void }): JSX.Element {
   const now = () => uploadsOf(props.tab)[0];
+  createEffect(() => { now(); props.moved?.(); });
   /** How many files there are in all, and which one this is. */
   const count = () => uploadsOf(props.tab).reduce((sum, { files }) => sum + files.length, 0);
   return (

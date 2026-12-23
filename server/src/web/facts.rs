@@ -18,6 +18,7 @@ pub(super) const TABLE: &str = "
         target_host TEXT NOT NULL,
         target_port INTEGER NOT NULL,
         uname TEXT,
+        node TEXT,
         os_release TEXT,
         connected_at TEXT,
         PRIMARY KEY (user_id, target_user, target_host, target_port)
@@ -30,6 +31,8 @@ struct Fact {
     target_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     uname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     os_release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,7 +79,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
 fn load(db: &Connection, user_id: &str) -> Result<Vec<Fact>> {
     let facts = db
         .prepare(
-            "SELECT target_user, target_host, target_port, uname, os_release, connected_at
+            "SELECT target_user, target_host, target_port, uname, node, os_release, connected_at
              FROM host_facts WHERE user_id = ?1 ORDER BY target_host, target_port, target_user",
         )?
         .query_map([user_id], |row| {
@@ -85,8 +88,9 @@ fn load(db: &Connection, user_id: &str) -> Result<Vec<Fact>> {
                 target_host: row.get(1)?,
                 target_port: row.get(2)?,
                 uname: row.get(3)?,
-                os_release: row.get(4)?,
-                connected_at: row.get(5)?,
+                node: row.get(4)?,
+                os_release: row.get(5)?,
+                connected_at: row.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -98,14 +102,18 @@ pub(super) fn connected(state: &AppState, about: &About) {
     note(state, about, "connected_at", &[&Utc::now().to_rfc3339()]);
 }
 
-/// The host said what system it runs.
+/// The host said what system it runs, and what it calls itself.
 pub(super) fn system(state: &AppState, about: &About, found: &TargetOsDetection) {
     let release = found.os_release.as_deref().map(short_release);
     note(
         state,
         about,
-        "uname, os_release",
-        &[&found.uname, &release.unwrap_or_default()],
+        "uname, node, os_release",
+        &[
+            &found.uname,
+            &found.node.clone().unwrap_or_default(),
+            &release.unwrap_or_default(),
+        ],
     );
 }
 
@@ -179,6 +187,7 @@ mod tests {
             &about,
             &TargetOsDetection {
                 uname: "Linux".into(),
+                node: Some("srv-17".into()),
                 os_release: Some(release.into()),
             },
         );
@@ -191,6 +200,7 @@ mod tests {
         };
         assert_eq!(fact.target_host, "web.example.net");
         assert_eq!(fact.uname.as_deref(), Some("Linux"));
+        assert_eq!(fact.node.as_deref(), Some("srv-17"));
         assert_eq!(
             fact.os_release.as_deref(),
             Some("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"")
@@ -209,6 +219,7 @@ mod tests {
         for (port, uname) in [(22, "Linux"), (2222, "FreeBSD"), (22, "Darwin")] {
             let found = TargetOsDetection {
                 uname: uname.into(),
+                node: None,
                 os_release: None,
             };
             system(

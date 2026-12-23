@@ -62,9 +62,9 @@ maintainer with:
 - A stolen login, which takes both halves, can do what that browser could, such as using
   terminals, changing synced data and signing browsers out. It cannot make itself permanent:
   adding a passkey, removing one, and a later lock or none need a passkey that confirms it.
-  A confirmation is good for five minutes, and only for the login that asked. A copy of that
-  same login can use it in those minutes. Sign the browser out in the settings to end every
-  copy of its login.
+  A confirmation is good for five minutes, and only for the login that asked. Opening a
+  locked browser confirms nothing. A copy of that same login can use a confirmation in those
+  minutes. Sign the browser out in the settings to end every copy of its login.
 - When a passkey is stolen, remove it in the settings. That ends the logins it made. What it
   confirmed in other browsers no longer counts, and those that can lock are locked again.
 - The lock is for a device that somebody else picks up. After the time without use that is
@@ -73,7 +73,8 @@ maintainer with:
   everything, lets go of the terminals' text, and wipes the vault's unlock key and the key
   made from the passkey. A page that sleeps, on a phone in a pocket, does that as soon as it
   wakes up. A copy of the login is locked too. The sessions go on, and one of your passkeys
-  opens it. The server decides: a clock that is set back or a restart opens nothing.
+  opens it. The server decides: a clock that is set back or a restart opens nothing. An upload
+  or a download that was under way goes on, out of sight.
 - What the lock does not do:
   - It does nothing before its time. Whoever goes on using an open Portal keeps it open, and
     so does a stolen login that pretends to be used. Sign that browser out from another one.
@@ -81,9 +82,10 @@ maintainer with:
     passkeys in it can open Portal as well.
   - It does not clean the device. The addresses of your hosts and the names of open tabs
     stay in the browser's storage. A page that was open keeps the lists of hosts and
-    snippets, and a form that is half filled in, out of sight in its memory. Someone with
-    the developer tools or full control of the device can find those. A form for a private
-    key is closed.
+    snippets, a half filled in form for one of those, and what you wrote in the text box of
+    a terminal and did not send yet, out of sight in its memory.
+    Someone with the developer tools or full control of the device can find those. Every
+    other dialog is closed, so no key or password stays in a form.
   - It cannot change the picture that a phone took for its app switcher when you left
     Portal.
 - A phone or tablet starts with an hour. A computer never locks unless you choose so in the
@@ -100,7 +102,13 @@ maintainer with:
   "password:", also one that wants to steal it, and then the button appears as for `sudo`. The button
   says which password goes to which address, and nothing in it comes from the program. Tap it only when you
   expect the question. For a question about another machine, or with a password that belongs to another
-  machine, you have to choose one first. Keys don't have this problem: a host never gets to see them.
+  machine, you have to choose one first. That also goes for every question in a terminal from which somebody
+  went on to another machine, for example with `ssh`. Portal sees that in the question of `ssh`, and in the name
+  in the title and the folder: the first machine told the server what it calls itself. A machine that gives no
+  name, or the name of the first one, goes unnoticed. In a session that was running before this browser tab opened
+  it, nobody knows what happened before. There one tap is enough only after the title or the folder has named the
+  first machine.
+  Keys don't have this problem: a host never gets to see them.
 - Whoever has a browser with a login and an open vault can use, see and copy the passwords and save
   the key files. A stolen login without the passkey cannot read them, but it can change the lists: point a
   host to another address or to another password, or delete entries. It cannot pass one password off
@@ -113,14 +121,15 @@ maintainer with:
   stolen login can add keys of its own to hosts with an open terminal, as it can run any command there. Keys that
   went through Portal are in the audit events (`key_install`); keys that somebody typed into a terminal are not.
 - To connect with a vault key, the web client decrypts it in the browser and sends
-  it to the server for that session, which keeps it in memory-backed storage when
-  `PORTAL_RUN_DIR` is a tmpfs, and removes it afterwards.
+  it to the server for that session. There it is a file while `ssh` signs in, in
+  memory when `PORTAL_RUN_DIR` is a tmpfs, and it goes once the host has accepted it.
+  The server's memory keeps it until the terminal closes.
 - Whoever is signed in can read and write files on the hosts of running sessions, with
   the rights of the user of that terminal. That is no more than the terminal itself allows. It
   ends with the session: Portal keeps no way back to the host and no copy of a file.
 - An upload gets its name only when it is complete. Nothing is replaced without a question,
-  and a replaced file is never open to more people than before. Portal does not follow a link
-  that another user of the host put in the place of a file.
+  and a replaced file is never open to more people than before. Portal never replaces a
+  link, nor what it leads to: on a host with more users, somebody else can turn it around.
 - A download link works once, for a minute, and only in the browser that asked for it: it
   needs that browser's cookie, from the server's own address. Someone who gets hold of a link and the
   cookie, but not of the key, can fetch that one file and nothing else. A downloaded file

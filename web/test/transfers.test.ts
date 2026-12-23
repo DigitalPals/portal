@@ -3,7 +3,7 @@ import { json } from "./fake-server";
 import { windowEvents } from "./browser";
 vi.mock("../src/ui/toast", () => ({ toast: vi.fn() }));
 import { setSessionKey } from "../src/api/http";
-import { checkSession, session } from "../src/api/session";
+import { checkSession, lock, session } from "../src/api/session";
 import { openTab, tabs, updateTab } from "../src/data/tabs";
 import { arrived, startUpload, stopUploads, uploadsOf } from "../src/files/transfers";
 import { registerTerminal } from "../src/terminal/registry";
@@ -99,16 +99,15 @@ describe("uploads", () => {
   });
 
   it("type the paths that the files got, quoted, in their own terminal", async () => {
-    const web = tab("s1", "web-1"), paste = vi.fn(), focus = vi.fn();
-    const gone = registerTerminal("s1", { paste, focus } as never);
+    const web = tab("s1", "web-1"), put = vi.fn();
+    const gone = registerTerminal("s1", { put } as never);
     startUpload(web, "/srv/my app", [file("it's.txt")]);
     await flush();
     FakeXhr.last.done();
     await flush();
-    expect(action().label).toBe("Type its path");
+    expect(action().label).toBe("Insert its path");
     action().run();
-    expect(paste.mock.calls).toEqual([["/srv/my\\ app/it\\'s.txt "]]);
-    expect(focus).toHaveBeenCalledOnce();
+    expect(put.mock.calls).toEqual([["/srv/my\\ app/it\\'s.txt "]]);
     gone();
   });
 
@@ -149,6 +148,19 @@ describe("uploads", () => {
     startUpload(web, "/srv", [file("d")]);
     await flush();
     expect(FakeXhr.last.path).toBe("/srv/d");
+  });
+
+  it("go on behind the lock", async () => {
+    startUpload(tab("s1", "web-1"), "/srv", [file("a"), file("b")]);
+    await flush();
+    lock();
+    FakeXhr.last.done();
+    await flush();
+    expect(FakeXhr.last.path).toBe("/srv/b");
+    FakeXhr.last.done();
+    await flush();
+    // Messages wait behind the lock by themselves.
+    expect(messages()).toEqual(["2 files are on web-1."]);
   });
 
   it("end with the sign-in", async () => {

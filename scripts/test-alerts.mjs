@@ -132,6 +132,8 @@ try {
   await shot("2-sessions");
 
   // 4. Looking is all it takes. The question itself is still open.
+  // A tap that comes with a message was meant for something else.
+  await sleep(450);
   await click("Go to it", ".toast button");
   await connected();
   await waitFor("!document.title.startsWith('(')", "the title without a number");

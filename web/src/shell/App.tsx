@@ -6,10 +6,11 @@ import "../lib/install";
 import { startFacts } from "../data/hosts";
 import { startSessions } from "../data/sessions";
 import { dropUnsaved, online, preload, startSync, unsaved } from "../data/sync";
+import { uploading } from "../lib/underway";
 import { Button } from "../ui/controls";
 import { didNotOpen, whenIdle } from "../ui/late";
 import { Resting } from "../ui/resting";
-import { Toasts } from "../ui/toast";
+import { forgetMessages, Toasts } from "../ui/toast";
 import { clearKeys } from "../vault/store";
 import { startVault } from "../vault/vault";
 import { Login } from "./Login";
@@ -28,10 +29,17 @@ export function App(): JSX.Element {
   guardSignOut(async () => {
     // A save under way gets a moment to finish. Behind the lock nothing is under way.
     for (let wait = 0; wait < 15 && unsaved() && online() && !isLocked(); wait++) await new Promise((resolve) => setTimeout(resolve, 100));
-    if (!unsaved()) return true;
+    if (!unsaved() && !uploading()) return true;
     return late.load("leaving").then(() => new Promise<boolean>((resolve) => { setLeaving(() => resolve); }), (error) => { didNotOpen(error); return false; });
   });
-  createEffect(() => { const now = session(); if (now.state === "signed-out" && now.chosen) dropUnsaved(); });
+  createEffect<string>((before) => {
+    const now = session();
+    if (now.state === "signed-out") {
+      if (now.chosen) dropUnsaved();
+      if (before === "locked") forgetMessages();
+    }
+    return now.state;
+  }, "");
   // Also when the sign-in ended or locked while this page was closed.
   createEffect(() => { if (/out|lock/.test(session().state)) clearKeys().catch(() => {}); });
   onMount(() => {
@@ -67,8 +75,6 @@ function Running(props: { user: string }): JSX.Element {
 
 /** Everything before the app itself, and the lock. */
 function Gate(): JSX.Element {
-  // Messages from the app outlive it: an edit can fail while the sign-in page opens.
-  onMount(() => document.querySelector<HTMLElement>(".toasts:has(.toast):not(:popover-open)")?.showPopover());
   return (
     <>
       <Switch>
@@ -76,8 +82,8 @@ function Gate(): JSX.Element {
         <Match when={session().state === "unreachable"}><Unreachable /></Match>
         <Match when={true}><Login locked={isLocked()} /></Match>
       </Switch>
-      {/* A message can name what is behind the lock. */}
-      <div hidden={isLocked()}><Toasts /></div>
+      {/* A message can name what is behind the lock, so it waits. */}
+      <Show when={!isLocked()}><Toasts /></Show>
     </>
   );
 }

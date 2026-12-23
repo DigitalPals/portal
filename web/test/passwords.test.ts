@@ -308,7 +308,7 @@ describe("the password that fits", () => {
   const entry = (id: string) => ({ id, name: id, created_at: "", updated_at: "", encryption: locked.key.encryption });
   const fits = (asked: { kind: "password" | "passphrase"; elsewhere: boolean }, at = machine, of?: Host) => vault.fittingPassword(asked, at, of)?.id;
   const have = async (...ids: string[]) => { server.change("vault", (draft) => { draft.passwords = ids.map(entry); }); await until(() => vault.vaultPasswords().length === ids.length); };
-  const naming = (id: string) => host(1, { auth: { type: "password", vault_password_id: id } });
+  const naming = (id: string, at: Partial<Host> = { hostname: "nas.home" }) => host(1, { username: "john", port: 22, ...at, auth: { type: "password", vault_password_id: id } });
   beforeEach(async () => { localStorage.clear(); await signIn(phone); });
 
   it("is the one that the host names", async () => {
@@ -321,6 +321,11 @@ describe("the password that fits", () => {
     expect(fits(password, other, host(1, { auth: { type: "public_key", vault_key_id: "b" } }))).toBeUndefined();
     // A passphrase is of a key or a disk.
     expect(fits(passphrase, machine, naming("b"))).toBeUndefined();
+  });
+
+  it("is not that of a host that moved, on the machine where it was before", async () => {
+    await have("a", "b");
+    for (const at of [{ hostname: "new.home" }, { hostname: "nas.home", port: 2222 }, { hostname: "nas.home", username: "root" }]) expect(fits(password, machine, naming("b", at))).toBeUndefined();
   });
 
   it("is the one that was typed on this machine before", async () => {

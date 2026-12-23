@@ -54,6 +54,24 @@ to 45 minutes when it can't, and nothing else waits for them. With `PORTAL_LOGGI
 follow, so there are no alerts. After a restart the server reads the logs again: what programs were doing comes back, but
 nothing that happened before the restart or during it alerts.
 
+Alerts about long commands need a shell that marks where a command begins and ends (OSC 133). fish does that by itself.
+For bash 4.4 or newer, add this to `~/.bashrc` on the host:
+
+```bash
+PS0='\e]133;C\a'
+PROMPT_COMMAND='portal_end=$?; printf "\e]133;D;%s\a\e]133;A\a" "$portal_end"; (exit "$portal_end")'"${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+```
+
+And for zsh, to `~/.zshrc`:
+
+```zsh
+autoload -Uz add-zsh-hook
+portal_begin() { printf '\e]133;C\a' }
+portal_end() { printf '\e]133;D;%s\a\e]133;A\a' $? }
+add-zsh-hook preexec portal_begin
+add-zsh-hook precmd portal_end
+```
+
 ## Owner setup and sign-in
 
 There is one account, the owner, who signs in with passkeys only. Passkeys belong to the host name of the public HTTPS
@@ -97,12 +115,14 @@ browsers that can lock ask for the passkey once. [api.md](api.md#lock) has the d
 `PORTAL_STATE_DIR` (`/var/lib/portal`) lasts: the database `portal.db`, session details and logs, `ssh/known_hosts` and
 the audit log `sync/audit.log`.
 
-`PORTAL_RUN_DIR` is temporary: `sockets/`, `ctl/` and `web-identities/`, where a vault key stays while its session uses
-it (mode 0600, in directories with mode 0700). Give it a tmpfs, so that no key reaches the disk. Without the variable it
-is `run/` in the state directory. Keep the path short: Unix sockets allow about 100 characters.
+`PORTAL_RUN_DIR` is temporary: `sockets/`, `ctl/` and `web-identities/`, where a vault key stays while `ssh` signs in
+with it (mode 0600, in directories with mode 0700). Give it a tmpfs, so that no key reaches the disk. Without the
+variable it is `run/` in the state directory. Keep the path short: Unix sockets allow about 100 characters.
 
-A key goes when its terminal closes in the browser. When the web server stops while `ssh` still has to read one, the
-keeper removes it, seconds after the sign-in and five minutes after it was written at the latest.
+A key goes as soon as the host has accepted it, and otherwise when its terminal closes in the browser. When the web
+server stops while `ssh` still has to read one, the keeper removes it, seconds after the sign-in and five minutes after
+it was written at the latest. A pasted image goes over the connection of its terminal. On a host that takes one command
+per connection it signs in for itself, and then its key is there while that lasts.
 
 A generation ID ties the temporary files to this boot and to the container that the terminals run in: the keeper's, or
 without one the server's own. Sessions of another generation have ended, and the server cleans up after them when it
@@ -124,4 +144,6 @@ Without a keeper it also ends the sessions; else the keeper does that when it st
 15 seconds, and use an init process (`init: true` in Docker) that cleans up orphans.
 
 Old sessions are removed at the start and every hour: ended sessions after 14 days, and output beyond
-`PORTAL_MAX_LOG_BYTES`. Stop the server before you copy its files as a backup.
+`PORTAL_MAX_LOG_BYTES`. When the whole computer stopped without a warning, nobody knows when a session ended. Then the 14
+days count from its last output, or from when somebody last opened it. Stop the server before you copy its files as a
+backup.

@@ -1,45 +1,53 @@
-import { createMemo, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Terminal } from "@xterm/xterm";
 import { prefs, setPref } from "../data/prefs";
 import { Icon, type IconName } from "../ui/Icon";
 import { arrow, functionKey, type Modifier } from "./keys";
 
 type Name = "ctrl" | "alt";
-/** `repeat`: goes on while the finger stays on it. */
-interface Key { label?: string; icon?: IconName; name?: string; data?: () => string; repeat?: boolean; modifier?: Name; press?: () => void; pressed?: boolean }
+/** `repeat`: goes on while the finger stays on it. `sign`: a part of a text, not a key for the program. */
+interface Key { label?: string; icon?: IconName; name?: string; data?: () => string; repeat?: boolean; sign?: boolean; modifier?: Name; press?: () => void; pressed?: boolean }
 
 const plain = (label: string, data: string, name?: string, repeat?: boolean): Key => ({ label, name, data: () => data, repeat });
-const symbol = (char: string): Key => plain(char, char);
+const symbol = (char: string): Key => ({ ...plain(char, char), sign: true });
 
 /**
  * The keys that a phone keyboard lacks or hides. The first row is always there and fits the
- * narrowest phone; the others open below it and stay as they were left. Pressing a key
- * keeps the keyboard open.
+ * narrowest phone; the others open below it and stay as they were left, except next to the text
+ * box: with the phone's own keyboard they would leave no terminal to read. Pressing a key keeps
+ * the keyboard open.
  */
 export function KeyBar(props: {
   term: Terminal;
   ctrl: Modifier; alt: Modifier;
   onModifier: (key: Name, value: Modifier) => void;
   send: (data: string) => void;
+  /** A sign goes into the text box when that is open. */
+  sign: (sign: string) => void;
   paste: () => void;
   files: () => void;
   /** The text box above the keys. */
   writing: boolean;
   onWrite: () => void;
 }): JSX.Element {
-  const cursor = (label: string, name: string, direction: Parameters<typeof arrow>[1]): Key => ({ label, name, data: () => arrow(props.term, direction), repeat: direction !== "H" && direction !== "F" });
+  const cursor = (name: string, direction: Parameters<typeof arrow>[1], label: { label: string } | { icon: IconName }): Key => ({ ...label, name, data: () => arrow(props.term, direction), repeat: direction !== "H" && direction !== "F" });
+  /** More keys while the text box is open, for this time only. */
+  const [also, setAlso] = createSignal(false);
+  createEffect(() => { if (!props.writing) setAlso(false); });
+  const more = () => (props.writing ? also() : prefs.moreKeys === true);
   const rows = createMemo((): Key[][] => [
     [
       plain("esc", "\x1b", "Escape"), plain("tab", "\t", "Tab"), { label: "ctrl", modifier: "ctrl" },
-      cursor("←", "Left", "D"), cursor("↓", "Down", "B"), cursor("↑", "Up", "A"), cursor("→", "Right", "C"),
+      // Not every font has all four, and they have to look alike.
+      cursor("Left", "D", { icon: "arrow-left" }), cursor("Down", "B", { icon: "arrow-down" }), cursor("Up", "A", { icon: "arrow-up" }), cursor("Right", "C", { icon: "arrow-right" }),
       { icon: "compose", name: "Write a message", press: () => props.onWrite(), pressed: props.writing },
-      { icon: "keyboard", name: prefs.moreKeys ? "Fewer keys" : "More keys", press: () => setPref("moreKeys", !prefs.moreKeys), pressed: prefs.moreKeys },
+      { icon: "keyboard", name: more() ? "Fewer keys" : "More keys", press: () => (props.writing ? setAlso(!also()) : setPref("moreKeys", !prefs.moreKeys)), pressed: more() },
     ],
-    ...(prefs.moreKeys ? [
+    ...(more() ? [
       [
         plain("⇧tab", "\x1b[Z", "Shift Tab"), { label: "alt", modifier: "alt" as const }, plain("^C", "\x03", "Control C"),
-        cursor("home", "Home", "H"), cursor("end", "End", "F"), plain("pgup", "\x1b[5~", "Page Up", true), plain("pgdn", "\x1b[6~", "Page Down", true),
-        { icon: "clipboard" as const, name: "Paste", press: () => props.paste() }, { icon: "paperclip" as const, name: "Files", press: () => props.files() },
+        cursor("Home", "H", { label: "home" }), cursor("End", "F", { label: "end" }), plain("pgup", "\x1b[5~", "Page Up", true), plain("pgdn", "\x1b[6~", "Page Down", true),
+        { icon: "clipboard" as const, name: "Paste", press: () => props.paste() }, { icon: "folder" as const, name: "Files", press: () => props.files() },
       ],
       ["|", "/", "~", "-", "_", "*", "$", ">", "`"].map(symbol),
       [
@@ -59,11 +67,12 @@ export function KeyBar(props: {
   onCleanup(stop);
   // Tap: for one key. Tap again: until tapped once more.
   const NEXT: Record<Modifier, Modifier> = { off: "once", once: "locked", locked: "off" };
-  const Button = ({ label, icon, name, data, repeat, modifier, press, pressed }: Key): JSX.Element => {
+  const Button = ({ label, icon, name, data, repeat, sign, modifier, press, pressed }: Key): JSX.Element => {
     const state = () => (modifier ? props[modifier] : pressed ? "once" : undefined);
     const tap = () => {
       if (modifier) props.onModifier(modifier, NEXT[props[modifier]]);
       else if (press) press();
+      else if (sign) props.sign(data!());
       else if (!repeated) props.send(data!());
     };
     return (

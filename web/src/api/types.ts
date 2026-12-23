@@ -36,6 +36,8 @@ export interface HostFact {
   target_host: string;
   target_port: number;
   uname?: string;
+  /** What the machine calls itself. */
+  node?: string;
   /** The lines of /etc/os-release that name the system. */
   os_release?: string;
   connected_at?: string;

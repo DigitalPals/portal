@@ -6,7 +6,7 @@ import { Button, Dialog, Field, Icon, Segmented, toast } from "../ui";
 import { vaultKey } from "../vault/entries";
 import { canMakeKeys, makeKey } from "../vault/makeKey";
 import { cleanPrivateKey, keyDetails } from "../vault/openssh";
-import { addVaultKey, KEEP_SAFE, reopenVaultKey, saveKeyFile } from "../vault/manage";
+import { addVaultKey, FIRST_600, KEEP_SAFE, reopenVaultKey, saveKeyFile } from "../vault/manage";
 import { openOverlay } from "./overlays";
 import "../styles/vault.css";
 
@@ -142,23 +142,23 @@ function Editor(props: { reopen?: VaultKey; make?: boolean; done?: (id: string) 
 function Ready(props: Made & { done?: (id: string) => void; onClose: () => void }): JSX.Element {
   const [saved, setSaved] = createSignal(false);
   const save = () => { saveKeyFile(props.name, props.file); setSaved(true); };
+  const close = () => { const { id, done } = props; props.onClose(); done?.(id); };
   const then = () => {
-    const { id, done } = props, key = vaultKey(id);
-    props.onClose();
-    if (done) done(id);
-    else if (key) openOverlay({ kind: "palette", scope: { ask: "put", key } });
+    const key = props.done ? undefined : vaultKey(props.id);
+    close();
+    if (key) openOverlay({ kind: "palette", scope: { ask: "put", key } });
   };
   return (
-    <Dialog title={`${props.name} is in your vault`} width={500} onClose={props.onClose} onSubmit={then}
+    <Dialog title={`${props.name} is in your vault`} width={500} onClose={close} onSubmit={then}
       description={props.done ? "Your passkey opens it in every browser." : "Your passkey opens it in every browser. Put it on a host, and you sign in there without a password."}
       footer={<>
-        <Show when={!props.done}><Button onClick={props.onClose}>Done</Button></Show>
+        <Show when={!props.done}><Button onClick={close}>Done</Button></Show>
         <Button type="submit" variant="primary" icon={props.done ? undefined : "server"}>{props.done ? "Continue" : "Put on a host…"}</Button>
       </>}>
       <div class="callout" data-tone={saved() ? undefined : "warn"}>
         <Icon name={saved() ? "check" : "key"} />
         <div class="key-copy">
-          <p>{saved() ? "Before ssh uses the file, give it the mode 600." : "There is no file of this key, and nobody can recover it when you lose your passkey. A copy helps then."} {KEEP_SAFE}</p>
+          <p>{saved() ? FIRST_600 : "There is no file of this key, and nobody can recover it when you lose your passkey. A copy helps then."} {KEEP_SAFE}</p>
           <Button icon="download" autofocus onClick={save}>{saved() ? "Save it again" : "Save a copy of the key file"}</Button>
         </div>
       </div>

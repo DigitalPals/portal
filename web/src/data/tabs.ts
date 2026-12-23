@@ -128,5 +128,9 @@ roomy.addEventListener("change", () => setCanSplit(roomy.matches));
 export { canSplit };
 
 export const groupOf = (tab: Tab | undefined): Tab[] => (tab?.group ? tabs.filter((item) => item.group === tab.group) : tab ? [tab] : []);
+/** Terminals beside each other. More would be too small to work in. */
+export const MOST = 4;
+/** Another terminal fits beside this one. */
+export const mayJoin = (tab: Tab | undefined): boolean => canSplit() && tab !== undefined && groupOf(tab).length < MOST;
 /** The terminals on screen, in the order of their places. */
 export const shownTabs = createRoot(() => createMemo(() => { const tab = activeTab(); return (canSplit() || !tab ? groupOf(tab) : [tab]).map(({ id }) => id); }));

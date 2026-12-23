@@ -27,7 +27,7 @@ const needsPasskey = () => (confirmations > 0 ? undefined : json({ error: "Confi
 function answer(_method: string, path: string, body: any): Response | undefined {
   if (path === "/api/web/session") return json({ id: "u", username: "john" });
   if (path.endsWith("/confirm/start")) return json({ ...challenge, public_key: { publicKey: { challenge: "AAAA", allowCredentials: [...copies.keys()].map((id) => ({ type: "public-key", id })) } } });
-  if (path.endsWith("/confirm/finish")) { confirmations++; return json({ id: "u", username: "john" }); }
+  if (path.endsWith("/confirm/finish")) { if (!body.only_open) confirmations++; return json({ id: "u", username: "john" }); }
   if (path === "/api/account/passkeys/start") return needsPasskey() ?? json(challenge);
   if (path === "/api/account/passkeys/finish") {
     const refused = needsPasskey();

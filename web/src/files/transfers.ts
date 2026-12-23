@@ -7,7 +7,9 @@ import { tabName } from "../data/names";
 import { tabs, type Tab } from "../data/tabs";
 import { go } from "../lib/router";
 import { plural } from "../lib/text";
+import { setUploading } from "../lib/underway";
 import { errorText } from "../lib/util";
+import { closeOverlay, overlay } from "../shell/overlays";
 import { terminal } from "../terminal/registry";
 import { toast } from "../ui/toast";
 import { canType, hostName, join, numbered, quote, visible } from "./paths";
@@ -62,9 +64,10 @@ async function work(id: string): Promise<void> {
   stops.set(id, stop);
   try {
     for (let next; !stop.signal.aborted && (next = uploads.find((item) => item.tab.id === id));) {
-      await send(next, stop.signal);
-      const done = next.id;
+      const say = await send(next, stop.signal), done = next.id;
       setUploads(produce((list) => { list.splice(list.findIndex((item) => item.id === done), 1); }));
+      // Now that nothing is below the message any more, it stays where it is.
+      say();
     }
   } finally {
     setUploads((list) => list.filter((item) => item.tab.id !== id));
@@ -72,8 +75,8 @@ async function work(id: string): Promise<void> {
   }
 }
 
-/** Send the files of one upload and say how it went. The first that fails is the last that is tried: the next would fail too. */
-async function send({ id, tab, folder, files }: Upload, signal: AbortSignal): Promise<void> {
+/** Send the files of one upload. What it returns says how it went. The first that fails is the last that is tried: the next would fail too. */
+async function send({ id, tab, folder, files }: Upload, signal: AbortSignal): Promise<() => void> {
   const paths: string[] = [];
   let before = 0;
   for (const [at, item] of files.entries()) {
@@ -83,19 +86,19 @@ async function send({ id, tab, folder, files }: Upload, signal: AbortSignal): Pr
       paths.push(path);
       setArrived({ session: tab.id, folder, name: path.slice(path.lastIndexOf("/") + 1) });
     } catch (error) {
-      if (paths.length) report(tab, paths);
-      if (!signal.aborted) {
+      return () => {
+        if (paths.length) report(tab, paths);
+        if (signal.aborted) return;
         const rest = files.slice(at);
         const what = visible(item.file.name) + (rest.length > 1 ? ` and ${plural(rest.length - 1, "other file")} were` : " was");
         toast(`${what} not uploaded. ${errorText(error)}`, {
           kind: "error", action: { label: "Try again", run: () => startUpload(tab, folder, rest) },
         });
-      }
-      return;
+      };
     }
     before += item.file.size;
   }
-  report(tab, paths);
+  return () => report(tab, paths);
 }
 
 /** Resolves with the path that the file got. */
@@ -114,21 +117,22 @@ async function sendOne(id: string, folder: string, { file, replace }: UploadFile
 function report(tab: Tab, paths: string[]): void {
   const what = paths.length > 1 ? `${plural(paths.length, "file")} are` : `${visible(paths[0]!.slice(paths[0]!.lastIndexOf("/") + 1))} is`;
   const open = tabs.some((item) => item.id === tab.id);
-  toast(`${what} on ${tabName(tab)}.`, { kind: "ok", ...(open && { action: { label: paths.length > 1 ? "Type their paths" : "Type its path", run: () => typePaths(tab, paths) } }) });
+  toast(`${what} on ${tabName(tab)}.`, { kind: "ok", ...(open && { action: { label: paths.length > 1 ? "Insert their paths" : "Insert its path", run: () => typePaths(tab, paths), leads: true } }) });
 }
 
-/** Type paths in a terminal, ready for the command around them. */
+/** Put paths where somebody is writing, ready for the words around them. */
 export function typePaths(tab: Tab, paths: string[]): void {
   if (!paths.every(canType)) return toast("This name has characters that can't be typed.", { kind: "error" });
+  // The list of files would lie over it.
+  if (overlay()?.kind === "files") closeOverlay();
   go({ tab: tab.id });
-  const handle = terminal(tab.id);
-  handle?.paste(paths.map(quote).join(" ") + " ");
-  handle?.focus();
+  terminal(tab.id)?.put(paths.map(quote).join(" ") + " ");
 }
 
 const leave = (event: BeforeUnloadEvent): void => event.preventDefault();
 createRoot(() => {
   // Leaving the page would stop them.
   createEffect(() => (uploads.length ? addEventListener : removeEventListener)("beforeunload", leave));
+  createEffect(() => { setUploading(uploads.reduce((sum, { files, at }) => sum + files.length - at, 0)); });
   createEffect(() => { if (session().state === "signed-out") for (const id of [...stops.keys()]) stopUploads(id); });
 });

@@ -153,6 +153,9 @@ pub(super) struct LoginFinishRequest {
     credential: PublicKeyCredential,
     #[serde(default)]
     pub(super) device: names::Device,
+    /// Not at the sign-in: the page was locked, so its owner only wants to get in.
+    #[serde(default)]
+    pub(super) only_open: bool,
 }
 
 #[derive(Debug, Deserialize)]

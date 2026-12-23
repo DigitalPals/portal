@@ -11,8 +11,6 @@ export interface Split {
 export interface Box { left: number; top: number; width: number; height: number }
 export interface Line { axis: "x" | "y"; box: Box }
 
-/** More would be too small to work in. */
-export const MOST = 4;
 export const EVEN: Split = { direction: "row", x: 0.5, y: 0.5 };
 /** A terminal keeps some room, wherever somebody drags the line. */
 export const clamp = (part: number): number => Math.min(0.85, Math.max(0.15, part));

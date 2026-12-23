@@ -11,14 +11,17 @@ export const isQuestion = (line: string): boolean => passwordQuestion(line) !== 
  */
 export type End = "refused" | "lost" | "closed" | "exit";
 
-// The words of ssh itself, which start a line. A program on the host can print the same ones, but not as its last.
+// The words of ssh itself. It writes them where the cursor is, so mostly behind a prompt.
+const REFUSED = /Permission denied \([\w,-]+\)|Too many authentication failures/;
 const SAYS: [End, RegExp][] = [
-  ["refused", /Permission denied \([\w,-]+\)|Too many authentication failures/],
-  ["lost", /^(?:Timeout, server .+ not responding|client_loop: send disconnect|Read from remote host .+: |Connection reset by |ssh_dispatch_run_fatal: .+: (?:Broken pipe|Connection (?:timed out|reset)))/m],
-  ["closed", /^(?:Connection to .+ closed by remote host|Connection closed by )/m],
+  ["lost", /(?:Timeout, server \S+ not responding\.|client_loop: send disconnect: .+|Read from remote host \S+ .+|Connection reset by .+|ssh_dispatch_run_fatal: .+(?:Broken pipe|Connection (?:timed out|reset).*))$/],
+  ["closed", /(?:Connection to \S+ closed by remote host\.|Connection closed by \S+.*)$/],
 ];
 
-/** Why a session ended. ssh says so on its last lines, which can be wrapped on a small screen. */
+/**
+ * Why a session ended. ssh says so on its last line, which can be wrapped on a small screen. Only
+ * "Connection to web-1 closed." can come after it. A program can print the same words, but not as its last.
+ */
 export function endOf(term: Terminal): End {
   const buffer = term.buffer.active, last: string[] = [];
   let line = "";
@@ -26,11 +29,12 @@ export function endOf(term: Terminal): End {
     const now = buffer.getLine(row);
     line = (now?.translateToString(!buffer.getLine(row + 1)?.isWrapped) ?? "") + line;
     if (now?.isWrapped) continue;
-    if (line.trim()) last.unshift(line);
+    if (line.trim()) last.unshift(line.trimEnd());
     line = "";
   }
-  const text = last.join("\n");
-  return SAYS.find(([, pattern]) => pattern.test(text))?.[0] ?? "exit";
+  if (REFUSED.test(last.join("\n"))) return "refused";
+  const words = last.findLast((text) => !/^(?:Shared c|C)onnection to \S+ closed\.$/.test(text)) ?? "";
+  return SAYS.find(([, pattern]) => pattern.test(words))?.[0] ?? "exit";
 }
 
 /**

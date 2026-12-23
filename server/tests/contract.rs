@@ -261,6 +261,10 @@ fn terminal_websocket_contracts_cover_client_and_server_messages() {
         ("host", "$(id)"),
         ("host", "john\n"),
         ("host", "john\u{85}doe"),
+        // It would show as "root", with the rest turned around, or as another name.
+        ("host", "\u{202e}toor"),
+        ("host", "root\u{2060}"),
+        ("host", "root\u{e0061}"),
     ] {
         assert_invalid("terminal-start-request", start(host, user));
     }

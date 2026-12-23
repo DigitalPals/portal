@@ -4,8 +4,12 @@ import { activeTab, shownTabs, tabs } from "../data/tabs";
 import { currentTab } from "../lib/router";
 import { boxes, cover, EVEN, lines, type Line } from "../lib/split";
 import "../styles/terminal.css";
+import { setRoom } from "../ui/toast";
 import { installBrowserKeys } from "./browserKeys";
+import { roomOverTerminals } from "./room";
 import { connections, TerminalPane } from "./TerminalPane";
+
+setRoom(roomOverTerminals);
 
 /** All open terminals, stacked. Those on screen share the space; the others keep running behind them. */
 export default function TerminalDeck(): JSX.Element {

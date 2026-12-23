@@ -26,7 +26,8 @@ export type Overlay =
   | { kind: "palette"; scope?: PaletteScope }
   | { kind: "shortcuts" }
   /** `left`: what a pasted ssh command said that a host has no place for. */
-  | { kind: "host"; host?: Host; focus?: "username"; draft?: Partial<Host>; left?: string }
+  /** `then`: what the host is for, once it is saved. */
+  | { kind: "host"; host?: Host; focus?: "username"; draft?: Partial<Host>; left?: string; then?: (host: Host) => void }
   | { kind: "group"; group?: HostGroup }
   | { kind: "snippet"; snippet?: Snippet }
   /** `reopen`: a key that is in the vault but that the passkey does not open. `make`: a new one, not a file. */

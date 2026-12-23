@@ -191,7 +191,7 @@ const disk = folder(90000, {
   srv: folder(9000, { www: folder(4000, { "index.html": text("<h1>Hello</h1>\n", 4000) }), slow: folder(10, {}, { late: 2500 }), many: folder(30, Object.fromEntries(Array.from({ length: 5000 }, (_, n) => [`frame-${n + 1}.png`, file(20_000 + (n * 7919) % 900_000, n)]))) }),
   var: folder(9000, { log: folder(1, { syslog: file(2_140_332, 1), "auth.log": file(88_120, 4) }) }),
 });
-const FAILURES = { session: [404, "This session has ended, so its files are out of reach."], "no-sftp": [502, "This host has no SFTP server, and Portal needs one for files."], missing: [404, "There is no such file or folder on the host."], denied: [403, "You have no permission for this on the host."], exists: [409, "Something with this name is there already."], "not-a-file": [409, "This is not a file that can be downloaded or replaced."], "sign-in": [409, "Nobody has signed in to the host in this terminal yet."], folder: [409, "Portal does not know in which folder the shell is."], ticket: [404, "This download link works once and only for a minute. Click the file again."] };
+const FAILURES = { session: [404, "This session has ended, so its files are out of reach."], "no-sftp": [502, "This host has no SFTP server, and Portal needs one for files."], missing: [404, "There is no such file or folder on the host."], denied: [403, "You have no permission for this on the host."], exists: [409, "Something with this name is there already."], "not-a-file": [409, "This is not a file that can be downloaded or replaced."], link: [409, "This name is a link on the host, and Portal does not replace links. Upload to the folder that it leads to, or use another name."], "sign-in": [409, "Nobody has signed in to the host in this terminal yet."], folder: [409, "Portal does not know in which folder the shell is."], ticket: [404, "This download link works once and only for a minute. Click the file again."] };
 const tickets = new Map();
 
 /** The whole path, and what is there. */
@@ -240,6 +240,7 @@ async function files(req, url, session, body, send) {
     return send(200, { path });
   }
   if (item && url.searchParams.get("replace") !== "true") throw "exists";
+  if (item?.kind === "link") throw "link";
   const chunks = [];
   for await (const chunk of req) { chunks.push(chunk); await wait(chunk.length / 10_000); }
   if (/full/.test(name)) return send(507, { error: "The host could not save the file. Its disk may be full.", code: "failed" });
@@ -374,6 +375,7 @@ createServer(async (req, res) => {
   const found = id && sessions.find((item) => item.session_id === id);
   if (id && /\/files(\/|$)/.test(url.pathname)) {
     return files(req, url, found, body, send).catch((code) => {
+      if (code?.code === "ECONNRESET") return; // the browser left during an upload
       if (!FAILURES[code]) throw code;
       req.resume();
       send(FAILURES[code][0], { error: FAILURES[code][1], code });

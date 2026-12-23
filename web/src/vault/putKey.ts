@@ -73,7 +73,7 @@ export async function putOnHost(key: VaultKey, host: Host): Promise<void> {
   } catch (error) {
     return didNot(key, host.name, error);
   }
-  await put(id, key, line);
+  await put(id, key, line, host);
 }
 
 /** From a terminal: the owner has signed in there, or is about to. */
@@ -86,10 +86,11 @@ export async function putFromTab(key: VaultKey, tab: Tab): Promise<void> {
 
 export const placeOf = (tab: Tab): string => hostOf(tab)?.name ?? address(tab.target);
 
-async function put(id: string, key: VaultKey, line: string): Promise<void> {
+/** `asked`: the host that was chosen. Two can have the same address, and the terminal can be of the other one. */
+async function put(id: string, key: VaultKey, line: string, asked?: Host): Promise<void> {
   const tab = tabs.find((item) => item.id === id);
   if (!tab) return;
-  const { hostId } = tab, target = { ...tab.target }, place = placeOf(tab);
+  const hostId = asked?.id ?? tab.hostId, target = { ...tab.target }, place = asked?.name ?? placeOf(tab);
   const mark = (name?: string) => setUnderway((all) => { const next = new Map(all); if (name) next.set(id, name); else next.delete(id); return next; });
   mark(key.name);
   try {
@@ -103,16 +104,16 @@ async function put(id: string, key: VaultKey, line: string): Promise<void> {
   const host = findHost(hostId);
   // Somebody can have changed the host meanwhile, or never saved it.
   if (!host || address(host) !== address(target)) {
-    toast(`${key.name} is on ${place} now. Save the host to sign in with it next time.`, { kind: "ok", action: {
-      label: "Save host", run: () => openOverlay({ kind: "host", draft: { ...target, auth: { type: "public_key", vault_key_id: key.id } } }),
+    toast(`The key ${key.name} is on ${place}. Save the host to sign in with it next time.`, { kind: "ok", action: {
+      label: "Save host", run: () => openOverlay({ kind: "host", draft: { ...target, auth: { type: "public_key", vault_key_id: key.id } } }), leads: true,
     } });
     return;
   }
   try {
     await saveHost({ ...plain(host), auth: { type: "public_key", vault_key_id: key.id } }, host);
   } catch (error) {
-    toast(`${key.name} is on ${place} now, but the host still signs in as before. ${errorText(error)}`, { kind: "error" });
+    toast(`The key ${key.name} is on ${place}, but you still sign in as before. ${errorText(error)}`, { kind: "error" });
     return;
   }
-  toast(`${key.name} is on ${place} now, and signs in there from now on.`, { kind: "ok", action: { label: "Try it", run: () => connect(findHost(host.id) ?? host) } });
+  toast(`The key ${key.name} is on ${place}. You sign in with it from now on.`, { kind: "ok", action: { label: "Try it", run: () => connect(findHost(host.id) ?? host), leads: true } });
 }

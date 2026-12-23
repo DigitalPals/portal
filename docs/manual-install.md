@@ -79,8 +79,12 @@ sudo systemctl reload portal-sessions
 The terminals stay open, and browsers return to them by themselves. A terminal keeps the `ssh` that it was started with,
 so after a security update of OpenSSH, end your terminals and open them again.
 
-Use `install`, as above, and not `cp`: that can't replace a program that is running. Without the `reload` everything
-works too, but `portal-sessions` keeps running the old version. `portal doctor` tells when that is so:
+Use `install`, as above, and not `cp`: that can't replace a program that is running. When the new program can't run on
+this server, for example because it was built on a newer system, `portal` does not come up again. Your terminals stay
+open: put the old program back and restart `portal`.
+
+Without the `reload` everything works too, but `portal-sessions` keeps running the old version. `portal doctor` tells
+when that is so:
 
 ```sh
 sudo -u portal env PORTAL_KEEPER=required portal doctor
@@ -132,8 +136,14 @@ write `runuser -u portal --` instead of `sudo -u portal`.
 
    Then open a terminal, run `sudo systemctl restart portal`, and see it come back.
 
-From now on, update as described [above](#updating). To go back to how it was, remove `sessions.conf`, run
-`sudo systemctl daemon-reload` and `sudo systemctl restart portal`, and then `sudo systemctl stop portal-sessions`.
+From now on, update as described [above](#updating). To go back to how it was, remove `sessions.conf` and run these. They
+end the terminals that are open:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl stop portal-sessions
+sudo systemctl restart portal
+```
 
 ## Settings
 
@@ -167,7 +177,7 @@ removed for good at the first start: remote desktops (VNC) with their passwords,
 forwarding, key files on a computer, and the theme and text size of the desktop app. Hosts that used a key file or an
 agent now use your default key.
 
-A vault key that the desktop app encrypted is marked *Locked* in the vault. Choose its key file once, or delete it.
+A vault key that the desktop app encrypted is marked *Needs its key file* in the vault. Choose its key file once, or delete it.
 
 1. Stop the old service and make a copy of its data. The names can differ on your server:
 

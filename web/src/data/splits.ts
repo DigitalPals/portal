@@ -1,9 +1,9 @@
 import { batch } from "solid-js";
 import { createStore } from "solid-js/store";
 import { currentTab, go } from "../lib/router";
-import { boxes, clamp, EVEN, MOST, neighbour, type Direction, type Side, type Split } from "../lib/split";
+import { boxes, clamp, EVEN, neighbour, type Direction, type Side, type Split } from "../lib/split";
 import { readStorage, writeStorage } from "../lib/util";
-import { activeTab, arrange, canSplit, groupOf, shownTabs, tabs, type Tab } from "./tabs";
+import { activeTab, arrange, groupOf, MOST, shownTabs, tabs, type Tab } from "./tabs";
 
 // Terminals beside each other: tabs with the same group. How they lie belongs to this
 // browser tab, like the tabs themselves.
@@ -16,7 +16,6 @@ const save = () => writeStorage(sessionStorage, KEY, Object.fromEntries(Object.e
 export interface Beside { tab: string; direction: Direction; before?: boolean }
 
 export const splitOf = (tab: Tab | undefined): Split => (tab?.group && splits[tab.group]) || EVEN;
-export const mayJoin = (tab: Tab | undefined): boolean => canSplit() && tab !== undefined && groupOf(tab).length < MOST;
 
 /** Put a tab on screen beside another one. It leaves the group that it was in, or gets another place in it. */
 export function joinTab(id: string, { tab: other, direction, before }: Beside): void {

@@ -51,7 +51,7 @@
 .transfer progress::-webkit-progress-value { background: var(--accent); transition: width 100ms linear; }
 .transfer progress::-moz-progress-bar { background: var(--accent); }
 .files > .transfer { padding: 10px 20px 14px; border-top: 1px solid var(--line); }
-.term-corner > .transfer { width: 260px; padding: 9px 9px 13px 13px; border-radius: 10px; background: var(--surface); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: toast-in 200ms var(--ease); }
+.term-corner .transfer { width: 260px; padding: 9px 9px 13px 13px; border-radius: 10px; background: var(--surface); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: toast-in 200ms var(--ease); }
 
 @media (hover: none) { .files-row > .icon-btn { opacity: 1; } }
 @media (max-width: 720px) {
@@ -70,7 +70,6 @@
   .files-row > .icon-btn .icon { width: 16px; height: 16px; }
   .files-row > .rename { grid-area: 1 / 2 / -1 / -1; max-width: none; height: 36px; font-size: 16px; }
   .files-row > .skeleton { grid-row: 1 / -1; }
-  .term-corner > .transfer { width: auto; }
   .files-tray { flex-wrap: wrap; padding: 12px 16px; }
   .files-tray p { flex-basis: 100%; }
   .files-tray .btn { flex: 1; }

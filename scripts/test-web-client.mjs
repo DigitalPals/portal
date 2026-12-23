@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { userInfo } from "node:os";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { openChromium, sleep } from "./chromium.mjs";
 
@@ -180,10 +180,10 @@ try {
   const note = "it's a note.txt", contents = `Buy milk: ${randomBytes(8).toString("hex")}\n`;
   const arrives = async (path) => { for (let i = 0; i < 100 && !existsSync(path); i++) await sleep(100); return readFileSync(path, "utf8"); };
   writeFileSync(join(here, note), contents);
-  // The account's own shell may have another idea of the title.
-  await type(`cd '${there}'; exec sh -c "printf '\\033]2;me@host: ${there}\\007'; exec sh"`);
+  // The account's own shell may have another idea of the title. Another name than its own would be another machine.
+  await type(`cd '${there}'; exec sh -c "printf '\\033]2;me@${hostname()}: ${there}\\007'; exec sh"`);
   await enter();
-  await waitFor("document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith('me@host')", "the title of the window");
+  await waitFor(`document.querySelector('.tab[aria-selected=true]')?.innerText.startsWith(${js(`me@${hostname()}`)})`, "the title of the window");
   for (const kind of ["dragEnter", "dragOver", "drop"]) await page("Input.dispatchDragEvent", { type: kind, x: 640, y: 400, data: { items: [], files: [join(here, note)], dragOperationsMask: 1 } });
   await see("Upload here");
   await waitFor("document.querySelector('.files-path')?.innerText.includes('on the host')", "the folder of the shell");
@@ -193,7 +193,9 @@ try {
   check(await arrives(join(there, note)) === contents && readdirSync(there).length === 1, "then it is on the host, and nothing else is");
   await connected();
   await type("cat ");
-  await click("Type its path");
+  // A tap that comes with a message was meant for something else.
+  await sleep(450);
+  await click("Insert its path");
   await enter();
   check(await printed(contents.trim()), "its path is typed so that the shell reads it as one word");
   await page("Page.setDownloadBehavior", { behavior: "allow", downloadPath: back });

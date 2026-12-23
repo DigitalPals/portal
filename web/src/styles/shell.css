@@ -98,7 +98,7 @@
   .app[data-terminal] .tab-home { display: grid; position: relative; }
   /* The way to the other sessions says that one of them needs the owner, also when its tab is out of sight. */
   .app:has(.bottom-nav .dot) .tab-home::before { content: ""; position: absolute; inset: 6px 4px auto auto; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
-  .bottom-nav .nav-item { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0; font-size: 11px; background: none; }
+  .bottom-nav .nav-item { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0; font-size: min(11px, 3.9vw); background: none; }
   .bottom-nav .nav-item[aria-current="page"] { color: var(--accent); }
   .bottom-nav .nav-item { position: relative; }
   .bottom-nav .nav-item > .dot { top: 0; left: calc(50% + 5px); }
@@ -117,8 +117,14 @@
   .banner { visibility: visible; position: fixed; bottom: calc(68px + env(safe-area-inset-bottom)); left: 50%; translate: -50%; height: 34px; margin: 0; padding: 0 15px; border-radius: 17px; z-index: 3; background: color-mix(in srgb, var(--warn) 13%, var(--surface)); box-shadow: var(--shadow), 0 0 0 1px var(--border); }
   .banner-text { display: inline; }
   .app[data-terminal] .banner { display: none; }
-  .toasts { inset: auto 16px calc(70px + env(safe-area-inset-bottom)) 16px; }
+  .toasts { inset: auto 16px max(70px + env(safe-area-inset-bottom), var(--floor) + 10px) 16px; }
+  .toasts[data-top] { inset: calc(52px + env(safe-area-inset-top)) 16px auto; }
+  /* One at a time over a terminal or a form. The one before shows when it goes. */
+  :is(.app[data-terminal], .dialog) .toast:not(:last-child) { display: none; }
 }
+
+/* A phone with its text twice as large */
+@media (max-width: 300px) { .page-head { flex-wrap: wrap; height: auto; padding-block: 10px; } .page-head > .row { flex-wrap: wrap; margin-left: 0; } }
 
 /* Sign-in and other full-screen states */
 .gate { position: relative; display: grid; place-content: center; justify-items: center; gap: 10px; height: 100dvh; padding: 24px; text-align: center; }

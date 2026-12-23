@@ -102,7 +102,8 @@ export function noteUse(asked: Asked, machine: Parameters<typeof placeOf>[1], id
 export function fittingPassword(asked: Asked, machine: Parameters<typeof placeOf>[1], host: Host | undefined): VaultPassword | undefined {
   if (asked.elsewhere) return undefined;
   const place = placeOf(asked, machine), auth = host?.auth, all = vaultPasswords();
-  const own = asked.kind === "password" && auth?.type === "password" ? vaultPassword(auth.vault_password_id) : undefined;
+  // The host can have moved since this terminal was opened. Its password is for where it is now.
+  const own = auth?.type === "password" && asked.kind === "password" && placeOf(asked, host!) === place ? vaultPassword(auth.vault_password_id) : undefined;
   const [first] = all, belongs = (id: string) => hostsUsingPassword(id).length > 0 || used().some(([name, ids]) => name !== place && ids.includes(id));
   return own ?? vaultPassword(usedAt(place)[0]) ?? (asked.kind === "password" && first && all.length === 1 && !belongs(first.id) ? first : undefined);
 }

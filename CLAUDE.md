@@ -61,6 +61,9 @@ server/
 │       ├── account.rs, names.rs  # Passkeys and browsers in the settings
 │       ├── cut_over.rs  # Cleans the data of Portal Hub, once
 │       ├── vault_passkeys.rs  # The vault secret as each passkey sealed it
+│       ├── activity/, alerts/  # What programs say in their output, and messages to the owner's devices (Web Push)
+│       ├── connection.rs    # The SSH connection of a running session, for everything next to its terminal
+│       ├── files.rs, sftp.rs, install_key.rs, facts.rs  # Files, a key for a host, what is known about hosts
 │       ├── known_hosts.rs, output.rs, pacing.rs  # Host keys, recorded output, flow control
 │       └── client.rs    # Serves the web client
 └── tests/               # Real processes: sshd, dtach, WebSockets
@@ -75,7 +78,7 @@ docs/                    # server.md, api.md, manual-install.md
    uses a vault key, the private key that it decrypted in the browser.
 2. The server checks the target, asks the browser about an unknown or changed host key, and starts `ssh` inside `dtach`.
    With `PORTAL_KEEPER=required` it asks `portal keep` to start it, so that the session outlives the web server.
-3. The key is in a private temporary file while the session uses it. `script` records the output.
+3. The key is in a private temporary file while `ssh` signs in with it. `script` records the output.
 4. Closing the socket only detaches. The same ID attaches again; `exit` ends the session.
 
 ### Sign-in and vault

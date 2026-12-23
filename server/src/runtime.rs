@@ -307,15 +307,10 @@ pub fn terminate_socket(path: &Path) -> Result<bool> {
         let Ok(before) = fs::read_to_string(proc_dir.join("stat")) else {
             continue;
         };
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                continue;
-            }
-            return Err(error).context("safe session termination requires Linux pidfd support");
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let process = match Process::open(pid) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+            process => process.context("safe session termination requires Linux pidfd support")?,
+        };
         let Ok(after) = fs::read_to_string(proc_dir.join("stat")) else {
             continue;
         };
@@ -339,31 +334,41 @@ pub fn terminate_socket(path: &Path) -> Result<bool> {
         if owner.is_some() {
             bail!("session socket has ambiguous process ownership");
         }
-        owner = Some(fd);
+        owner = Some(process);
     }
-    let Some(fd) = owner else {
+    let Some(owner) = owner else {
         if !live_socket(path) {
             return Ok(false);
         }
         bail!("could not verify the dtach session socket owner");
     };
-    if unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            libc::SIGTERM,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    } != 0
-    {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        return Err(error.into());
+    match owner.signal(libc::SIGTERM) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        sent => Ok(sent.map(|()| true)?),
     }
-    Ok(true)
+}
+
+/// A process itself (pidfd), and not its number, which another process can have a moment later.
+pub struct Process(OwnedFd);
+
+impl Process {
+    pub fn open(pid: i32) -> std::io::Result<Self> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// Fails with `ESRCH` once it has ended. Signal 0 only looks whether this is allowed.
+    pub fn signal(&self, signal: i32) -> std::io::Result<()> {
+        let nothing = std::ptr::null::<libc::siginfo_t>();
+        let fd = self.0.as_raw_fd();
+        if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, signal, nothing, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn process_start_time(stat: &str) -> Result<&str> {
@@ -374,25 +379,8 @@ fn process_start_time(stat: &str) -> Result<&str> {
 }
 
 pub fn check_process_signaling() -> Result<()> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    // Signal 0 only checks permission/existence; it does not deliver a signal.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            0,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    let own = i32::try_from(std::process::id())?;
+    Ok(Process::open(own)?.signal(0)?)
 }
 
 /// `ssh` reads its key once, to sign in. A host that takes longer than this has failed.
@@ -666,6 +654,28 @@ mod tests {
         // Without a keeper no session outlives the server, so nothing stays.
         clear_identities(&fixture.0, false).unwrap();
         assert_eq!(fs::read_dir(&keys).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_process_ends_whatever_it_does_with_signals() {
+        use std::os::unix::process::ExitStatusExt;
+        // It ignores the signals that ask, as a `dtach` that is stuck does.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' HUP TERM; echo ready; exec sleep 60"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Process::open(child.id() as i32).unwrap();
+        let mut ready = [0; 5];
+        let output = child.stdout.as_mut().unwrap();
+        output.read_exact(&mut ready).unwrap();
+        process.signal(libc::SIGHUP).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        process.signal(libc::SIGKILL).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        // Its number is free now, so whoever has it is somebody else.
+        let error = process.signal(libc::SIGKILL).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 
     #[test]

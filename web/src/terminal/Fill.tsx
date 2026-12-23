@@ -13,6 +13,8 @@ import { ClosedKey } from "../vault/client";
 import { isClosed } from "../vault/closed";
 import { fittingPassword, noteUse, passwordChoices, proofOf, readPassword, vaultPasswords } from "../vault/passwords";
 import { keyUnderway } from "../vault/putKey";
+import { elsewhere, goOn } from "../files/shell";
+import { visible } from "../files/paths";
 import { watchQuestions, type PasswordQuestion } from "./question";
 import "../styles/fill.css";
 
@@ -29,7 +31,8 @@ const TOO_SOON = 400;
 
 type Send = (data: string | Uint8Array<ArrayBuffer>) => void;
 
-export default function Fill(props: { tab: Tab; term: Terminal; send: Send }): JSX.Element {
+/** `moved`: what stands at the bottom of the terminal takes another place than before. */
+export default function Fill(props: { tab: Tab; term: Terminal; send: Send; moved: () => void }): JSX.Element {
   const { tab, term } = props;
   const [question, setQuestion] = createSignal<PasswordQuestion>();
   const [bottom, setBottom] = createSignal(0);
@@ -39,7 +42,7 @@ export default function Fill(props: { tab: Tab; term: Terminal; send: Send }): J
   const some = createMemo(() => vaultPasswords().length > 0);
   createEffect(() => {
     if (!some()) return;
-    watch = watchQuestions(term, tab.target, setQuestion);
+    watch = watchQuestions(term, tab.target, setQuestion, { gone: () => elsewhere(tab.id), go: () => goOn(tab.id) });
     onCleanup(() => { watch!.stop(); watch = undefined; setQuestion(undefined); });
   });
   const asked = createMemo(() => (tab.status === "connected" ? question() : undefined));
@@ -51,13 +54,19 @@ export default function Fill(props: { tab: Tab; term: Terminal; send: Send }): J
   const settle = () => {
     const screen = anchor.parentElement?.querySelector<HTMLElement>(".xterm-screen");
     if (!screen) return;
-    const { cursorY } = term.buffer.active, line = screen.clientHeight / term.rows, { top } = anchor.getBoundingClientRect(), edge = top - screen.getBoundingClientRect().top;
+    const { cursorY } = term.buffer.active, line = screen.clientHeight / term.rows, edge = anchor.getBoundingClientRect().top - screen.getBoundingClientRect().top;
     const room = edge - (cursorY + 1) * line, height = stack.offsetHeight, next = room >= height + 20 ? 12 : edge - cursorY * line + 8;
     setBottom(next);
-    // Messages stand in this corner too. They come and go, but the names on the button have to be readable.
-    if (asked() && stack.checkVisibility()) document.documentElement.style.setProperty("--over-offer", `${innerHeight - top + next + height + 8}px`);
+    // Uploads and messages stand in this corner too. They come and go, but the names on the button have to be readable.
+    anchor.parentElement!.style.setProperty("--offer", `${next + height}px`);
+    // Once it is there.
+    queueMicrotask(props.moved);
   };
-  createEffect(() => { if (asked() || key()) { fitting(); settle(); } });
+  createEffect(() => {
+    if (!asked() && !key()) return props.moved();
+    fitting();
+    settle();
+  });
   const resized = term.onResize(() => queueMicrotask(settle));
   onCleanup(() => resized.dispose());
 
@@ -100,7 +109,7 @@ function Offer(props: { tab: Tab; question: PasswordQuestion; fitting: VaultPass
       line.fill(0);
       if (!question.elsewhere) noteUse(question, target, id);
     } catch (error) {
-      toast(errorText(error), { kind: "error", ...(error instanceof ClosedKey && { action: { label: "Type it in again", run: () => openOverlay({ kind: "vault-password", id }) } }) });
+      toast(errorText(error), { kind: "error", ...(error instanceof ClosedKey && { action: { label: "Type it in again", run: () => openOverlay({ kind: "vault-password", id }), leads: true } }) });
     } finally {
       password?.fill(0);
       setBusy(false);
@@ -110,7 +119,7 @@ function Offer(props: { tab: Tab; question: PasswordQuestion; fitting: VaultPass
   const items = (): MenuItem[] => [
     ...passwordChoices(question, target).map((entry): MenuItem => {
       const locked = isClosed(proofOf(entry));
-      return { label: entry.name, icon: locked ? "lock" : "password", hint: locked ? "Locked" : undefined, disabled: locked, onSelect: () => void type(entry) };
+      return { label: entry.name, icon: locked ? "lock" : "password", hint: locked ? "Can't be opened" : undefined, disabled: locked, onSelect: () => void type(entry) };
     }),
     "separator",
     { label: "Add a password…", icon: "plus", onSelect: () => openOverlay({ kind: "vault-password" }) },
@@ -137,14 +146,17 @@ function Offer(props: { tab: Tab; question: PasswordQuestion; fitting: VaultPass
   const shortcut = isMac ? "Meta+Enter" : "Control+Shift+Enter";
   const name = () => hostOf(tab)?.name ?? target.hostname;
   const Mark = () => <Show when={busy()} fallback={<Icon name="password" size={18} />}><Spinner /></Show>;
-  const Where = () => <small class="mono">{address(target)}</small>;
+  /** Somebody with a stolen sign-in can change the list of hosts, so this has to be readable. */
+  const Where = () => <small class="mono">{visible(address(target))}</small>;
   return (
     // Without this the button takes the focus, and on a phone the keyboard closes.
     <div class="fill-offer" ref={box} on:mousedown={(event: MouseEvent) => event.preventDefault()}>
       <Show when={props.fitting} fallback={
         <button type="button" class="fill-type" ref={(node) => { more = node; main = undefined; }} aria-busy={busy() || undefined} aria-keyshortcuts={shortcut} aria-haspopup="menu" aria-expanded={menu.isOpen()} onClick={choose}>
           <Mark />
-          <span class="fill-what"><span>Choose a password to type on <strong>{name()}</strong></span><Where /></span>
+          <Show when={question.elsewhere} fallback={<span class="fill-what"><span>Choose a password to type on <strong>{name()}</strong></span><Where /></span>}>
+            <span class="fill-what"><span>Choose a password to type</span><small>Another machine than <strong>{name()}</strong> may be asking</small></span>
+          </Show>
           <kbd>{KEYS}</kbd>
         </button>
       }>

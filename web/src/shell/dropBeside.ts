@@ -1,5 +1,5 @@
-import { joinTab, mayJoin, splitOf, type Beside } from "../data/splits";
-import { groupOf, tabs, tabsByUse, type Tab } from "../data/tabs";
+import { joinTab, splitOf, type Beside } from "../data/splits";
+import { groupOf, mayJoin, tabs, tabsByUse, type Tab } from "../data/tabs";
 import { currentTab, go } from "../lib/router";
 import { boxes, cover, EVEN, half } from "../lib/split";
 import type { Below } from "./dragTab";

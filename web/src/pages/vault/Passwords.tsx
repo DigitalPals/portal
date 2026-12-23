@@ -39,7 +39,7 @@ export function Passwords(props: { entries: VaultPassword[] }): JSX.Element {
     <section class="section">
       <h2 class="section-title">Passwords<span class="muted">{props.entries.length}</span></h2>
       <ul class="rows"><For each={props.entries}>{(entry) => <PasswordRow entry={entry} />}</For></ul>
-      <Show when={locked()}><p class="vault-note">Your passkey can't open the passwords marked Locked: they were added before a passkey reset. Type them in again, or delete them.</p></Show>
+      <Show when={locked()}><p class="vault-note">Your passkey can't open every password: some were added before a passkey reset. Type those in again, or delete them.</p></Show>
       <p class="vault-note">When a terminal asks for a password, a button offers these. Portal never types one by itself. It can't read them, and nobody can recover them without your passkey, so know them, or keep them somewhere else too.</p>
     </section>
   );
@@ -94,7 +94,7 @@ function PasswordRow(props: { entry: VaultPassword }): JSX.Element {
       <span class="vault-icon"><Icon name="password" size={16} /></span>
       <div class="lines">
         <Show when={mode() === "rename"} fallback={
-          <span class="vault-name"><strong title={props.entry.name}>{newName() ?? props.entry.name}</strong><Show when={locked()}><span class="badge" data-tone="warn" title="Your passkey can't open this password. Type it in again.">Locked</span></Show></span>
+          <span class="vault-name"><strong title={props.entry.name}>{newName() ?? props.entry.name}</strong><Show when={locked()}><span class="badge" data-tone="warn" title="Your passkey can't open this password. Type it in again.">Can't be opened</span></Show></span>
         }>
           <RenameInput label="Password name" value={props.entry.name} maxLength={120} onSave={rename} onCancel={() => { setMode(undefined); more.focus({ preventScroll: true }); }} />
         </Show>

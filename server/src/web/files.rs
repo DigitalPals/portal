@@ -111,10 +111,10 @@ const NOT_A_FILE: Problem = Problem::new(
     "not-a-file",
     "This is not a file that can be downloaded or replaced.",
 );
-const FOREIGN_LINK: Problem = Problem::new(
+const LINK: Problem = Problem::new(
     StatusCode::CONFLICT,
-    "foreign-link",
-    "This name is a link that another user of the host made, so Portal does not follow it.",
+    "link",
+    "This name is a link on the host, and Portal does not replace links. Upload to the folder that it leads to, or use another name.",
 );
 const NOT_SAVED: Problem = Problem::new(
     StatusCode::INSUFFICIENT_STORAGE,
@@ -539,7 +539,7 @@ async fn receive(
     let mut unfinished = None;
     let result = tokio::select! {
         biased;
-        () = login.over(&state) => Err(HALF_A_FILE),
+        () = login.ended(&state) => Err(HALF_A_FILE),
         () = stopping(&state) => Err(RESTARTING),
         result = store(&state, &login, session_id, &query, size, &mut body, &mut unfinished) => result,
     };
@@ -586,7 +586,7 @@ async fn store(
 
     let mut detail = about(session_id, &host, &place.path);
     detail["size"] = size.into();
-    detail["replaced"] = place.taken.into();
+    detail["replaced"] = place.old.is_some().into();
     audit(state, "file_upload", &login.user_id, detail);
     Ok(Uploaded { path, size })
 }
@@ -595,50 +595,27 @@ async fn store(
 #[derive(Debug, PartialEq, Eq)]
 struct Place {
     path: String,
-    /// Something is there and makes room.
-    taken: bool,
-    /// The file that is there now.
+    /// The file that is there now, and that makes room.
     old: Option<Attributes>,
 }
 
 impl Place {
     async fn find(sftp: &Sftp, path: &str, replace: bool) -> Result<Self> {
         new_place(path)?;
-        let (entry, file) = tokio::join!(sftp.link_stat(path), sftp.stat(path));
-        let mut place = Self {
-            path: path.to_string(),
-            taken: true,
-            old: None,
+        let old = match sftp.link_stat(path).await {
+            Err(Trouble::Missing) => None,
+            about => Some(about?),
         };
-        let entry = match entry {
-            Err(Trouble::Missing) => {
-                place.taken = false;
-                return Ok(place);
-            }
-            entry => entry?,
-        };
-        if !replace {
-            return Err(EXISTS);
+        match old.as_ref().map(Attributes::kind) {
+            Some(_) if !replace => return Err(EXISTS),
+            // Never to where a link leads. In a folder like /tmp somebody else can have made it,
+            // and turn it to any file of the owner between two looks at it.
+            Some(Kind::Link) => return Err(LINK),
+            None | Some(Kind::File) => {}
+            Some(_) => return Err(NOT_A_FILE),
         }
-        let file = match file {
-            // A link that leads nowhere only makes room.
-            Err(Trouble::Missing) => return Ok(place),
-            file => file?,
-        };
-        if file.kind() != Kind::File {
-            return Err(NOT_A_FILE);
-        }
-        if entry.kind() == Kind::Link {
-            // The link stays, and the file that it leads to is replaced. Not when a stranger
-            // made that link, for example in /tmp: it could lead to any file of the owner.
-            let user = |attributes: &Attributes| attributes.owner.map(|(user, _)| user);
-            if user(&entry) != Some(0) && user(&entry) != user(&file) {
-                return Err(FOREIGN_LINK);
-            }
-            place.path = sftp.real_path(path).await?;
-        }
-        place.old = Some(file);
-        Ok(place)
+        let path = path.to_string();
+        Ok(Self { path, old })
     }
 
     /// A free name in the same folder that no list shows.
@@ -650,7 +627,7 @@ impl Place {
 
     /// Give the complete file its name.
     async fn fill(&self, sftp: &Sftp, hidden: &str) -> Result<()> {
-        if self.taken {
+        if self.old.is_some() {
             let spare = self.beside("replaced")?;
             return Ok(sftp.replace(hidden, &self.path, &spare).await?);
         }
@@ -669,28 +646,41 @@ async fn write_file(
     body: &mut BodyDataStream,
 ) -> Result<()> {
     let sftp = &hidden.sftp;
-    // The new contents of a private file are private from the start. Bits that lend the
-    // rights of the owner to others were for the old contents.
+    // While it is being written it is for its owner only, when it takes the place of another
+    // file. That one tells afterwards who else may read it.
     let old = place.old.as_ref();
-    let permissions = old.and_then(|old| Some(old.permissions? & 0o777));
-    let created = sftp.create(&hidden.path, permissions).await;
+    let private = old.and_then(|old| Some(old.permissions? & 0o700));
+    let created = sftp.create(&hidden.path, private).await;
     let file = hidden.file.insert(created.map_err(saving)?);
     if pour(sftp, file, body).await? != size {
         return Err(HALF_A_FILE);
     }
     if let Some(old) = old {
-        // Best effort: only root can give a file to somebody else. It was never open to
-        // more people than the old one.
         let keep = |owner, permissions| Attributes {
             owner,
             permissions,
             ..Attributes::default()
         };
+        // Only root can give a file to somebody else, and others only to their own groups.
         let _ = sftp.change(file, &keep(old.owner, None)).await;
-        let _ = sftp.change(file, &keep(None, permissions)).await;
+        let new = sftp.file_stat(file).await.unwrap_or_default();
+        let _ = sftp.change(file, &keep(None, rights(old, &new))).await;
     }
     // Some servers only say here that not everything was written.
     sftp.close(file).await.map_err(saving)
+}
+
+/// What others may do with a new file that takes the place of `old`: never more than before.
+/// Bits that lend the rights of the owner were for the old contents. The rights of a group
+/// were for that group, and the new file can be in another one.
+fn rights(old: &Attributes, new: &Attributes) -> Option<u32> {
+    let group = |file: &Attributes| file.owner.map(|(_, group)| group);
+    let others = if group(old) == group(new) {
+        0o777
+    } else {
+        0o707
+    };
+    Some(old.permissions? & others)
 }
 
 /// The protocol has no word for a full disk.
@@ -825,9 +815,13 @@ async fn download(
 ) -> Result<Response, Response> {
     let login = browser::linked_from_page(&state, &headers)?;
     let order = state.downloads.take(&ticket, &login).ok_or(NO_TICKET)?;
+    if !order.login.is_open(&state) {
+        return Err(browser::signed_out());
+    }
+    // It can wait for others for a long time, and nobody touches a phone meanwhile.
     let opened = tokio::select! {
         biased;
-        () = order.login.over(&state) => return Err(browser::signed_out()),
+        () = order.login.ended(&state) => return Err(browser::signed_out()),
         opened = open(&state, &order) => opened?,
     };
     let size = opened.size;
@@ -843,7 +837,7 @@ async fn download(
     tokio::spawn(async move {
         tokio::select! {
             biased;
-            () = order.login.over(&state) => {}
+            () = order.login.ended(&state) => {}
             () = stopping(&state) => {}
             () = parts.closed() => {}
             _ = send(&opened, &parts) => {}
@@ -1118,26 +1112,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_link_is_only_followed_when_the_owner_of_the_file_or_root_made_it() {
-        for (maker, follows) in [(1000, true), (0, true), (1001, false)] {
+    async fn an_upload_never_goes_where_a_link_leads() {
+        for (permissions, found) in [
+            (0o100600, None),
+            (0o120777, Some(LINK)),
+            (0o040755, Some(NOT_A_FILE)),
+            (0o010644, Some(NOT_A_FILE)),
+        ] {
             let sftp = pretend(move |asked| match asked {
-                Asked::LinkStat => about(maker, 0o120777),
-                Asked::Stat => about(1000, 0o100600),
-                Asked::RealPath(_) => Said::Path("/home/john/.bashrc"),
+                Asked::LinkStat => about(1000, permissions),
+                // Where it leads is not even asked: that can be another place a moment later.
+                Asked::Stat | Asked::RealPath(_) => panic!("{asked:?}"),
                 _ => Said::Status(4),
             });
             let place = Place::find(&sftp, "/tmp/report", true).await;
-            if follows {
-                let place = place.unwrap();
-                assert_eq!(place.path, "/home/john/.bashrc");
-                assert!(place.taken && place.old.is_some());
-                let hidden = place.beside("upload").unwrap();
-                assert!(hidden.starts_with("/home/john/.portal-upload-"));
-            } else {
-                assert_eq!(place, Err(FOREIGN_LINK));
-            }
+            assert_eq!(place.err(), found, "{permissions:o}");
             assert_eq!(Place::find(&sftp, "/tmp/report", false).await, Err(EXISTS));
         }
+    }
+
+    #[test]
+    fn a_new_file_is_never_open_to_more_people_than_the_old_one() {
+        let file = |group: Option<u32>, permissions: Option<u32>| Attributes {
+            owner: group.map(|group| (1000, group)),
+            permissions,
+            ..Attributes::default()
+        };
+        let old = file(Some(50), Some(0o104754));
+        assert_eq!(rights(&old, &file(Some(50), None)), Some(0o754));
+        // Those of the group were for another group.
+        assert_eq!(rights(&old, &file(Some(100), None)), Some(0o704));
+        assert_eq!(rights(&old, &file(None, None)), Some(0o704));
+        assert_eq!(rights(&file(Some(50), None), &old), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1175,7 +1181,6 @@ mod tests {
                 target_port: 22,
                 target_user: "john".into(),
                 known_hosts_path: "/known_hosts".into(),
-                identity_file: None,
                 control_path: "/ctl".into(),
                 session_socket: "/socket".into(),
             },

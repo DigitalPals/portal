@@ -17,7 +17,7 @@
       "description": "What ssh accepts: no leading '-', no '-' after a space, no '\\' at the end, no control characters and none of '`\";&<>|(){}.",
       "type": "string",
       "maxLength": 256,
-      "pattern": "^(?!-)(?:(?! -)[^\\u0000-\\u001f\\u007f-\\u009f'`\";&<>|(){}])*[^\\u0000-\\u001f\\u007f-\\u009f'`\";&<>|(){}\\\\]$"
+      "pattern": "^(?!-)(?:(?! -)[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufeff\\uffa0\\ufff0-\\ufffb\\u{e0000}-\\u{e0fff}'`\";&<>|(){}])*[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufeff\\uffa0\\ufff0-\\ufffb\\u{e0000}-\\u{e0fff}'`\";&<>|(){}\\\\]$"
     },
     "cols": { "type": "integer", "minimum": 1, "maximum": 1000 },
     "rows": { "type": "integer", "minimum": 1, "maximum": 1000 },

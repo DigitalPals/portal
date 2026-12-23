@@ -40,8 +40,22 @@ Keyboards on Android press no keys: they change the text of a field, and change 
 xterm.js guesses from that what was typed and gets it wrong (xtermjs/xterm.js#3600). So on Android `terminal/typing.ts` takes
 its text field over and keeps the field and the line in the terminal equal: after every change it sends what differs.
 Everything else that reaches the terminal (Enter, an arrow, a paste) must go through `send()` or `paste()` of the pane, which
-make the field forget the line. `terminal/Compose.tsx` is a normal text field for longer texts, with the help of the keyboard;
+make the field forget the line. A new line at the end of a text from the keyboard's own clipboard comes as an Enter within two
+milliseconds. That one is held back, so that a paste waits for a finger; a script that types on a phone has to wait 30 ms before
+its Enter. `terminal/Compose.tsx` is a normal text field for longer texts, with the help of the keyboard;
 what is in it stays in memory.
+
+### Messages
+
+A modal dialog makes everything outside it dead, so messages (`ui/toast.tsx`) move into the dialog in front (`takeMessages()` in
+`ui/Dialog.tsx`) and back when it closes. `terminal/room.ts` says where they can stand over a terminal: above whatever is at
+the bottom there, and on a phone below the tabs when somebody types at the bottom. While one is shown it only moves up, and
+only with a reason: somebody may be about to press its button. A phone shows one at a time, the newest. The time of a message
+only runs out while it is in sight, so none is lost behind another one or behind the lock. Give an action `leads` when it goes
+somewhere else: then the dialogs in front close first, each in its own way, and a form offers its text back.
+
+What a message or another part of the page wants to type goes through `put()` of the terminal's handle. It lands in the text box
+when that is open, and in the terminal otherwise.
 
 ### Terminals beside each other
 
@@ -64,8 +78,9 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
   `socketProtocols()` for WebSockets and `download()` for links, which gets an address that works once. Uploads use
   `XMLHttpRequest`, because `fetch` does not say how far it is.
 - **A lock stops the app.** The server answers `423`, and `src/api/http.ts` lets that request wait until a passkey has opened
-  Portal. The page takes everything out of sight and out of memory, like after signing out. Only the synced lists and an open
-  dialog stay, because of what is typed in it (`src/ui/resting.ts`), but not a form that can hold a private key.
+  Portal. The page takes everything out of sight and out of memory, like after signing out. Only the synced lists stay, and a
+  form for a host, a group or a snippet with what is typed in it (`src/ui/resting.ts`, `WAIT` in `src/data/away.ts`). Any other
+  dialog closes, because it can hold a key or a password.
 - **The service worker answers no requests and caches nothing,** so an old Portal can never come back. It cannot prove who
   is signed in, so it asks nothing of the server either: a page does that.
 - **What programs say is shown as text and never believed.** It comes from hosts. Say which terminal it is from.

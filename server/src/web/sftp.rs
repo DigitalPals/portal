@@ -256,7 +256,9 @@ impl Sftp {
         // The answer ends long before a count that is too high does.
         let mut entries = Vec::new();
         for _ in 0..count {
-            let name = answer.text(MAX_NAME)?;
+            // A copy. A piece of the answer would keep all of it in memory, and a host can send a
+            // long answer for every name.
+            let name = Bytes::copy_from_slice(&answer.text(MAX_NAME)?);
             // The same as a line of `ls -l`, made for people.
             answer.text(MAX_PACKET)?;
             let attributes = answer.attributes()?;
@@ -1167,6 +1169,22 @@ pub(super) mod tests {
         assert_eq!(after(ask, many).await.err(), Some(Trouble::Nonsense));
         let long = |id| list(&[(&[b'n'; MAX_NAME + 1], attributes.clone())]).finish(id);
         assert_eq!(after(ask, long).await.err(), Some(Trouble::Nonsense));
+    }
+
+    /// A host can send a long answer for every name, ten thousand times.
+    #[tokio::test]
+    async fn a_name_does_not_keep_the_answer_that_it_came_in() {
+        let (sftp, mut host) = connected();
+        let folder = file();
+        let (entries, ()) = tokio::join!(sftp.some_entries(&folder), async {
+            let (_, id, _) = host.hear().await;
+            let long = Request::new(NAME).number(1).text(b"notes.md");
+            let long = long.text(&[b'x'; 200 * 1024]);
+            host.say(id, long.attributes(&Attributes::default())).await;
+        });
+        let name = entries.unwrap().remove(0).name;
+        assert_eq!(name, "notes.md");
+        assert!(name.try_into_mut().unwrap().capacity() < 1024);
     }
 
     #[tokio::test]

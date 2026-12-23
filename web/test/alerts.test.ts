@@ -238,6 +238,21 @@ describe("messages in Portal", () => {
     expect(texts()).toHaveLength(1);
   });
 
+  it("say it again when it turned into something else", async () => {
+    start(session("a"));
+    const done: Activity = { state: "done", app: "claude-code", needs_you: true };
+    setSessions("list", 0, "activity", { ...done });
+    expect(texts()).toEqual(["host-a: Claude Code is done"]);
+    // More words about the same are no news, also when the message is gone by then.
+    state.toasts = [];
+    setSessions("list", 0, "activity", { ...done, message: "All tests pass" });
+    expect(texts()).toEqual([]);
+    setSessions("list", 0, "activity", { ...done, state: "error", message: "Out of memory" });
+    expect(texts()).toEqual(["host-a: Claude Code failed. Out of memory"]);
+    setSessions("list", 0, "activity", ask());
+    expect(texts()).toEqual(["host-a: Claude Code needs permission. Run cargo test?"]);
+  });
+
   it("keep a long message short", () => {
     start(session("a"));
     setSessions("list", 0, "activity", ask({ state: "done", message: `${"word ".repeat(40)}end` }));
@@ -312,15 +327,13 @@ describe("messages in Portal", () => {
     expect(FakePush.current).toBeNull();
   });
 
-  it("answer the service worker, which opens a terminal here", async () => {
+  it("tell the service worker whether an alert is needed", async () => {
     start(session("a"));
     const tell = (data: unknown) => new Promise((resolve) => {
       const { port1, port2 } = new MessageChannel();
       port1.onmessage = ({ data }) => { port1.close(); resolve(data); };
       serviceWorker.dispatchEvent(Object.assign(new Event("message"), { data, ports: [port2] }));
     });
-    expect(await tell({ type: "open", session: "a" })).toBe(true);
-    expect(state.went).toEqual([{ tab: "a" }]);
     // This page has not heard of it, so somebody else has to say it.
     expect(await tell({ type: "alert", session: "a" })).toBe(false);
     setSessions("list", 0, "activity", ask());

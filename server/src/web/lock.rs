@@ -125,18 +125,33 @@ pub(super) fn used(db: &Connection, token_hash: &str, device: Device, now: &Mome
     Ok(())
 }
 
-/// A passkey says that the owner is there. That also opens a login that was locked.
-fn confirm(db: &Connection, login: &Login, passkey_id: &str, now: &Moment) -> Result<()> {
-    // It can have ended while the passkey was asked.
-    if standing(db, &login.token_hash, now)? == Standing::Ended {
-        bail!("This browser was signed out in the meantime.");
-    }
+/// A passkey says that the owner is there. That opens a login that was locked, and confirms
+/// one that was open.
+///
+/// Never both at once. Owners unlock a phone all day, and somebody with a copy of its login
+/// would only have to wait for that to add a passkey of their own. `only_open`: the page says
+/// that this is for the lock. A page also locks by its own clock, and a copy that is used keeps
+/// the login open here.
+fn confirm(
+    db: &Connection,
+    login: &Login,
+    passkey_id: &str,
+    only_open: bool,
+    now: &Moment,
+) -> Result<()> {
+    let confirmed_at = match standing(db, &login.token_hash, now)? {
+        // It can have ended while the passkey was asked.
+        Standing::Ended => bail!("This browser was signed out in the meantime."),
+        Standing::Open { .. } if !only_open => Some(now.to_string()),
+        _ => None,
+    };
     db.execute(
-        "UPDATE web_sessions SET active_at = ?1, confirmed_at = ?1, confirmed_by = ?2,
-           passkey_id = COALESCE(passkey_id, ?2), last_seen_at = ?3
-         WHERE token_hash = ?4",
+        "UPDATE web_sessions SET active_at = ?1, confirmed_at = ?2, confirmed_by = ?3,
+           passkey_id = COALESCE(passkey_id, ?3), last_seen_at = ?4
+         WHERE token_hash = ?5",
         params![
             now.to_string(),
+            confirmed_at,
             passkey_id,
             now.time.to_rfc3339(),
             login.token_hash
@@ -177,11 +192,12 @@ async fn confirm_finish(
     Json(request): Json<owner::LoginFinishRequest>,
 ) -> Result<Response, Refusal> {
     let (login, _) = even_locked(&state, &headers)?;
+    let only_open = request.only_open;
     owner::confirm_finish(&state, &login, request, |db, passkey| {
         if passkey.user_id != login.user_id {
             bail!("This passkey belongs to somebody else.");
         }
-        confirm(db, &login, &passkey.id, &Moment::now())
+        confirm(db, &login, &passkey.id, only_open, &Moment::now())
     })
     .map_err(not_confirmed)?;
     let (login, locked) = even_locked(&state, &headers)?;
@@ -305,6 +321,18 @@ pub(super) mod tests {
         device: &mut Authenticator,
     ) {
         let answer = begin(state, headers, device).await;
+        let done = finish(state, headers, answer).await;
+        assert_eq!(done.status(), StatusCode::OK);
+    }
+
+    /// The page was locked, and its owner opened it.
+    pub(in crate::web) async fn opened(
+        state: &AppState,
+        headers: &HeaderMap,
+        device: &mut Authenticator,
+    ) {
+        let mut answer = begin(state, headers, device).await;
+        answer["only_open"] = true.into();
         let done = finish(state, headers, answer).await;
         assert_eq!(done.status(), StatusCode::OK);
     }
@@ -602,6 +630,6 @@ pub(super) mod tests {
             token_hash: "gone".into(),
         };
         let db = state.db.lock().unwrap();
-        assert!(confirm(&db, &gone, "passkey", &Moment::now()).is_err());
+        assert!(confirm(&db, &gone, "passkey", false, &Moment::now()).is_err());
     }
 }

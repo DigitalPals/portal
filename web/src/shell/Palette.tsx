@@ -1,6 +1,6 @@
 import { createMemo, createSignal, createUniqueId, For, Show, untrack, type JSX } from "solid-js";
 import { unwrap } from "solid-js/store";
-import type { Host, Session, Snippet } from "../api/types";
+import type { Host, Session, Snippet, VaultKey } from "../api/types";
 import { signOut } from "../api/session";
 import { connect, connectAll, parseTarget, quickConnect, readAddress } from "../data/connect";
 import { hostOs, lastConnected } from "../data/hosts";
@@ -22,7 +22,7 @@ import { putOnHost } from "../vault/putKey";
 import { Icon, Kbd, Modal, osLabel, OsTile, type IconName } from "../ui";
 import { report } from "./actions";
 import { closeOverlay, openOverlay, type PaletteScope } from "./overlays";
-import { tabKey } from "./shortcuts";
+import { tabKey } from "./Shortcuts";
 import { duplicateTab, sessionMenu } from "./tabMenus";
 import "../styles/overlays.css";
 
@@ -57,7 +57,7 @@ interface Item {
 interface Row extends Item { titleHits: Range[]; detailHits: Range[] }
 
 const PAGES: [page: Page, icon: IconName, also: string][] = [
-  ["hosts", "server", "servers"], ["sessions", "stack", "running shells"], ["snippets", "code", "commands"], ["vault", "key", "keys passwords devices access approve"], ["settings", "settings", "preferences options appearance cursor screen reader"],
+  ["hosts", "server", "servers"], ["sessions", "stack", "running shells"], ["snippets", "code", "commands"], ["vault", "key", "keys passwords"], ["settings", "settings", "preferences options appearance cursor screen reader alerts notifications passkeys browsers devices lock sign out"],
 ];
 /** Other words for the same thing. */
 const also = (text: string): Field[] => [{ text, weight: 0.6 }];
@@ -94,12 +94,14 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
   });
   const snippets = createMemo(() => unwrap(sync.services.snippets.payload).snippets.toSorted(byName));
   const insert = (snippet: Snippet): Pick<Item, "verb" | "run" | "other"> => ({
-    verb: "Insert", run: () => { const handle = shell(); handle?.paste(snippet.command); handle?.focus(); },
+    verb: "Insert", run: () => shell()?.put(snippet.command),
     other: { verb: "Insert and run", run: () => { const handle = shell(); handle?.paste(snippet.command, { run: true }); handle?.focus(); } },
   });
   const editHost = (host: Host) => openOverlay({ kind: "host", host });
   const connectItem = (host: Host, group: string): Item => ({ ...hostItem(host, group, "Connect", () => connect(host)), other: { verb: "Edit", run: () => editHost(host) } });
   const addHost = (draft?: Partial<Host>) => openOverlay({ kind: "host", draft });
+  /** The first time the owner signs in there with a password, and the key follows. */
+  const putOnNewHost = (key: VaultKey, draft?: Partial<Host>, left?: string) => openOverlay({ kind: "host", draft: { ...draft, auth: { type: "password" } }, left, then: (host) => void putOnHost(key, host) });
   const resize = (by: number) => setPref("fontSize", Math.max(FONT_SIZE.min, Math.min(FONT_SIZE.max, fontSize() + by)));
   const elsewhere = (snippet: Snippet): Pick<Item, "verb" | "run" | "stay"> => {
     const [only, ...more] = homes(snippet);
@@ -189,7 +191,11 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ];
     }
     if (at?.ask === "edit") return recentHosts().map((host) => hostItem(host, "Hosts", "Edit", () => editHost(host)));
-    if (at?.ask === "put") return recentHosts().filter((host) => host.username.trim()).map((host) => hostItem(host, "Hosts", "Put the key there", () => void putOnHost(at.key, host)));
+    if (at?.ask === "put") return [
+      ...recentHosts().map((host) => (host.username.trim() ? hostItem(host, "Hosts", "Put the key there", () => void putOnHost(at.key, host))
+        : { ...hostItem(host, "Hosts", "Add a username", () => openOverlay({ kind: "host", host, focus: "username", then: (saved) => void putOnHost(at.key, saved) })), hint: () => "Needs a username" })),
+      { id: "new-host", group: "Hosts", title: "New host", icon: "plus", also: also("add create server"), verb: "Open", run: () => putOnNewHost(at.key) },
+    ];
     if (at?.ask === "insert") return snippets().map((snippet) => snippetItem(snippet, shell() ? insert(snippet) : elsewhere(snippet)));
     if (at?.ask === "snippet") return snippets().map((snippet) => snippetItem(snippet, { verb: `Run on ${at.host.name}`, run: () => connect(at.host, snippet.command) }));
     if (at?.ask === "host") {
@@ -230,8 +236,9 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       }
     }
     // A server that is not in the list yet.
-    const unknown = found.size || !mayConnect || edits ? undefined : readAddress(query());
-    if (unknown) add(plain({ id: "add", group: "Hosts", title: `New host ${unknown.hostname}`, icon: "plus", verb: "Open", run: () => { const { left, ...draft } = unknown; openOverlay({ kind: "host", draft, left }); } }), 0);
+    const puts = at0?.ask === "put" ? at0.key : undefined;
+    const unknown = found.size || !(mayConnect || puts) || edits ? undefined : readAddress(query());
+    if (unknown) add(plain({ id: "add", group: "Hosts", title: `New host ${unknown.hostname}`, icon: "plus", verb: "Open", run: () => { const { left, ...draft } = unknown; if (puts) putOnNewHost(puts, draft, left); else openOverlay({ kind: "host", draft, left }); } }), 0);
     let at = 0;
     return [...found].sort((a, b) => b[1].best - a[1].best).map(([name, group]) => ({
       name: name === "Hosts" && !parts.length && !scope() && recentHosts().some(lastConnected) ? "Recent hosts" : name,

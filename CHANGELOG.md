@@ -6,30 +6,55 @@ Versions before 0.7.0 are of Portal Hub, as the server was called then.
 
 - Typing on Android works. A suggestion of the keyboard no longer sends the whole line
   again, no letters get lost, words show while they are typed, and a swipe on the space
-  bar moves the cursor.
+  bar moves the cursor in what you just typed.
 - The extra keys on a phone fit every screen. More of them are one tap away: Shift+Tab,
   Ctrl+C, Home, End, Page Up and Down, Delete, F1 to F12 and the signs that phone
   keyboards hide.
 - A text box for longer texts, with suggestions, corrections and dictation. It goes to
   the terminal in one piece. On a computer: "Write a message" in the session menu.
-- Terminals beside each other, up to four. Drag a tab onto a terminal, press
-  `Ctrl+Shift+\`, or use the button in the tab bar. Ctrl+Shift with an arrow goes from one
-  to the other.
-- A host that crashed or left the network is noticed after about two minutes. Before,
-  its terminal could look connected for two hours. A session that ended says why.
-- Opening a host with a running session offers to continue it.
-- The icon of a host and when you last connected are the same in every browser.
-- A link to `localhost` in a terminal opens on the host, not on your own computer.
-- Light or dark can follow your device.
-- Shift+Enter starts a new line in Claude Code, Codex, fish and other programs that
-  know it.
+- Portal shows when a terminal needs you: a program has a question, is done or has failed,
+  sends a notification, or a command of 30 seconds or longer has ended. Claude Code, Codex,
+  Kimi Code and others say it themselves (OSC 7501); for commands the shell has to mark
+  them, as fish does.
+- Alerts on your phone and computer, also when Portal is closed. Turn them on per device in
+  Settings. They are encrypted, so the push service of your browser can't read them. An
+  iPhone needs Portal on its Home Screen.
+- Terminals stay open when Portal restarts, crashes or is updated. The update from 0.7.0
+  ends them one last time.
+  - Docker: terminals have a container of their own. With none open, an update replaces
+    everything, so `ssh` and Tailscale get their security updates. `status` tells when
+    terminals still use an older version.
+  - Installed by hand: add `portal-sessions.service`, see "Coming from 0.7.0" in
+    `docs/manual-install.md`.
+- Files, both ways: drop or paste files on a terminal to upload them, and browse the
+  folders of the host to download. It uses the terminal's own SSH connection, so there is
+  no second sign-in. The host needs an SFTP server.
+- Ctrl+click (⌘ on a Mac, a tap on a phone) on a path in the terminal opens the folder or
+  offers the file.
 - Settings shows your passkeys. Add a second one there: it opens your vault too, so losing
   one loses nothing. Adding and removing ask for a passkey that works.
 - Settings shows every browser that is signed in, and signs out a lost phone on its own.
 - Portal locks when you have been away: after an hour on phones and tablets, on a computer
   when you choose it. Your passkey opens it where you left off, and your sessions keep
   running. Phones and tablets ask for the passkey once after this update.
-- The server never offers its SSH agent to a host any more.
+- Make an SSH key in the browser, save a copy of its file, and put it on a host from the
+  vault or from an open terminal. The host then signs in with it.
+- The vault keeps passwords too. When a terminal asks for one, a button offers it and one
+  tap types it, never by itself. A host can name its password.
+- Terminals beside each other, up to four. Drag a tab onto a terminal, press
+  `Ctrl+Shift+\`, or use the button in the tab bar. Ctrl+Shift with an arrow goes from one
+  to the other.
+- A host that crashed or left the network is noticed after about two minutes. Before,
+  its terminal could look connected for two hours. A session that ended says why, and one
+  that ends while nobody has it open shows as ended at once.
+- Opening a host with a running session offers to continue it.
+- The icon of a host and when you last connected are the same in every browser.
+- A link to `localhost` in a terminal opens on the host, not on your own computer.
+- Light or dark can follow your device.
+- Shift+Enter starts a new line in Claude Code, Codex, fish and other programs that
+  know it. Ctrl+Z and Ctrl+\ reach the program in the terminal.
+- The server never offers its SSH agent to a host any more, and it removes the file with
+  your key as soon as the host has accepted it, not only when the terminal closes.
 
 ## 0.7.0 - 2026-12-22
 

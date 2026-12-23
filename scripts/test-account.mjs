@@ -3,7 +3,7 @@
 // the vault too; the first one goes, with everything that signed in with it; the second one
 // signs in and opens a vault key; another browser is signed out and its terminal
 // disconnects; the browser locks with a form half filled in, shows nothing, and goes
-// on in the same terminal once the passkey opens it.
+// on in the same terminal once the passkey opens it; an upload goes on behind the lock.
 //
 //   npm ci --prefix web && npm run build --prefix web && cargo build -p portal
 //   nix develop --command node scripts/test-account.mjs target/debug/portal
@@ -14,7 +14,7 @@
 // their temporary directories.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -41,10 +41,11 @@ const hash = (text) => createHash("sha256").update(text).digest("hex");
 const change = (sql, ...values) => { const db = new DatabaseSync(join(state, "data", "portal.db")); try { db.exec("PRAGMA busy_timeout = 5000"); return db.prepare(sql).run(...values).changes; } finally { db.close(); } };
 
 try {
-  const ssh = join(state, "ssh");
+  const ssh = join(state, "ssh"), folder = join(state, "folder");
   mkdirSync(ssh);
+  mkdirSync(folder);
   for (const name of ["host", "key"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", join(ssh, name)]);
-  writeFileSync(join(ssh, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(ssh, "host")}\nPidFile none\nAuthorizedKeysFile ${join(ssh, "key.pub")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\n`);
+  writeFileSync(join(ssh, "config"), `Port ${sshPort}\nListenAddress 127.0.0.1\nHostKey ${join(ssh, "host")}\nPidFile none\nAuthorizedKeysFile ${join(ssh, "key.pub")}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers ${user}\nLogLevel ERROR\nSubsystem sftp internal-sftp -d ${folder}\n`);
   sshd = spawn(execFileSync("sh", ["-c", "command -v sshd"]).toString().trim(), ["-D", "-e", "-f", join(ssh, "config")], { stdio: ["ignore", "ignore", "inherit"] });
   portal = spawn(PORTAL, ["--state-dir", join(state, "data"), "web", "--bind", `127.0.0.1:${port}`, "--public-url", origin], { env, stdio: ["ignore", "ignore", "inherit"] });
   for (let i = 0; i < 100; i++) { try { await fetch(`${local}/api/info`); break; } catch { await sleep(50); } }
@@ -59,7 +60,7 @@ try {
   };
   const see = (text, label = `"${text}"`, ms) => waitFor(`document.body.innerText.includes(${js(text)})`, label, ms);
   const type = (text) => page("Input.insertText", { text });
-  const press = async (key, code, modifiers = 0, text) => { for (const kind of ["keyDown", "keyUp"]) await page("Input.dispatchKeyEvent", { type: kind, key, code, modifiers, windowsVirtualKeyCode: key.length > 1 ? 13 : key.toUpperCase().charCodeAt(0), text: kind === "keyDown" ? text : undefined }); };
+  const press = async (key, code, modifiers = 0, text) => { for (const kind of ["keyDown", "keyUp"]) await page("Input.dispatchKeyEvent", { type: kind, key, code, modifiers, windowsVirtualKeyCode: { Enter: 13, Backspace: 8, Escape: 27 }[key] ?? key.toUpperCase().charCodeAt(0), text: kind === "keyDown" ? text : undefined }); };
   const enter = () => press("Enter", "Enter", 0, "\r");
   const field = async (label, value) => {
     await waitFor(`(() => { const label = ${find("label", label)}; const input = label && document.getElementById(label.htmlFor); if (!input) return; input.focus(); input.select?.(); return true; })()`, `the field "${label}"`);
@@ -235,9 +236,85 @@ try {
   await type("echo $KEEP-1");
   await enter();
   check(await printed("still-here-1"), "the terminal behind the lock is the same one");
+
+  // Half a message in the text box waits too, and typing goes on in it.
+  const written = () => evaluate("document.activeElement?.closest('.term-compose') && document.activeElement.value");
+  await click("Session menu");
+  await click("Write a message", "[role=menuitem]");
+  await waitFor("document.activeElement?.closest('.term-compose') !== null", "the text box");
+  await type("half a message");
+  away();
+  await ask("/api/sessions");
+  await see("Portal is locked", undefined, 15000);
+  await click("Unlock with passkey");
+  await waitFor("document.querySelector('.term-compose textarea') && !document.querySelector('.term:not([hidden]) :is(.term-cover, .term-pill)')", "the text box and a connected terminal");
+  await sleep(500);
+  await type(", and the rest");
+  check(await written() === "half a message, and the rest", "a message that is half written goes on after the lock");
+  await evaluate("document.activeElement.select()");
+  await press("Backspace", "Backspace");
+  await press("Escape", "Escape");
+  await connected();
+
+  // An upload goes on behind the lock. How it went is for who opens Portal again.
+  async function uploadBehindTheLock(name) {
+    const file = join(state, name), arrived = join(folder, name);
+    writeFileSync(file, Buffer.alloc(6_000_000, 7));
+    await click("Files");
+    await waitFor("document.querySelector('.files') && !document.querySelector('.files .loading, .files[aria-busy=true]')", "the files of the host");
+    const { root } = await page("DOM.getDocument");
+    const input = await page("DOM.querySelector", { nodeId: root.nodeId, selector: "dialog input[type=file]" });
+    // The host stands still meanwhile, so that the lock comes first.
+    const processes = () => readdirSync("/proc").flatMap((pid) => { try { const [, name, parent] = /\((.*)\) \S (\d+)/.exec(readFileSync(`/proc/${pid}/stat`, "utf8")); return [{ pid: Number(pid), name, parent: Number(parent) }]; } catch { return []; } });
+    const below = (parent) => processes().filter((item) => item.parent === parent && item.name.startsWith("sshd")).flatMap(({ pid }) => [pid, ...below(pid)]);
+    const connections = below(sshd.pid), all = (signal) => connections.forEach((pid) => process.kill(pid, signal));
+    all("SIGSTOP");
+    try {
+      const helpers = () => processes().filter((item) => item.parent === portal.pid && item.name === "ssh").length, before = helpers();
+      await page("DOM.setFileInputFiles", { files: [file], nodeId: input.nodeId });
+      await see(`Uploading ${name}`);
+      // A request that comes behind the lock would only wait. This one has begun.
+      for (let i = 0; i < 100 && helpers() <= before; i++) await sleep(50);
+      away();
+      await ask("/api/sessions");
+      await see("Portal is locked", undefined, 15000);
+      check(connections.length > 0 && !existsSync(arrived), "the lock comes while a file is on its way");
+    } finally {
+      all("SIGCONT");
+    }
+    for (let i = 0; i < 100 && !existsSync(arrived); i++) await sleep(100);
+    await sleep(300);
+    check(readFileSync(arrived).equals(readFileSync(file)) && !await evaluate(`document.documentElement.outerHTML.includes(${js(name)})`), "the file arrives, and the locked page says nothing about it");
+  }
+  await uploadBehindTheLock("big.bin");
+  await click("Unlock with passkey");
+  await see("big.bin is on test server 2.");
+  await waitFor("[...document.querySelectorAll('.toast')].some((node) => node.checkVisibility() && node.innerText.includes('big.bin'))", "the message in sight");
+  check(true, "it says so once Portal is open again");
+
   await click("Vault");
   await see("Your passkey opens these keys");
-  check(passkeys.used === 2, "and the vault is open again, without another question");
+  check(passkeys.used === 4, "and the vault is open again, without another question");
+
+  // A password that is being typed in the form for a host does not wait behind the lock. The host does.
+  await click("Hosts");
+  await click("New host");
+  await field("Name", "half a name");
+  await choose("password", "signing in with a password");
+  await choose("new", "a password for the vault");
+  await waitFor("(() => { const node = document.querySelector('dialog input[type=password]'); node?.focus(); return !!node; })()", "the field for a password");
+  await type("hunter2-secret");
+  const holds = () => evaluate("[...document.querySelectorAll('input, textarea')].some((node) => node.value.includes('hunter2'))");
+  check(await holds(), "a password is half typed");
+  away();
+  await ask("/api/sessions");
+  await see("Portal is locked", undefined, 15000);
+  check(!await holds(), "the lock lets go of it");
+  await click("Unlock with passkey");
+  await waitFor("[...document.querySelectorAll('dialog[open] input')].some((input) => input.value === 'half a name')", "the form for the host");
+  check(!await holds() && await evaluate("document.querySelectorAll('dialog[open]').length === 1"), "and only the form for the host comes back");
+  await click("Cancel", "dialog button");
+  const used = passkeys.used;
 
   // 9. A weaker lock needs the passkey, a stronger one does not.
   await click("Settings");
@@ -245,20 +322,21 @@ try {
   change("UPDATE web_sessions SET confirmed_at = NULL");
   await choose("60", "a later lock");
   for (let i = 0; i < 50 && (await account()).lock.after_minutes !== 60; i++) await sleep(100);
-  check((await account()).lock.after_minutes === 60 && passkeys.used === 3, "a later lock asks for the passkey");
+  check((await account()).lock.after_minutes === 60 && passkeys.used === used + 1, "a later lock asks for the passkey");
   change("UPDATE web_sessions SET confirmed_at = NULL");
   await choose("15", "an earlier lock");
   for (let i = 0; i < 50 && (await account()).lock.after_minutes !== 15; i++) await sleep(100);
-  check((await account()).lock.after_minutes === 15 && passkeys.used === 3, "an earlier one does not");
+  check((await account()).lock.after_minutes === 15 && passkeys.used === used + 1, "an earlier one does not");
   await page("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId: second, enabled: true });
 
-  // 10. A locked browser can sign out without the passkey.
-  away();
-  await ask("/api/sessions");
-  await see("Portal is locked", undefined, 15000);
+  // 10. A locked browser can sign out without the passkey. What waited behind the lock is not for who does that.
+  await click("test server 2", ".tab, [role=tab]");
+  await connected();
+  await uploadBehindTheLock("secret-name.bin");
   await click("Sign out");
   await see("Sign in to portal with your passkey.");
-  check(change("DELETE FROM web_sessions") === 0, "a locked browser can sign out");
+  await sleep(300);
+  check(change("DELETE FROM web_sessions") === 0 && !await evaluate("document.documentElement.outerHTML.includes('secret-name')"), "a locked browser can sign out, and nothing of it is left on the page");
 
   // Broken connections, 401, 403 and 423 are part of this test; anything else is not.
   const unexpected = problems.filter((text) => !/WebSocket connection to|status of (401|403|423)|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION_RESET/.test(text));

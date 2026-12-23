@@ -22,5 +22,5 @@
 @media (pointer: coarse) { .fill-type kbd { display: none; } .fill-more { width: 46px; } }
 @container (max-width: 440px) { .fill-type kbd { display: none; } }
 @media (max-width: 720px) { .fill-stack { right: 8px; max-width: calc(100% - 16px); } }
-/* Fill.tsx measures it: the keys below a terminal can be one row or four. */
-body:has(.term:not([hidden]) .fill-offer) .toasts { bottom: var(--over-offer); }
+/* Uploads go above it. Fill.tsx measures it: a name can take two lines. */
+.term:has(.fill-offer, .fill-key) .term-corner > div { bottom: calc(var(--offer) + 10px); }

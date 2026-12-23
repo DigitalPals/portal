@@ -25,8 +25,11 @@ export function fileAddress(url: string): string | undefined {
 export const quote = (path: string): string => path.replace(/[ -~]/g, (char) => (/[\w@%+=:,./-]/.test(char) ? char : "\\" + char));
 /** A name can hold a new line, on which a terminal would act. */
 export const canType = (path: string): boolean => !/[\x00-\x1f\x7f-\x9f]/.test(path);
-/** Characters that can't be seen, or that turn the text around them, would let a name look like another one. */
-export const visible = (name: string): string => name.replace(/[\x00-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "\ufffd");
+/**
+ * Characters that can't be seen, or that turn the text around them, would let a name look like another one. The same list as `is_hidden`
+ * in server/src/main.rs, and a blank sign of braille. Those that emoji and some languages are made with stay.
+ */
+export const visible = (name: string): string => name.replace(/[\x00-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff0-\ufffb\u{e0000}-\u{e0fff}]/gu, "\ufffd");
 
 /** The name for the host: "é" as one character, like everywhere on Linux, and never a path. */
 export const hostName = (name: string): string => name.normalize("NFC").replaceAll("/", "_");

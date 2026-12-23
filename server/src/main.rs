@@ -1097,7 +1097,8 @@ fn doctor(state: &State, json: bool) -> Result<()> {
         }
     };
     if keeper::required() {
-        let keeper = keeper::Keeper::reach(&state.root);
+        // Right after an update it can need a moment.
+        let keeper = keeper::Keeper::reach_patiently(&state.root);
         checks.push(DoctorCheck {
             name: "keeper".into(),
             ok: keeper.is_ok(),
@@ -1232,9 +1233,10 @@ fn prune_sessions(
     for metadata in state.load_sessions()? {
         let socket_path = state.session_socket_path(metadata.session_id);
         let active = state.is_running(&metadata)?;
-        let effective_ended_at = metadata
-            .ended_at
-            .or_else(|| (!active).then_some(metadata.updated_at));
+        let effective_ended_at = match metadata.ended_at {
+            None if !active => Some(state.last_sign_of_life(&metadata)?),
+            ended_at => ended_at,
+        };
         let log_path = state.session_log_path(metadata.session_id);
 
         if !active && effective_ended_at.is_some_and(|ended_at| ended_at <= cutoff) {
@@ -1327,7 +1329,8 @@ fn is_host_name(host: &str) -> bool {
 
 /// Not every login is a Unix account: there are `John Smith`, `DOMAIN\user` and
 /// `user@domain`. So these are the rules of `ssh` itself, which refuses characters
-/// that shells act on. The contract for the start request has the same ones.
+/// that shells act on, and nothing that hides in a name. The contract for the start request
+/// has the same ones.
 fn is_user_name(user: &str) -> bool {
     (1..=256).contains(&user.chars().count())
         && !user.starts_with('-')
@@ -1335,7 +1338,17 @@ fn is_user_name(user: &str) -> bool {
         && !user.ends_with('\\')
         && !user
             .chars()
-            .any(|char| char.is_control() || "'`\";&<>|(){}".contains(char))
+            .any(|char| char.is_control() || is_hidden(char) || "'`\";&<>|(){}".contains(char))
+}
+
+/// Nobody can see these, and some of them turn the text around. They would let a name or an
+/// address look like another one. The web client has the same list (`visible` in `files/paths.ts`).
+fn is_hidden(char: char) -> bool {
+    matches!(char,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// How `known_hosts` names a target. OpenSSH looks it up in lower case.
@@ -1702,6 +1715,13 @@ impl State {
             )?)
     }
 
+    /// When somebody last opened it, or it last printed something. A terminal can run for months
+    /// without anybody who looks at it, and ends unseen when the whole server restarts.
+    fn last_sign_of_life(&self, session: &SessionMetadata) -> Result<DateTime<Utc>> {
+        let output = file_modified_at(&self.session_log_path(session.session_id))?;
+        Ok(output.map_or(session.updated_at, |at| at.max(session.updated_at)))
+    }
+
     fn reconcile_sessions(&self) -> Result<()> {
         for mut metadata in self.load_sessions()? {
             if metadata.ended_at.is_none()
@@ -1709,7 +1729,7 @@ impl State {
                 && (metadata.runtime_generation != runtime::generation(&self.root)?
                     || metadata.updated_at < Utc::now() - ChronoDuration::seconds(5))
             {
-                metadata.ended_at = Some(metadata.updated_at);
+                metadata.ended_at = Some(self.last_sign_of_life(&metadata)?);
                 metadata.process_id = None;
                 metadata.process_group_id = None;
                 self.save_session(&metadata)?;
@@ -2220,6 +2240,35 @@ mod tests {
         assert!(!log_exists);
     }
 
+    /// A long job, and nobody opened it for weeks. Then the whole server restarts.
+    #[test]
+    fn a_session_that_ended_unseen_lives_as_long_after_its_last_output() {
+        let state = temp_state();
+        state.ensure_dirs().unwrap();
+        let weeks_ago = Utc::now() - ChronoDuration::days(21);
+        let (busy, quiet) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [busy, quiet] {
+            let mut session = metadata(id, None);
+            session.updated_at = weeks_ago;
+            session.runtime_generation = Some("before the restart".into());
+            state.save_session(&session).unwrap();
+            fs::write(state.session_log_path(id), b"output").unwrap();
+        }
+        let log = File::options()
+            .write(true)
+            .open(state.session_log_path(quiet))
+            .unwrap();
+        log.set_modified(weeks_ago.into()).unwrap();
+        state.reconcile_sessions().unwrap();
+        let ended = |id| state.load_session(id).unwrap().unwrap().ended_at.unwrap();
+        assert!(Utc::now() - ended(busy) < ChronoDuration::minutes(1));
+        assert_eq!(ended(quiet).timestamp(), weeks_ago.timestamp());
+        prune_sessions(&state, 14, DEFAULT_MAX_LOG_BYTES, false).unwrap();
+        let there = [busy, quiet].map(|id| state.session_log_path(id).exists());
+        let _ = fs::remove_dir_all(&state.root);
+        assert_eq!(there, [true, false]);
+    }
+
     #[test]
     fn prune_truncates_recent_ended_logs() {
         let state = temp_state();
@@ -2330,7 +2379,18 @@ mod tests {
             assert!(validate_target("host", 22, user).is_err(), "{user}");
             assert!(refused_by_ssh(user), "{user}");
         }
-        for user in ["", "a\nb", "a\tb", "a\0", "a\u{7f}", "a\u{85}"] {
+        for user in [
+            "",
+            "a\nb",
+            "a\tb",
+            "a\0",
+            "a\u{7f}",
+            "a\u{85}",
+            // It would show as "root", with the rest turned around.
+            "\u{202e}toor",
+            "root\u{2060}",
+            "root\u{e0061}",
+        ] {
             assert!(validate_target("host", 22, user).is_err(), "{user:?}");
         }
         assert!(is_user_name(&"é".repeat(256)));

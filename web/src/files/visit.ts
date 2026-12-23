@@ -41,7 +41,7 @@ export async function visitPath(tab: Tab, path: string, asked: boolean): Promise
       if (!isFile(file)) toast(`${name} is not a file that can be downloaded.`);
       else toast(`${name}, ${fileSize(file.size!)}`, { action: { label: "Download", run: () => void startDownload(tab, place.path) } });
     } else if (asked) openFiles(tab, { path: place.path });
-    else toast(visible(place.path), { action: { label: "Open", run: () => openFiles(tab, { path: place.path }) } });
+    else toast(visible(place.path), { action: { label: "Open", run: () => openFiles(tab, { path: place.path }), leads: true } });
   } catch (error) {
     const code = error instanceof ApiError ? error.code : undefined, name = visible(path);
     if (asked) toast(code === "missing" ? `There is no ${name} on this host.` : code === "folder" ? `Portal can't find ${name}, because this shell does not tell in which folder it is.` : errorText(error), { kind: "error" });

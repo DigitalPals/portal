@@ -10,7 +10,7 @@ import { openOverlay } from "../shell/overlays";
 import { Button, createMenu, Dialog, EmptyState, Icon, IconButton, PageHeader, RenameInput, toast, type MenuItem } from "../ui";
 import { findClosed, isClosed } from "../vault/closed";
 import { vaultKeys } from "../vault/entries";
-import { deleteVaultKey, hostsUsingKey, KEEP_SAFE, renameVaultKey, saveKeyFile, startNewVault } from "../vault/manage";
+import { deleteVaultKey, FIRST_600, hostsUsingKey, KEEP_SAFE, renameVaultKey, saveKeyFile, startNewVault } from "../vault/manage";
 import { hostsUsingPassword, proofOf, vaultPasswords } from "../vault/passwords";
 import { checkVault, passkeyCannotOpen, privateKey, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
 import { goToSetting } from "./settings/jump";
@@ -54,14 +54,14 @@ export default function Vault(): JSX.Element {
           <Locked onRestart={() => setRestarting(true)} />
           <Show when={!filled()}>
             <EmptyState icon="key" title="No keys yet" actions={<><Button icon="plus" onClick={addPassword}>Add password</Button><Button variant="primary" icon="plus" onClick={add}>Add key</Button></>}>
-              Make an SSH key or add one, and your hosts can sign in with it from every browser. Passwords for hosts and for sudo fit in here too. Your passkey opens them. Portal only stores them, encrypted.
+              Make an SSH key or add one. You sign in to your hosts with it, from every browser. Passwords for hosts and for sudo fit in here too. Your passkey opens them. Portal only stores them, encrypted.
             </EmptyState>
           </Show>
           <Show when={keys().length > 0}>
             <section class="section">
               <h2 class="section-title">Keys<span class="muted">{keys().length}</span></h2>
               <ul class="rows"><For each={keys()}>{(key) => <KeyRow key={key} />}</For></ul>
-              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added before a passkey reset. Choose their key file once.</p></Show>
+              <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open every key yet: some were added before a passkey reset. Choose the key file of each of them once.</p></Show>
               <p class="vault-note">{vaultAccess() === "locked" ? "" : keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} Portal can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
             </section>
           </Show>
@@ -127,7 +127,7 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
     const { id, name } = props.key;
     openOverlay({
       kind: "ask", title: `Save a copy of ${name}?`, text: KEEP_SAFE, no: "Cancel", yes: "Save key file", icon: "download", safe: true,
-      run: async () => { saveKeyFile(name, await privateKey(id)); toast("Before ssh uses the file, give it the mode 600."); },
+      run: async () => { saveKeyFile(name, await privateKey(id)); toast(FIRST_600); },
     });
   };
   const items = (): MenuItem[] => [
@@ -147,7 +147,7 @@ function KeyRow(props: { key: VaultKey }): JSX.Element {
       <span class="vault-icon"><Icon name="key" size={16} /></span>
       <div class="lines">
         <Show when={mode() === "rename"} fallback={
-          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show><Show when={isClosed(props.key)}><span class="badge" data-tone="warn" title="Your passkey can't open this key yet. Choose its key file once.">Locked</span></Show></span>
+          <span class="vault-name"><strong title={props.key.name}>{newName() ?? props.key.name}</strong><Show when={isDefault()}><span class="badge" title="Signs in to hosts that name no key of their own, from this browser.">Default</span></Show><Show when={isClosed(props.key)}><span class="badge" data-tone="warn" title="Your passkey can't open this key yet. Choose its key file once.">Needs its key file</span></Show></span>
         }>
           <RenameInput label="Key name" value={props.key.name} maxLength={120} onSave={rename} onCancel={() => { setMode(undefined); more.focus({ preventScroll: true }); }} />
         </Show>

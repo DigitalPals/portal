@@ -21,24 +21,36 @@ pub(super) struct Login {
 impl Login {
     /// Returns when this login has ended or locked: at once when it already has.
     pub(super) async fn over(&self, state: &AppState) {
-        self.over_with(state, RECHECK_INTERVAL).await;
+        let is_open = |standing: &Standing| matches!(standing, Standing::Open { .. });
+        self.wait_while(state, RECHECK_INTERVAL, is_open).await;
     }
 
-    async fn over_with(&self, state: &AppState, recheck_interval: Duration) {
+    /// Returns when this login has ended, and not when it only locks. For what the owner began
+    /// before that and shows nothing: nobody touches a phone during a long upload.
+    pub(super) async fn ended(&self, state: &AppState) {
+        let is_there = |standing: &Standing| *standing != Standing::Ended;
+        self.wait_while(state, RECHECK_INTERVAL, is_there).await;
+    }
+
+    pub(super) fn is_open(&self, state: &AppState) -> bool {
+        standing(state, &self.token_hash).is_ok_and(|now| matches!(now, Standing::Open { .. }))
+    }
+
+    /// When in doubt it is over: a client that is still signed in connects again.
+    async fn wait_while(
+        &self,
+        state: &AppState,
+        recheck_interval: Duration,
+        goes_on: impl Fn(&Standing) -> bool,
+    ) {
         // Before the first look, so that nothing ends unseen in between.
         let mut ended = state.logins_ended.subscribe();
-        while self.is_open(state) {
+        while standing(state, &self.token_hash).is_ok_and(|standing| goes_on(&standing)) {
             tokio::select! {
                 _ = ended.changed() => {}
                 () = tokio::time::sleep(recheck_interval) => {}
             }
         }
-    }
-
-    /// When in doubt it is not: a client that is still signed in connects again.
-    fn is_open(&self, state: &AppState) -> bool {
-        standing(state, &self.token_hash)
-            .is_ok_and(|standing| matches!(standing, Standing::Open { .. }))
     }
 }
 
@@ -205,7 +217,8 @@ mod tests {
             username: String::new(),
             token_hash: "hash".into(),
         };
-        let over = login.over_with(&state, SOON / 50);
+        let is_there = |standing: &Standing| *standing != Standing::Ended;
+        let over = login.wait_while(&state, SOON / 50, is_there);
         tokio::pin!(over);
         assert!(timeout(SOON / 10, &mut over).await.is_err());
         let expire = "UPDATE web_sessions SET expires_at = '2020-01-01T00:00:00Z'";

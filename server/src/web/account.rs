@@ -367,7 +367,7 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use browser::tests::{json, leave, sign_in_with, whoami};
-    use lock::tests::{computer, confirmed, lock, owned};
+    use lock::tests::{computer, confirmed, lock, opened, owned};
     use owner::SetupMode;
     use owner::tests::{Authenticator, authenticator, count, mint, new_passkey, register, server};
 
@@ -508,6 +508,33 @@ mod tests {
         // Nor without any login.
         let nobody = start_adding(&state, &HeaderMap::new()).await;
         assert_eq!(nobody.0, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Else a copy of a phone's login would only have to wait until the owner unlocks the phone.
+    #[tokio::test]
+    async fn opening_a_locked_browser_confirms_nothing() {
+        let (state, mut device) = owned();
+        let phone = "Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Mobile Safari/537.36";
+        let headers = sign_in_with(&state, &mut device, phone, json!({"touch": true})).await;
+        // What was confirmed before the lock is over as well.
+        confirmed(&state, &headers, &mut device).await;
+        lock(&state, &headers);
+        assert_eq!(start_adding(&state, &headers).await.0, StatusCode::LOCKED);
+        confirmed(&state, &headers, &mut device).await;
+        assert!(is_signed_in(&state, &headers));
+        assert_needs_passkey(start_adding(&state, &headers).await);
+        let never = Json(LockRequest {
+            after_minutes: Value::Null,
+        });
+        let weaker = set_lock(State(state.clone()), headers.clone(), never).await;
+        assert_needs_passkey(answer(weaker).await);
+        // Asked for while it is open, the passkey confirms.
+        confirmed(&state, &headers, &mut device).await;
+        assert_eq!(start_adding(&state, &headers).await.0, StatusCode::OK);
+        // The page can lock by its own clock while a copy of the login keeps it open here.
+        opened(&state, &headers, &mut device).await;
+        assert!(is_signed_in(&state, &headers));
+        assert_needs_passkey(start_adding(&state, &headers).await);
     }
 
     #[tokio::test]

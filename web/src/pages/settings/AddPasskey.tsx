@@ -5,7 +5,7 @@ import { Button, Dialog, Field, Icon, Spinner } from "../../ui";
 import { createAdding, type Step } from "./adding";
 
 const STEPS: { step: Step; title: string; text: string }[] = [
-  { step: "confirm", title: "Show a passkey that works", text: "So that nobody else can add one." },
+  { step: "confirm", title: "Use a passkey you have", text: "So that nobody else can add one." },
   { step: "make", title: "Make the new one", text: "Save it in another place than the first: another password manager, your phone or a security key." },
   { step: "vault", title: "Let it open your vault", text: "Your browser may ask for the new passkey once more." },
 ];
@@ -44,7 +44,7 @@ export function AddPasskey(props: { onAdded: () => void; onClose: () => void }):
       <Switch>
         <Match when={done()}>
           <Show when={adding.opens()} fallback={
-            <p class="callout" data-tone="warn"><Icon name="alert" /><span>It signs you in, but it can't open your vault. Don't count on it as a spare for your keys.</span></p>
+            <p class="callout" data-tone="warn"><Icon name="alert" /><span>It signs you in, but it can't open your vault. Don't count on it as a spare.</span></p>
           }>
             <p class="muted">It signs you in and opens your vault, also when you lose the other one.</p>
           </Show>

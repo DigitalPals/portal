@@ -4,6 +4,8 @@ use super::*;
 
 /// The connection is there once the host has accepted the sign-in.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// A session that is just being started does not listen yet.
+const STARTING: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(super) struct HostConnection {
@@ -11,8 +13,6 @@ pub(super) struct HostConnection {
     pub(super) target_port: u16,
     pub(super) target_user: String,
     pub(super) known_hosts_path: PathBuf,
-    /// Only until the terminal closes.
-    pub(super) identity_file: Option<PathBuf>,
     /// Where SSH listens for commands that want to use the connection.
     pub(super) control_path: PathBuf,
     /// Where the session itself listens. Gone when the session is over.
@@ -34,26 +34,34 @@ impl HostConnection {
             target_port: session.target_port,
             target_user: session.target_user,
             known_hosts_path: sessions.known_hosts_path(),
-            identity_file: None,
             control_path: sessions.control_socket_path(session_id),
             session_socket: sessions.session_socket_path(session_id),
         }))
     }
 
+    /// Returns once the host has accepted the sign-in. `ssh` does not read its key after that.
+    pub(super) async fn accepted(&self) {
+        while !self.control_path.exists() {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+    }
+
     /// Wait until the owner has signed in to the host. A password takes a while to type.
     pub(super) async fn signed_in(&self, patience: Duration) -> Result<()> {
-        let waiting = async {
-            while !self.control_path.exists() {
-                if !self.session_socket.exists() {
-                    bail!("the session ended before the host accepted the sign-in");
-                }
+        let over = async {
+            tokio::time::sleep(STARTING).await;
+            while self.session_socket.exists() {
                 tokio::time::sleep(LOOK_AGAIN).await;
             }
-            Ok(())
         };
-        timeout(patience, waiting)
-            .await
-            .context("nobody has signed in to the host in this terminal yet")?
+        tokio::select! {
+            biased;
+            () = self.accepted() => Ok(()),
+            () = over => bail!("the session ended before the host accepted the sign-in"),
+            () = tokio::time::sleep(patience) => {
+                bail!("nobody has signed in to the host in this terminal yet")
+            }
+        }
     }
 
     /// `ssh` for a command next to the terminal. It asks nothing, trusts only the key
@@ -97,7 +105,6 @@ mod tests {
             target_port: 22,
             target_user: "john".into(),
             known_hosts_path: dir.join("known_hosts"),
-            identity_file: None,
             control_path: dir.join("ctl"),
             session_socket: dir.join("socket"),
         }

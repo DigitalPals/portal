@@ -4,7 +4,7 @@ import { hostOs } from "../data/hosts";
 import { tabName, tabTitle } from "../data/names";
 import { allSessions, markOf, type Mark } from "../data/sessions";
 import { online, sync, unsaved } from "../data/sync";
-import { activeTab, canSplit, closeTab, hostOf, moveTab, recentTab, shownTabs, tabs, type Tab } from "../data/tabs";
+import { activeTab, canSplit, closeTab, hostOf, mayJoin, moveTab, recentTab, shownTabs, tabs, type Tab } from "../data/tabs";
 import { currentTab, go } from "../lib/router";
 import { plural } from "../lib/text";
 import { terminal } from "../terminal/registry";
@@ -34,7 +34,13 @@ const isRenaming = (tab: Tab) => renaming()?.id === tab.id;
 export function closeTabWithNotice(tab: Tab): void {
   const { id, status } = tab, name = tabName(tab);
   closeTab(id);
-  if (status === "connected" || status === "reconnecting") toast(`${name} keeps running.`, { action: { label: "End session", run: () => askToEnd(id, name) } });
+  if (status === "connected" || status === "reconnecting") toast(`${name} keeps running.`, { action: { label: "End session", run: () => askToEnd(id, name), leads: true } });
+}
+
+/** Which terminal goes beside this one? */
+export function askBeside(tab: Tab): void {
+  if (mayJoin(tab)) openOverlay({ kind: "palette", scope: { ask: "beside", tab, at: { tab: tab.id, direction: "row" } } });
+  else toast("There is no room for a fifth terminal.");
 }
 
 /** Tabs that are on screen together look like one, with a line between them. */
@@ -148,7 +154,7 @@ function TerminalActions(props: { tab: Tab }): JSX.Element {
       <IconButton icon="code" class="wide" label="Insert a snippet" onClick={() => openOverlay({ kind: "palette", scope: { ask: "insert" } })} />
       <IconButton icon="folder" class="wide" label="Files" disabled={props.tab.status !== "connected"} onClick={() => openOverlay({ kind: "files", tab: props.tab })} />
       <Show when={canSplit()}>
-        <IconButton icon="columns" class="wide" label="Another terminal beside this one" onClick={() => openOverlay({ kind: "palette", scope: { ask: "beside", tab: props.tab, at: { tab: props.tab.id, direction: "row" } } })} />
+        <IconButton icon="columns" class="wide" label="Open another terminal beside this one" onClick={() => askBeside(props.tab)} />
       </Show>
       <IconButton icon="more" label="Session menu" aria-expanded={menu.isOpen()} onClick={(event) => menu.open(event, () => loadMore().then((more) => more.sessionMenu(props.tab)))} />
       {menu.view()}

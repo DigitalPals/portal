@@ -6,6 +6,7 @@ import { FakePasskey, wallet } from "./passkey";
 import { api, request, sessionKey, setSessionKey } from "../src/api/http";
 import { checkSession, session, signOut, takePasskeyKey, unlock } from "../src/api/session";
 import { watchUse } from "../src/data/away";
+import { currentTab } from "../src/lib/router";
 import { closeOverlay, openOverlay, overlay } from "../src/shell/overlays";
 
 const user = { id: "u", username: "john", lock_after_minutes: 15 };
@@ -13,6 +14,8 @@ const MINUTE = 60_000;
 /** What the server knows. */
 let locked: boolean, reachable: boolean, accepts: boolean, signedIn: boolean;
 let sent: string[];
+/** The last answer of the passkey. */
+let answered: { only_open?: boolean } | undefined;
 const flush = () => vi.advanceTimersByTimeAsync(0);
 const passkey = new FakePasskey("cGhvbmU");
 
@@ -28,6 +31,8 @@ function answer(method: string, path: string): Response {
   return path.endsWith("/active") ? new Response(null, { status: 204 }) : json({ path });
 }
 
+const serviceWorker = Object.assign(new EventTarget(), { startMessages() {} });
+vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { serviceWorker }));
 vi.useFakeTimers();
 watchUse();
 
@@ -37,7 +42,7 @@ beforeEach(async () => {
   Object.assign(wallet, { passkeys: [passkey], asked: [], wait: undefined });
   [locked, reachable, accepts, signedIn] = [false, true, true, true];
   page.visibilityState = "visible";
-  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => { sent.push(`${init.method} ${path}`); return answer(init.method!, path); });
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => { sent.push(`${init.method} ${path}`); if (path.endsWith("/finish")) answered = JSON.parse(init.body as string); return answer(init.method!, path); });
   sent = [];
   setSessionKey("key");
   await checkSession();
@@ -68,6 +73,8 @@ describe("a locked Portal", () => {
     expect(session().state).toBe("locked");
     await unlock();
     expect(wallet.asked).toHaveLength(1);
+    // It confirms nothing else, also when the server never locked this login: a copy of it would profit.
+    expect(answered?.only_open).toBe(true);
     expect(takePasskeyKey()).toMatchObject({ credential: passkey.id, key: { extractable: false } });
     // The sign-in itself stays the same.
     expect(sessionKey()).toBe("key");
@@ -104,19 +111,37 @@ describe("a locked Portal", () => {
     expect(sessionKey()).toBe("");
   });
 
-  it("closes a form for a private key and a menu, and leaves another form", async () => {
-    let menus = 1;
-    page.querySelectorAll = () => [{ hidePopover: () => { menus--; } }];
-    openOverlay({ kind: "host" });
+  // Without an answer the service worker loads the page again, and a half written message is gone.
+  it("goes to the terminal of an alert that is tapped, and shows it once Portal is open", async () => {
     locked = true;
     await checkSession();
-    expect([overlay()?.kind, menus]).toEqual(["host", 0]);
-    locked = false;
-    await checkSession();
-    openOverlay({ kind: "vault-key" });
-    locked = true;
-    await checkSession();
-    expect(overlay()).toBeUndefined();
+    const answers: unknown[] = [];
+    serviceWorker.dispatchEvent(Object.assign(new Event("message"), { data: { type: "open", session: "a" }, ports: [{ postMessage: (answer: unknown) => answers.push(answer) }] }));
+    expect(answers).toEqual([true]);
+    expect(session().state).toBe("locked");
+    expect(currentTab()).toBe("a");
+    // The others are for who is signed in.
+    serviceWorker.dispatchEvent(Object.assign(new Event("message"), { data: { type: "alert", session: "a" }, ports: [{ postMessage: (answer: unknown) => answers.push(answer) }] }));
+    expect(answers).toHaveLength(1);
+  });
+
+  it("closes a menu and every dialog, except a form that holds no secret", async () => {
+    const lockWith = async (open: unknown) => {
+      openOverlay(open as Parameters<typeof openOverlay>[0]);
+      let menus = 1;
+      page.querySelectorAll = () => [{ hidePopover: () => { menus--; } }];
+      locked = true;
+      await checkSession();
+      page.querySelectorAll = () => [];
+      const kind = overlay()?.kind;
+      expect(menus).toBe(0);
+      await unlock();
+      closeOverlay();
+      return kind;
+    };
+    for (const kind of ["host", "group", "snippet"]) expect(await lockWith({ kind }), kind).toBe(kind);
+    // A key can be typed in more than one of these, and names of files are nobody's business either.
+    for (const kind of ["vault-key", "vault-password", "put-key", "files", "palette", "ask", "shortcuts"]) expect(await lockWith({ kind }), kind).toBeUndefined();
   });
 });
 

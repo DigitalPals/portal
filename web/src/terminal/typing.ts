@@ -10,11 +10,14 @@ import { arrow } from "./keys";
 // change goes out what differs. Words show while they are typed, so Tab completes them too.
 
 const RUB_OUT = "\x7f";
+/** In milliseconds. Whatever follows sooner was not done by a finger. */
+const AT_ONCE = 30;
 
-/** The text of the field, and where its caret is. In characters as people count them, so an emoji is one. */
+/** The text of the field, and where its caret is. In characters as a shell counts them. */
 export interface Line { text: string; caret: number }
 
-const chars = (text: string): string[] => [...text];
+/** Signs without a width belong to the one before them, such as the one that makes ❤ red. One Backspace takes both. */
+const chars = (text: string): string[] => text.match(/.[\p{Mn}\p{Me}\u200c\u200d\ufe00-\ufe0f]*/gsu) ?? [];
 
 /** What to do to one line to make another of it: walk, rub out, add, walk on. Steps to the left are negative. */
 export interface Change { walk: number; removed: number; added: string; after: number }
@@ -44,11 +47,12 @@ export interface Typing {
   stop(): void;
 }
 
-export const needsTyping = (): boolean => /android/i.test(navigator.userAgent);
+/** Chrome's "Desktop site" and large tablets say that they are a computer with Linux. */
+export const needsTyping = (): boolean => /android/i.test(navigator.userAgent) || (/linux/i.test(navigator.userAgent) && matchMedia("(pointer: coarse)").matches);
 
 /**
  * Takes the text field of `term`, inside `host`, over from xterm.js. Keys of a real keyboard still
- * go to xterm.js. `paste` gets several lines at once, which come from the keyboard's own clipboard.
+ * go to xterm.js. `paste` gets lines that come at once, from the keyboard's own clipboard.
  */
 export function installTyping(host: HTMLElement, term: Terminal, paste: (text: string) => void): Typing {
   const listeners = new AbortController();
@@ -57,6 +61,9 @@ export function installTyping(host: HTMLElement, term: Terminal, paste: (text: s
   const field = term.textarea!;
   let line: Line = { text: "", caret: 0 };
   let sending = false, composing = false;
+  /** When something was rubbed out, and when a text came in one piece. */
+  let rubbed = -Infinity, pasted = -Infinity;
+  const since = (time: number) => performance.now() - time;
 
   const now = (): Line => ({ text: field.value, caret: chars(field.value.slice(0, field.selectionEnd)).length });
   const forget = () => {
@@ -76,16 +83,29 @@ export function installTyping(host: HTMLElement, term: Terminal, paste: (text: s
     const next = now(), { walk, removed, added, after } = change(line, next);
     line = next;
     send(steps(walk) + RUB_OUT.repeat(removed));
-    if (/[\r\n]./s.test(added)) { forget(); return paste(added); }
-    send(added.replace(/\r?\n/g, "\r") + steps(after));
-    // Some keyboards write Enter into the field.
-    if (/[\r\n]/.test(added)) forget();
+    // Nobody types a text and Enter in one go.
+    if (/[^\r\n][\r\n]|[\r\n]./s.test(added)) { forget(); paste(added); }
+    else {
+      send(added.replace(/\r?\n/g, "\r") + steps(after));
+      // Some keyboards write Enter into the field.
+      if (/[\r\n]/.test(added)) forget();
+    }
+    if (removed) rubbed = performance.now();
+    // A correction rubs out first, and a word that is still being typed is a composition.
+    else if (added.length > 1 && !composing && since(rubbed) > AT_ONCE) pasted = performance.now();
   }
 
   const own = (event: Event) => { if (event.target !== field) return false; event.stopPropagation(); return true; };
   host.addEventListener("keydown", (event) => {
-    // 229: the keyboard is about to change the field. Backspace: it can, as long as there is text.
-    if (event.keyCode === 229 || (event.keyCode === 8 && field.value && !event.ctrlKey && !event.altKey && !event.metaKey)) own(event);
+    // 229: the keyboard is about to change the field. Backspace: it can, as long as there is text before the caret.
+    if (event.keyCode === 229 || (event.keyCode === 8 && field.selectionEnd && !event.ctrlKey && !event.altKey && !event.metaKey)) own(event);
+  }, options);
+  // Chrome takes the new line at the end of a paste from the keyboard's clipboard for an Enter of its own. The text
+  // has to wait for one that somebody presses, and so has a question about it, which has the focus by now.
+  document.addEventListener("keydown", (event) => {
+    if (event.keyCode !== 13 || since(pasted) > AT_ONCE) return;
+    event.preventDefault();
+    event.stopPropagation();
   }, options);
   host.addEventListener("compositionstart", (event) => { if (own(event)) composing = true; }, options);
   host.addEventListener("compositionupdate", own, options);

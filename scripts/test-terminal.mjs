@@ -6,15 +6,17 @@
 //   nix develop --command node scripts/test-terminal.mjs target/debug/portal
 //
 // SHOTS=folder saves screenshots.
+import { writeFileSync } from "node:fs";
 import { sleep } from "./chromium.mjs";
 import { check, js, lines, openPortal } from "./fixture.mjs";
 
 const portal = await openPortal(process.argv[2] || "target/debug/portal");
-const { page, evaluate, waitFor, click, see, type, press, enter, sessions, printed, output, connected, shot, problems } = portal;
+const { page, evaluate, waitFor, click, field, see, type, press, enter, sessions, printed, output, connected, shot, problems } = portal;
 /** End the program with Ctrl+C. What is typed before the shell is back gets lost. */
 const quit = async () => { await press("c", "KeyC", 67, 2); await sleep(400); };
 /** Typed at a prompt of the terminal in use. */
-const run = async (command) => { await type(command); await enter(); };
+/** On a phone an Enter that comes faster than a finger belongs to a paste, see terminal/typing.ts. */
+const run = async (command) => { await type(command); await sleep(50); await enter(); };
 /** The shell waits for a command. What is typed earlier it takes as plain text. */
 const prompt = async (id) => { for (let i = 0; i < 100 && !(await output(id)).endsWith("$ "); i++) await sleep(50); };
 
@@ -48,6 +50,51 @@ try {
   await sleep(300);
   await connected();
   check(await evaluate("document.querySelectorAll('.term:not([hidden])').length") === 2, "both are there after a reload");
+
+  // In a text field the same keys select words. Typing must not end up in another shell.
+  await click("Session menu", "button");
+  await click("Write a message", ".menu-item");
+  await waitFor(`document.activeElement?.closest(".term-compose") !== null`, "the text box");
+  await type("two words");
+  await press("ArrowLeft", "ArrowLeft", 37, 2 | 8);
+  await press("ArrowRight", "ArrowRight", 39, 2 | 8);
+  await press("ArrowLeft", "ArrowLeft", 37, 2 | 8);
+  check(await evaluate(`document.activeElement?.closest(".term-compose") !== null && document.querySelector(".term-compose textarea").value === "two words"`), "but in a text field the same keys stay in the field");
+  await press("Escape", "Escape", 27);
+  await connected();
+
+  // Closing another terminal does not move the typing. Four fit, and a fifth hides none of them.
+  const more = async () => { const known = await evaluate("[...document.querySelectorAll('.term')].map((node) => node.id)"); await press("|", "Backslash", 220, 2 | 8); await see("New session on test server"); await enter(); const id = await waitFor(`(() => { const at = document.activeElement?.closest(".term")?.id; return at && !${js(known)}.includes(at) && at.slice(6); })()`, "one more terminal", 20000); return connected(id); };
+  const third = await more();
+  await evaluate(`document.querySelector(${js(`#panel-${left} .xterm-helper-textarea`)}).focus()`);
+  await sleep(100);
+  const at = await evaluate(`(() => { const box = document.querySelector(${js(`#panel-${third} .term-head [aria-label^="Close"]`)}).getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; })()`);
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await page("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+  await waitFor(`!document.getElementById(${js(`panel-${third}`)})`, "the third one to go");
+  await sleep(200);
+  check(await evaluate(`document.activeElement?.closest(".term")?.id`) === `panel-${left}`, "closing another terminal leaves the typing where it was");
+  await more();
+  await more();
+  await press("|", "Backslash", 220, 2 | 8);
+  await see("There is no room for a fifth terminal.");
+  check(await evaluate("document.querySelectorAll('.term:not([hidden])').length") === 4, "four terminals fit, and a fifth does not hide them");
+  for (let n = 0; n < 2; n++) { await press("e", "KeyE", 69, 2 | 8); await sleep(300); }
+  // A message over a form can lead to a question. The form goes in its own way, and offers its text back.
+  await click("Hosts");
+  await click("New host");
+  await field("Address", "half.example");
+  await sleep(450);
+  await click("End session", ".toast button");
+  await see("Your changes are not saved.");
+  await click("Keep running", "dialog button");
+  await sleep(450);
+  await click("Continue editing", ".toast button");
+  await waitFor("[...document.querySelectorAll('dialog[open] input')].some((input) => input.value === 'half.example')", "the form with its text");
+  check(await evaluate("document.querySelectorAll('dialog[open]').length") === 1, "a message that leads away loses nothing of a form");
+  await click("Cancel", "dialog button");
+  await click("test server", `#tab-${left}, #tab-${left} *`);
+  await evaluate(`document.querySelector(${js(`#panel-${left} .xterm-helper-textarea`)}).focus()`);
+  await connected();
 
   // 2. Shift+Enter: plain for bash, long for a program that asks.
   await run("cat -v");
@@ -93,6 +140,7 @@ try {
   await type("echo ");
   for (const text of ["p", "ph", "phn", "phno"]) await compose(text);
   await type("phone-ok");
+  await sleep(50);
   await enter();
   await printed(left, "\nphone-ok\n");
   check(lines(await output(left)).filter((line) => line.includes("echo ph")).length === 1, "a suggestion of the keyboard replaces only its word");
@@ -125,6 +173,30 @@ try {
   await printed(left, "one-two-");
   await printed(left, "box-42");
   check(await evaluate(`document.querySelector(".term-compose textarea").value`) === "", "the text box sends several lines at once and is empty then");
+
+  // While the text box is open, signs and paths go into it. A message over a dialog can be tapped.
+  const written = () => evaluate(`document.querySelector(".term-compose textarea").value`);
+  const before = (await output(left)).length;
+  await type("look at ");
+  await click("More keys", ".term-keys button");
+  await click("~", ".term-keys button");
+  await click("/", ".term-keys button");
+  check(await written() === "look at ~/", "the signs of the key bar go into the text box");
+  await evaluate(`(() => { const field = document.querySelector(".term-compose textarea"); field.value = "look at "; field.dispatchEvent(new Event("input", { bubbles: true })); field.setSelectionRange(8, 8); })()`);
+  await click("Files", ".term-compose button");
+  await waitFor(`document.querySelector(".files-path")?.innerText.includes("ph-")`, "the folder of the shell");
+  const { root } = await page("DOM.getDocument");
+  const { nodeId } = await page("DOM.querySelector", { nodeId: root.nodeId, selector: ".dialog input[type=file]" });
+  writeFileSync(`${portal.state}/note.txt`, "a note");
+  await page("DOM.setFileInputFiles", { files: [`${portal.state}/note.txt`], nodeId });
+  await see("note.txt is on test server.");
+  await shot("3-message-over-files");
+  // A tap that comes with the message itself was meant for something else.
+  await sleep(450);
+  await click("Insert its path");
+  await waitFor(`!document.querySelector("dialog[open]") && document.querySelector(".term-compose textarea").value.endsWith("/note.txt ")`, "the path in the text box, and the end of the dialog");
+  check(/^look at \/\S+\/note\.txt $/.test(await written()), "a message over a dialog can be tapped, and the path goes into the text");
+  check(!/~|note|look/.test((await output(left)).slice(before)), "and nothing of that went to the program behind it");
 
   // The page before the sign-in, and this script asking for output that is not there yet.
   const unexpected = problems.filter((text) => !/WebSocket connection to|status of 401|status of 404 .*(favicon|\/output)/.test(text));

@@ -71,7 +71,7 @@ interface CeremonyStart {
 export const device = () => ({ installed: isInstalled(), touch: matchMedia("(pointer: coarse)").matches });
 
 /** The passkey answers a question of the server. `signal` puts the browser's window for it away. */
-export async function prove<T>(path: string, signal?: AbortSignal): Promise<T> {
+export async function prove<T>(path: string, signal?: AbortSignal, what?: object): Promise<T> {
   const start = await api<CeremonyStart>("POST", path + "/start", {});
   const options = start.public_key.publicKey;
   const credential = (await navigator.credentials.get({
@@ -86,6 +86,7 @@ export async function prove<T>(path: string, signal?: AbortSignal): Promise<T> {
   const opens = await keyOf(credential);
   const response = credential.response as AuthenticatorAssertionResponse;
   const answer = await api<T>("POST", path + "/finish", {
+    ...what,
     flow_id: start.flow_id,
     device: device(),
     credential: {
@@ -112,8 +113,8 @@ export async function signIn(signal?: AbortSignal): Promise<void> {
   enter(user);
 }
 export const CONFIRM = "/api/web/session/confirm";
-/** The same browser goes on where it was. */
-export const unlock = async (signal?: AbortSignal): Promise<void> => { enter(await prove<User>(CONFIRM, signal)); };
+/** The same browser goes on where it was. It confirms nothing else, for whoever has a copy of this login. */
+export const unlock = async (signal?: AbortSignal): Promise<void> => { enter(await prove<User>(CONFIRM, signal, { only_open: true })); };
 
 let mayLeave = async (): Promise<boolean> => true;
 /** Asked before the user signs out here, for example about unsaved changes. */

@@ -8,7 +8,7 @@ import { THEMES, themeFor, type PortalTheme } from "../lib/themes";
 import { report } from "../shell/actions";
 import { ShortcutList } from "../shell/Shortcuts";
 import { Button, Icon, PageHeader, Switch } from "../ui";
-import { Account } from "./settings/Account";
+import { Account, createAccount, Lock } from "./settings/Account";
 import { Alerts } from "./settings/Alerts";
 import { Group, Row } from "./settings/parts";
 import "../styles/settings.css";
@@ -16,6 +16,7 @@ import "../styles/settings.css";
 export default function Settings(): JSX.Element {
   const [info] = createResource(() => api<ServerInfo>("GET", "/api/info"));
   const server = () => (info.error ? undefined : info());
+  const account = createAccount();
   const user = () => { const now = session(); return now.state === "signed-in" ? now.user.username : ""; };
   return (
     <div class="page">
@@ -24,10 +25,11 @@ export default function Settings(): JSX.Element {
         <Appearance />
         <Terminal />
         <Alerts />
-        <Account />
+        <Account of={account} />
 
         <Group title="This browser">
           <Row label="Signed in" note={`As ${user()}, with a passkey.`}><Button icon="log-out" onClick={() => report(signOut())}>Sign out</Button></Row>
+          <Lock of={account} />
           <Row label="App window" note={isInstalled() ? "Portal is installed. This window belongs to it."
             : canInstall() ? "Install Portal to give it a window of its own, without browser bars."
             : "To install Portal, use your browser's menu: Install, or Add to Home Screen."}>

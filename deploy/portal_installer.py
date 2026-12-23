@@ -1181,17 +1181,14 @@ class Manager:
     def close_https(self, seconds=30):
         """While a new version is on trial, nobody may save anything that the way back would lose. Tailscale goes on
         running then, and follows the file with a delay. So look whether it has closed."""
-        serve = self.directory / "serve" / "serve.json"
-        before = json.loads(serve.read_text())
-        atomic_json(serve, {})
         deadline = time.monotonic() + seconds
+        atomic_json(self.directory / "serve" / "serve.json", {})
         while True:
             result = self.tailscale("serve", "status", "--json", check=False)
             with contextlib.suppress(ValueError):
                 if result.returncode == 0 and not (json.loads(result.stdout) or {}).get("TCP"):
                     return
             if time.monotonic() >= deadline:
-                atomic_json(serve, before)
                 fail("https_not_closed", "Tailscale does not close Portal's address for the update, so nothing was changed. Try again when no terminal is open")
             time.sleep(0.5)
 
@@ -1501,12 +1498,22 @@ class Manager:
         changes = image if keep else {**image, "tailscale_image": tailscale}
         previous = {key: self.record.get(key) for key in [*changes, "keeper"]}
         snapshot = self.backup_path("pre-update")
-        if keep:
-            self.close_https()
-        else:
+        if not keep:
             self.ensure_tailscale(tailscale)
+        # Written down before anything changes: whatever stops this from here on, the next command puts it right.
         self.record["operation"] = {"kind": "update", "phase": "candidate", "keep": keep, "previous": previous, "backup_path": str(snapshot), "snapshot_complete": False}
         self.save()
+        if keep:
+            serve = self.directory / "serve" / "serve.json"
+            before = json.loads(serve.read_text())
+            try:
+                self.close_https()
+            except BaseException:
+                # Also after Ctrl+C or a docker that hangs. Nothing else has changed, so there is nothing to put right.
+                atomic_json(serve, before)
+                self.record.pop("operation")
+                self.save()
+                raise
         try:
             self.stop(*(["portal"] if keep else self.containers))
             self.create_snapshot(snapshot)
@@ -2045,6 +2052,9 @@ def main(argv=None):
     options = parse(argv)
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancelled)
+    # The SSH connection to this server broke. Who started this with nohup wants it to go on.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, cancelled)
     try:
         if os.geteuid() != 0:
             fail("root_required", "Run this with sudo")

@@ -533,13 +533,6 @@ fn window_title(text: &str) -> Option<String> {
 /// One line that is safe to show anywhere: no control characters, and nothing invisible
 /// that turns the text around or hides a part of it. `None` when nothing is left.
 pub(super) fn tidy(text: &str, limit: usize) -> Option<String> {
-    let is_hidden = |char: char| {
-        matches!(char,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-    };
     let mut line = String::new();
     let mut length = 0;
     let mut gap = false;
@@ -548,7 +541,7 @@ pub(super) fn tidy(text: &str, limit: usize) -> Option<String> {
             gap = !line.is_empty();
             continue;
         }
-        if is_hidden(char) {
+        if crate::is_hidden(char) {
             continue;
         }
         if length + usize::from(gap) >= limit {

@@ -634,7 +634,6 @@ mod tests {
             target_port: 22,
             target_user: "john".into(),
             known_hosts_path: dir.join("known_hosts"),
-            identity_file: None,
             control_path: dir.join("ctl"),
             session_socket: dir.join("socket"),
         };
