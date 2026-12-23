@@ -39,7 +39,7 @@ PROTOCOL = 1  # Of the record in deployment.json, and of requests to Manager.
 ROOT = Path("/opt/portal")
 OLD_ROOT = Path("/opt/portal-hub")
 # The installer of a release installs that release.
-DEFAULT_IMAGE = "ghcr.io/digitalpals/portal:0.7.0"
+DEFAULT_IMAGE = "ghcr.io/digitalpals/portal:0.8.0"
 # The first release that is called Portal. Older images know other names.
 MIN_VERSION = "0.7.0"
 OWNER_SETUP_MODES = {"setup", "add", "reset"}

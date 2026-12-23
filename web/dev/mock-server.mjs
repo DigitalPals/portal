@@ -260,7 +260,7 @@ createServer(async (req, res) => {
   const route = `${req.method} ${url.pathname}`;
   const id = /^\/api\/sessions\/([0-9a-f-]{36})/.exec(url.pathname)?.[1];
 
-  if (route === "GET /api/info") return send(200, { api_version: 2, version: "0.7.0", public_url: "http://127.0.0.1:" + PORT, capabilities: { terminals: true, web_client: true } });
+  if (route === "GET /api/info") return send(200, { api_version: 2, version: "0.8.0", public_url: "http://127.0.0.1:" + PORT, capabilities: { terminals: true, web_client: true } });
   if (route === "POST /api/web/session/start") return send(200, { flow_id: randomUUID(), public_key: { publicKey: { challenge: randomBytes(32).toString("base64url"), timeout: 60000, allowCredentials: [], userVerification: "required" } } });
   if (route === "POST /api/web/session/finish") {
     signedIn = true;

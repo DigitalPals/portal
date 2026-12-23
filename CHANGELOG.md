@@ -2,7 +2,7 @@
 
 Versions before 0.7.0 are of Portal Hub, as the server was called then.
 
-## Unreleased
+## 0.8.0 - 2026-12-23
 
 - Typing on Android works. A suggestion of the keyboard no longer sends the whole line
   again, no letters get lost, words show while they are typed, and a swipe on the space
