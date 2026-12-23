@@ -34,7 +34,8 @@ export interface ConnectionOptions {
   attach: boolean;
   /** An earlier terminal may have started the session: ask the server first. */
   unsure?: boolean;
-  detectOs: boolean;
+  /** The server does not know the system of this host yet. */
+  detectOs(): boolean;
   screen: Screen;
   socket(): WebSocket;
   /** What the server knows about the session; undefined when it does not know it. */
@@ -46,9 +47,6 @@ export interface ConnectionOptions {
   /** Decrypts the key to sign in with. Its result goes into the start message and nowhere else. */
   privateKey?(): Promise<string>;
   onState(state: ConnectionState): void;
-  /** A new session is up. */
-  onStarted(): void;
-  onOs(uname: string, osRelease?: string): void;
 }
 
 const HISTORY = 512 * 1024;
@@ -106,8 +104,6 @@ export class Connection {
   private unacknowledged = 0;
   /** The session has been seen running, so it must never be started again. */
   private existed: boolean;
-  /** Until the server has told which system the host runs. */
-  private askOs: boolean;
   /** An attempt failed half-way: the server may or may not have started the session. */
   private unsure: boolean;
   private started = false;
@@ -126,11 +122,12 @@ export class Connection {
   private lastSent = 0;
   private lastBeat = 0;
   private readonly uploads = new Map<string, { resolve(path: string): void; reject(error: Error): void }>();
+  private readonly installs = new Map<string, { resolve(): void; reject(error: Error): void }>();
+  private watched = false;
 
   constructor(private readonly options: ConnectionOptions) {
     this.existed = options.attach;
     this.unsure = Boolean(options.unsure);
-    this.askOs = options.detectOs;
   }
 
   start(): void { void this.connect(); }
@@ -237,6 +234,23 @@ export class Connection {
     });
   }
 
+  /** Let the host accept this key from now on. The server waits until the sign-in is done, so this can take minutes. */
+  installKey(publicKey: string): Promise<void> {
+    if (!this.started) return Promise.reject(new Error("The terminal is not connected."));
+    const id = crypto.randomUUID();
+    return new Promise<void>((resolve, reject) => {
+      this.installs.set(id, { resolve, reject });
+      this.message({ type: "install_key", request_id: id, public_key: publicKey });
+    });
+  }
+
+  /** Whether the owner is looking at this terminal. The server alerts them about the others. */
+  watch(visible: boolean): void {
+    if (this.watched === visible) return;
+    this.watched = visible;
+    if (this.started) this.message({ type: "watching", visible });
+  }
+
   private set(state: ConnectionState): void {
     this.state = state;
     this.options.onState(state);
@@ -270,6 +284,8 @@ export class Connection {
     }
     for (const upload of this.uploads.values()) upload.reject(new Error("The connection was lost during the upload."));
     this.uploads.clear();
+    for (const install of this.installs.values()) install.reject(new Error("The connection was lost before the key was on the host."));
+    this.installs.clear();
   }
 
   private fail(error: string, key?: boolean): void {
@@ -362,7 +378,7 @@ export class Connection {
     this.unacknowledged = 0;
     this.skip = attach && restored === "nothing" ? 0 : CLEAR.length;
     const begin = () => {
-      if (!attach) return options.onStarted();
+      if (!attach) return;
       if (restored !== "nothing") void this.catchUp();
       // The log can start after the program last drew the whole screen.
       const cut = (history?.length ?? 0) > HISTORY - 8192;
@@ -377,7 +393,7 @@ export class Connection {
       ...this.sentSize, flow_control: true,
       // The session may have ended since the server was asked. Never start a new one over it.
       ...(attach ? { attach_only: true } : {}),
-      ...(this.askOs ? { detect_os: true } : {}),
+      ...(options.detectOs() ? { detect_os: true } : {}),
       ...(key ? { private_key: key } : {}),
     }));
     this.sizedAt = Date.now();
@@ -404,6 +420,7 @@ export class Connection {
         this.lastBeat = this.lastHeard;
         this.set({ status: "connected" });
         this.sendSize(this.options.screen.size());
+        if (this.watched) this.message({ type: "watching", visible: true });
         // Only a connection that lasts counts as one.
         this.later(10_000, () => { this.attempt = 0; });
         begin();
@@ -423,10 +440,6 @@ export class Connection {
         else this.fail(reason);
         break;
       }
-      case "os_detected":
-        this.askOs = false;
-        this.options.onOs(message.uname, message.os_release);
-        break;
       case "host_key_verification": {
         const { type: _, ...question } = message;
         clearTimeout(this.patienceTimer); // The server limits the time for this one.
@@ -438,6 +451,13 @@ export class Connection {
         this.uploads.delete(message.request_id);
         if (message.path) upload?.resolve(message.path);
         else upload?.reject(new Error(message.error ?? "The upload failed."));
+        break;
+      }
+      case "install_key_result": {
+        const install = this.installs.get(message.request_id);
+        this.installs.delete(message.request_id);
+        if (message.error === undefined) install?.resolve();
+        else install?.reject(new Error(message.error));
       }
     }
   }

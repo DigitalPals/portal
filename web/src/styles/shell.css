@@ -50,6 +50,13 @@
 /* While sorting, the dragged tab floats and the others slide. */
 .tabs[data-sorting] .tab { transition: translate 160ms var(--ease); }
 .tabs[data-sorting] .tab[data-dragging] { z-index: 1; transition: none; box-shadow: 0 4px 14px rgb(0 0 0 / .28); }
+/* Tabs that are on screen together are one shape. */
+.tab[data-joins~="right"] { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.tab[data-joins~="left"] { margin-left: -4px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.tab[data-joins~="left"]::before { content: ""; position: absolute; left: 0; width: 1px; height: 16px; background: var(--border); }
+.tab[data-joins] { background: color-mix(in srgb, var(--hover) 38%, transparent); }
+.tab[data-shown] { background: color-mix(in srgb, var(--hover) 70%, transparent); color: var(--text); }
+.tab[data-joins][aria-selected="true"] { background: var(--hover); }
 .terminal-actions { gap: 2px; }
 
 /* Sidebar */

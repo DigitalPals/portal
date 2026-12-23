@@ -99,7 +99,7 @@ export function Hosts(): JSX.Element {
   const enter = () => {
     const to = target(), host = best();
     if (to) quickConnect(to);
-    else if (host) connect(host);
+    else if (host) card(host.id)?.click();
     else if (nothing()) addTyped();
   };
 
@@ -131,6 +131,8 @@ export function Hosts(): JSX.Element {
   const ready = () => sync.ready && (allSessions.ready || allSessions.error !== undefined || waited());
 
   const addHost = ({ left, ...draft }: Partial<Host> & { left?: string } = {}) => openOverlay({ kind: "host", draft, left });
+  /** A host with a session that is still running: go on with that one, or start another. */
+  const openHost = (event: MouseEvent, host: Host) => (runningOn(host).length ? menu.open(event, () => loadMore().then((more) => more.chooseSession(host, runningOn(host)))) : connect(host));
   const openHostMenu = (event: MouseEvent, host: Host) => menu.open(event, () => loadMore().then((more) => more.hostMenu(host, runningOn(host))));
   const openGroupMenu = (event: MouseEvent, { group }: Section) => menu.open(event, () => loadMore().then((more) => more.groupMenu(group!)));
 
@@ -139,7 +141,7 @@ export function Hosts(): JSX.Element {
     return (
       <div class="host-card" role="listitem" data-host={host.id} data-best={isBest(host.id) ? "" : undefined} hidden={!shown(host.id)}
         onContextMenu={(event) => openHostMenu(event, host)} onFocusIn={() => setCurrent(host.id)}>
-        <button type="button" class="host-main" tabindex={isStop(host.id) ? 0 : -1} onClick={() => connect(host)}>
+        <button type="button" class="host-main" tabindex={isStop(host.id) ? 0 : -1} aria-haspopup={sessions() ? "menu" : undefined} onClick={(event) => openHost(event, host)}>
           <span class="host-tile"><OsTile os={hostOs(host)} /><Show when={sessions()}>{(count) => <span class="dot" data-tone="ok" role="img" aria-label={`${plural(count(), "session")} running`} title={`${plural(count(), "session")} running`} />}</Show></span>
           <span class="host-name truncate">{host.name}</span>
           <span class="host-side">

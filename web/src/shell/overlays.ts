@@ -1,5 +1,7 @@
 import { createSignal } from "solid-js";
 import type { Host, HostGroup, Snippet, VaultKey } from "../api/types";
+import type { Beside } from "../data/splits";
+import type { Tab } from "../data/tabs";
 import type { Question } from "./Ask";
 
 // One overlay at a time, opened from anywhere, rendered by shell/Overlays.tsx.
@@ -14,7 +16,9 @@ export type PaletteScope =
   /** Which snippet runs in a new session on this host? */
   | { ask: "snippet"; host: Host }
   /** Where does this snippet run? */
-  | { ask: "host"; snippet: Snippet };
+  | { ask: "host"; snippet: Snippet }
+  /** Which terminal goes beside this one? */
+  | { ask: "beside"; tab: Tab; at: Beside };
 
 export type Overlay =
   | { kind: "palette"; scope?: PaletteScope }
@@ -25,6 +29,7 @@ export type Overlay =
   | { kind: "snippet"; snippet?: Snippet }
   /** `reopen`: a key that is in the vault but that the passkey does not open. */
   | { kind: "vault-key"; reopen?: VaultKey; done?: () => void }
+  | { kind: "files"; tab: Tab; files?: File[]; path?: string }
   | ({ kind: "ask" } & Question);
 
 const [overlay, setOverlay] = createSignal<Overlay>();

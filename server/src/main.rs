@@ -870,8 +870,13 @@ fn target_ssh_command(
         "-F".to_string(),
         "/dev/null".to_string(),
         "-tt".to_string(),
+        // A host that crashed or left the network says nothing. Without these the
+        // terminal looks connected for up to two hours. Two minutes leave room for a
+        // switch or a router that restarts.
         "-o".to_string(),
-        "ForwardAgent=yes".to_string(),
+        "ServerAliveInterval=20".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=6".to_string(),
         "-o".to_string(),
         if identity_file.is_some() {
             "IdentitiesOnly=yes".to_string()

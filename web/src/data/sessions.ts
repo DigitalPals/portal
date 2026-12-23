@@ -3,6 +3,7 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import { ApiError, api, request } from "../api/http";
 import type { Session } from "../api/types";
 import { currentPage } from "../lib/router";
+import { onLive } from "./live";
 import { tabs } from "./tabs";
 
 // Sessions known to the server: running ones, and ended ones until the server prunes them.
@@ -42,7 +43,10 @@ export function refreshSessions(): Promise<void> {
   return (running ??= read(generation));
 }
 
-/** Poll while the page is visible: often on the sessions page, rarely elsewhere. */
+/**
+ * The server says when the list changes. The rest is for the times of the last output, and for
+ * what got lost: often on the sessions page, rarely elsewhere, and only while the page is visible.
+ */
 export function startSessions(): () => void {
   const mine = ++generation;
   let timer: ReturnType<typeof setTimeout>;
@@ -62,8 +66,10 @@ export function startSessions(): () => void {
     return dispose;
   });
   document.addEventListener("visibilitychange", tick);
+  const deaf = onLive("sessions", () => void refreshSessions());
   return () => {
     generation++;
+    deaf();
     running = undefined;
     clearTimeout(timer);
     dispose();

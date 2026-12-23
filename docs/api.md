@@ -114,6 +114,7 @@ PATCH  /api/sessions/{id}
 DELETE /api/sessions/{id}
 GET    /api/sessions/{id}/output
 GET    /api/sessions/terminal
+GET    /api/hosts/facts
 ```
 
 All of them except `/api/info` need a [sign-in](#sign-in).
@@ -161,6 +162,9 @@ revisions return HTTP `409 Conflict`.
 `GET /api/sync/v2/events` is an SSE stream. It emits `sync`
 events with the latest revisions, so a browser hears it when another one saved something. The stream ends when the login that opened
 it ends, as described for terminals below.
+
+The same stream says when something else changed, without saying what: `sessions` for the list of sessions and what runs
+in them, and `facts` for [what the server knows about hosts](#host-facts). Browsers then ask for it.
 
 ## Vault
 
@@ -259,6 +263,24 @@ starts on a new line, or at an escape sequence when there is no new line nearby.
 The response has an `ETag`, so asking again costs little until there is new
 output. An unknown session gives `404`, a session without a log an empty body.
 These requests are not in the audit log.
+
+`{"type":"install_key","request_id":"...","public_key":"ssh-ed25519 AAAA..."}` lets the host accept a key from now on,
+like `ssh-copy-id`. The server waits until the owner has signed in to the host in this terminal, and answers with
+`install_key_result`, with an `error` when it failed.
+
+`{"type":"watching","visible":true}` says that the owner is looking at this terminal, and `false` that they are not any
+more. What happens in a terminal that somebody looks at needs no alert.
+
+With `"detect_os": true` in the start request the server asks the host which system it runs, once the owner has signed in
+to it. The answer is a [host fact](#host-facts).
+
+## Host facts
+
+`GET /api/hosts/facts` returns what the server learned about addresses by connecting to them:
+`{"facts": [{"target_user": "john", "target_host": "web-1.example.net", "target_port": 22, "uname": "Linux",
+"os_release": "ID=debian", "connected_at": "..."}]}`. `connected_at` is the start of the last new session. Fields that the
+server does not know are missing. Facts belong to an address and not to a host in the synced list, so every browser has
+them, and saving them never conflicts with an edit.
 
 ## Sign-in
 

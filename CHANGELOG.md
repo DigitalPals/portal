@@ -2,6 +2,29 @@
 
 Versions before 0.7.0 are of Portal Hub, as the server was called then.
 
+## Unreleased
+
+- Typing on Android works. A suggestion of the keyboard no longer sends the whole line
+  again, no letters get lost, words show while they are typed, and a swipe on the space
+  bar moves the cursor.
+- The extra keys on a phone fit every screen. More of them are one tap away: Shift+Tab,
+  Ctrl+C, Home, End, Page Up and Down, Delete, F1 to F12 and the signs that phone
+  keyboards hide.
+- A text box for longer texts, with suggestions, corrections and dictation. It goes to
+  the terminal in one piece. On a computer: "Write a message" in the session menu.
+- Terminals beside each other, up to four. Drag a tab onto a terminal, press
+  Ctrl+Shift+\\, or use the button in the tab bar. Ctrl+Shift with an arrow goes from one
+  to the other.
+- A host that crashed or left the network is noticed after about two minutes. Before,
+  its terminal could look connected for two hours. A session that ended says why.
+- Opening a host with a running session offers to continue it.
+- The icon of a host and when you last connected are the same in every browser.
+- A link to `localhost` in a terminal opens on the host, not on your own computer.
+- Light or dark can follow your device.
+- Shift+Enter starts a new line in Claude Code, Codex, fish and other programs that
+  know it.
+- The server never offers its SSH agent to a host any more.
+
 ## 0.7.0 - 2026-12-22
 
 Portal is the web client and its server now.

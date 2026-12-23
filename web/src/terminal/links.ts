@@ -1,8 +1,7 @@
 import type { ILink, Terminal } from "@xterm/xterm";
 import { isMac } from "../lib/util";
 
-// Web and mail addresses open on Ctrl+click (⌘ on a Mac). File paths are not links
-// here: the server cannot read files on the host.
+// Web and mail addresses open on Ctrl+click (⌘ on a Mac).
 
 const ADDRESS = /\b(?:https?:\/\/|mailto:)[^\s<>"'`\x00-\x1f\x7f]+/gi;
 /** Rows looked at above and below the pointer for an address that wraps. */
@@ -28,6 +27,18 @@ export function findAddresses(text: string): { start: number; url: string }[] {
 /** The address as the browser reads it: look-alike letters and characters that turn the text around show up as codes. */
 export const plainAddress = (url: string): string => new URL(url).href;
 
+/**
+ * "localhost" in a terminal is the machine of that terminal, not the one with the browser. `host` is
+ * how Portal reaches it. When that is Portal's own server, its name in the browser does.
+ */
+export function onHost(url: string, host: string): string {
+  const own = /^(localhost|127\.[\d.]+|\[?::1\]?|0\.0\.0\.0|\[?::\]?)$/i, address = new URL(url);
+  if (!/^https?:$/.test(address.protocol) || !(own.test(address.hostname) || address.hostname.endsWith(".localhost"))) return url;
+  const name = own.test(host) ? location.hostname : host.replace(/%.*/, "");
+  address.hostname = name.includes(":") && name[0] !== "[" ? `[${name}]` : name;
+  return address.href;
+}
+
 /** Only these three may leave the terminal; a program chooses what an OSC 8 link points to. */
 export function allowed(url: string): boolean {
   try {
@@ -49,13 +60,13 @@ export interface LinkEvents {
   tap(url: string): void;
 }
 
-export function installLinks(term: Terminal, events: LinkEvents): void {
+export function installLinks(term: Terminal, host: string, events: LinkEvents): void {
   const activate = (event: MouseEvent, url: string) => {
-    if (event.button !== 0) return;
-    if (isMac ? event.metaKey : event.ctrlKey) openAddress(url);
-    else if (allowed(url)) events.tap(plainAddress(url));
+    if (event.button !== 0 || !allowed(url)) return;
+    if (isMac ? event.metaKey : event.ctrlKey) openAddress(onHost(url, host));
+    else events.tap(plainAddress(onHost(url, host)));
   };
-  const hover = (_: MouseEvent, url: string) => events.hover(allowed(url) ? plainAddress(url) : undefined);
+  const hover = (_: MouseEvent, url: string) => events.hover(allowed(url) ? plainAddress(onHost(url, host)) : undefined);
   const leave = () => events.hover(undefined);
   term.options.linkHandler = { activate, hover, leave, allowNonHttpProtocols: true };
   term.registerLinkProvider({

@@ -46,20 +46,23 @@ async function opensByItself(id: string | undefined): Promise<boolean> {
   return key !== undefined && vaultAccess() === "unlocked" && opensKey(key).catch(() => false);
 }
 
-async function open(name: string, target: Target, host: Host | undefined, run: string | undefined): Promise<void> {
+/** Gives the new tab its place, for example beside another one. */
+type Place = (id: string) => void;
+
+async function open(name: string, target: Target, host: Host | undefined, run: string | undefined, place?: Place): Promise<void> {
   const key = keyFor(host);
   // The terminal asks for the passkey when a host needs its key. A default key is only used when it opens without a question.
   const keyId = key.required || await opensByItself(key.id) ? key.id : undefined;
-  openTab({ id: crypto.randomUUID(), hostId: host?.id, name, target, keyId, run, attach: false });
+  openTab({ id: crypto.randomUUID(), hostId: host?.id, name, target, keyId, run, attach: false }, place);
 }
 
 /** Start a new session on a saved host, optionally typing a command once it is up. */
-export function connect(host: Host, run?: string): void {
+export function connect(host: Host, run?: string, place?: Place): void {
   if (!host.username.trim()) {
     openOverlay({ kind: "host", host, focus: "username" });
     return;
   }
-  void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run);
+  void open(host.name, { hostname: host.hostname, port: host.port, username: host.username }, host, run, place);
 }
 
 /** Run one command on several hosts, each in its own tab. */
@@ -135,10 +138,10 @@ export function splitAddress(input: string): Address | undefined {
 }
 
 /** Connect without saving a host. Uses the saved host when the address matches one. */
-export function quickConnect({ hostname, port, username }: Target): void {
+export function quickConnect({ hostname, port, username }: Target, place?: Place): void {
   const target = { hostname, port, username };
   const saved = sync.services.hosts.payload.hosts.find((host) =>
     host.hostname.toLowerCase() === target.hostname.toLowerCase() && host.port === target.port && host.username === target.username);
-  if (saved) connect(saved);
-  else void open(address(target), target, undefined, undefined);
+  if (saved) connect(saved, undefined, place);
+  else void open(address(target), target, undefined, undefined, place);
 }

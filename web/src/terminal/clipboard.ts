@@ -18,14 +18,16 @@ export async function copyText(text: string): Promise<boolean> {
 /** Pasted text cannot carry control sequences: "end of paste" inside it would let the rest run as commands. */
 export const cleanPaste = (text: string): string => text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g, "");
 
-export type Pasted = { text: string } | { images: Blob[] } | undefined;
+export type Pasted = { text: string } | { images: Blob[] } | { files: File[] } | undefined;
 
 /** Text wins: a copied table brings its picture along. */
 export function fromEvent(data: DataTransfer | null): Pasted {
   const text = data?.getData("text/plain");
   if (text) return { text };
-  const images = [...(data?.files ?? [])].filter((file) => file.type.startsWith("image/"));
-  return images.length ? { images } : undefined;
+  const files = [...(data?.files ?? [])];
+  if (!files.length) return undefined;
+  // Pictures go to a program in the terminal, which gets their place. Other files go to a folder.
+  return files.every((file) => file.type.startsWith("image/")) ? { images: files } : { files };
 }
 
 /** Ask the browser for the clipboard, which can show a question of its own. */

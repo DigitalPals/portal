@@ -3,6 +3,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { readEvents } from "../api/events";
 import { ApiError, api, sessionKey } from "../api/http";
 import type { Payloads, ServiceName, SyncResponse } from "../api/types";
+import { announce } from "./live";
 import { same } from "./patch";
 
 // Profile data lives on the server. The store shows the server's copy with unsaved local
@@ -245,9 +246,13 @@ export function startSync(user = ""): () => void {
     clearTimeout(reopen);
     stream?.abort();
     const { signal } = (stream = new AbortController());
+    let first = true;
     readEvents(URL + "/events", signal, (type, data) => {
-      if (type !== "sync") return;
+      if (type !== "sync") return announce(type);
       drops = 0;
+      // A new stream starts with this one. What the old one missed, nobody said.
+      if (first) for (const other of ["sessions", "facts"]) announce(other);
+      first = false;
       const { services } = JSON.parse(data) as { services: Revisions };
       if (requesting) announced = services;
       else {

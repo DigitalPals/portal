@@ -55,14 +55,14 @@ export interface ScreenEvents {
   copy(text: string): void;
 }
 
-// The terminal in front is the only one with a GPU context: browsers allow a handful per page.
-let front: TerminalScreen | undefined;
-let release: ReturnType<typeof setTimeout> | undefined;
+// Only terminals on screen have a GPU context: browsers allow a handful per page.
+const all = new Set<TerminalScreen>();
+const onScreen = () => [...all].filter((screen) => screen.isVisible);
 let gpuFailures = 0;
 
-// Terminals behind the front one get its size too, so that a switch needs no resize. The size is
-// kept for a reload: a program must not be squeezed into 80 columns until its tab is opened.
-const all = new Set<TerminalScreen>();
+// Terminals that fill the window all get the size of the one in front, so that a switch needs
+// no resize. The size is kept for a reload: a program must not be squeezed into 80 columns
+// until its tab is opened. One that shares the window keeps the size of its own place.
 const SIZE = "portal.size";
 let size = readStorage<Size>(sessionStorage, SIZE, { cols: 80, rows: 24 });
 let follow: ReturnType<typeof setTimeout> | undefined;
@@ -71,7 +71,7 @@ function setSize(next: Size): void {
   clearTimeout(follow);
   follow = setTimeout(() => {
     writeStorage(sessionStorage, SIZE, size);
-    for (const screen of all) if (screen !== front) screen.resize(size);
+    for (const screen of all) if (!screen.isVisible && !screen.shares) screen.resize(size);
   }, 400);
 }
 
@@ -79,20 +79,23 @@ function setSize(next: Size): void {
 function watchPixels(): void {
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => {
     watchPixels();
-    requestAnimationFrame(() => { front?.align(); front?.fit(); });
+    requestAnimationFrame(() => { for (const screen of onScreen()) { screen.align(); screen.fit(); } });
   }, { once: true });
 }
 watchPixels();
 
 document.fonts.addEventListener("loadingdone", (event) => {
   // Symbols and accented letters load when they first appear, and were drawn in another font until then.
-  if (event.fontfaces.some((face) => face.family.includes("Portal Mono"))) front?.drawGlyphsAgain();
+  if (event.fontfaces.some((face) => face.family.includes("Portal Mono"))) for (const screen of onScreen()) screen.drawGlyphsAgain();
 });
 
 export class TerminalScreen implements Screen {
   readonly term: Terminal;
   private gpu?: WebglAddon;
+  private release?: ReturnType<typeof setTimeout>;
   private visible = false;
+  /** Other terminals are on screen beside it. */
+  shares = false;
   /** Old output is being shown: nothing in it may be answered or acted on. */
   private past = false;
   /** Nothing was printed yet, and the cursor is hidden: there is nobody to type to. */
@@ -125,6 +128,11 @@ export class TerminalScreen implements Screen {
       return true;
     });
   }
+
+  /** What is written now happened before, so programs in it get no answer. */
+  get showsPast(): boolean { return this.past; }
+
+  get isVisible(): boolean { return this.visible; }
 
   private get inner(): Internals | undefined { return (this.term as unknown as { _core?: Internals })._core; }
 
@@ -175,7 +183,7 @@ export class TerminalScreen implements Screen {
   // Size and visibility
 
   show(): void {
-    clearTimeout(release);
+    clearTimeout(this.release);
     this.visible = true;
     this.align();
     this.takeGpu();
@@ -186,9 +194,10 @@ export class TerminalScreen implements Screen {
   hide(): void {
     if (!this.visible) return;
     this.visible = false;
-    if (front !== this) return;
-    clearTimeout(release);
-    release = setTimeout(() => this.dropGpu(), GPU_GRACE);
+    clearTimeout(this.release);
+    // Another terminal took its place, or a page did, and then it is often back in a moment.
+    if (onScreen().length) this.dropGpu();
+    else this.release = setTimeout(() => this.dropGpu(), GPU_GRACE);
   }
 
   /** Put the text on whole device pixels, also at 110% or 150% zoom. */
@@ -205,7 +214,7 @@ export class TerminalScreen implements Screen {
     const cols = Math.max(2, Math.floor((width - PADDING.left - PADDING.right) / cell.width));
     const rows = Math.max(2, Math.floor((height - PADDING.top - PADDING.bottom) / cell.height));
     if (this.resize({ cols, rows })) this.paint();
-    if (cols !== size.cols || rows !== size.rows) setSize({ cols, rows });
+    if (!this.shares && (cols !== size.cols || rows !== size.rows)) setSize({ cols, rows });
   }
 
   resize({ cols, rows }: Size): boolean {
@@ -225,8 +234,6 @@ export class TerminalScreen implements Screen {
   drawGlyphsAgain(): void { this.gpu?.clearTextureAtlas(); }
 
   private takeGpu(): void {
-    const previous = front;
-    front = this;
     if (!this.gpu && gpuFailures < 3) {
       const gpu = new WebglAddon();
       try {
@@ -243,18 +250,18 @@ export class TerminalScreen implements Screen {
         gpu.dispose();
       }
     }
-    // Last, because both terminals share the glyphs that are drawn already.
-    if (previous !== this) previous?.dropGpu();
+    // Last, because terminals share the glyphs that are drawn already.
+    for (const screen of all) if (!screen.visible) screen.dropGpu();
   }
 
   private dropGpu(): void {
+    clearTimeout(this.release);
     this.gpu?.dispose();
     this.gpu = undefined;
   }
 
   dispose(): void {
     all.delete(this);
-    if (front === this) { clearTimeout(release); front = undefined; }
     this.dropGpu();
     this.term.dispose();
   }

@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, Match, onCleanup, onMount, Show
 import { checkSession, guardSignOut, session, type SessionState } from "../api/session";
 import "../data/prefs";
 import "../lib/install";
+import { startFacts } from "../data/hosts";
 import { startSessions } from "../data/sessions";
 import { dropUnsaved, online, preload, startSync, unsaved } from "../data/sync";
 import { plural } from "../lib/text";
@@ -46,7 +47,7 @@ export function App(): JSX.Element {
 }
 
 function SignedIn(props: { user: string }): JSX.Element {
-  const stops = [startSync(props.user), startVault(), startSessions()];
+  const stops = [startSync(props.user), startVault(), startSessions(), startFacts()];
   onCleanup(() => stops.forEach((stop) => stop()));
   return <Shell />;
 }

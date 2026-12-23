@@ -1,12 +1,14 @@
-import { createEffect, createMemo, createRoot } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { readStorage, writeStorage } from "../lib/util";
-import { textOn, themeById } from "../lib/themes";
+import { textOn, themeById, themeFor } from "../lib/themes";
 
 // Appearance belongs to this browser.
 
 export interface Prefs {
   theme?: string;
+  /** Light or dark when this device is. The chosen theme is for the dark then. */
+  followDevice?: boolean;
   fontSize?: number;
   /** 1 is the normal speed. */
   scrollSpeed?: number;
@@ -15,6 +17,8 @@ export interface Prefs {
   /** Terminal text also goes into the page as text. Costs speed. */
   screenReader: boolean;
   sidebar: { pages: boolean; terminal: boolean };
+  /** On a phone: all rows of extra keys, not only the first. */
+  moreKeys?: boolean;
 }
 
 const KEY = "portal.prefs";
@@ -32,8 +36,12 @@ addEventListener("storage", (event) => { if (event.key === KEY) setPrefs(reconci
 
 export const FONT_SIZE = { min: 6, max: 20, fallback: 14 };
 
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const [isDark, setDark] = createSignal(dark.matches);
+dark.addEventListener("change", () => setDark(dark.matches));
+
 export const { theme, fontSize, scrollSpeed } = createRoot(() => {
-  const theme = createMemo(() => themeById(prefs.theme));
+  const theme = createMemo(() => (prefs.followDevice ? themeFor(prefs.theme, isDark()) : themeById(prefs.theme)));
   const fontSize = createMemo(() => prefs.fontSize ?? FONT_SIZE.fallback);
   const scrollSpeed = createMemo(() => prefs.scrollSpeed ?? 1);
   createEffect(() => {

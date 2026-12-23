@@ -13,6 +13,10 @@ export interface TerminalHandle {
   copySelection(): Promise<boolean>;
   pasteClipboard(): Promise<void>;
   uploadImage(image: Blob): Promise<void>;
+  /** Open the text box, for more than a word. */
+  write(): void;
+  /** Let the host accept this key from now on. Waits for the sign-in. */
+  installKey(publicKey: string): Promise<void>;
   reconnect(): void;
   clear(): void;
 }

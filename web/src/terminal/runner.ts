@@ -4,15 +4,32 @@ import type { Terminal } from "@xterm/xterm";
 export const isQuestion = (line: string): boolean =>
   /(password|passphrase|passcode|verification|one-time|\botp|token|\bpin\b|\bcode\b|yes\/no)[^$#%>]*[:?)\]]\s*$/i.test(line);
 
-/** ssh says so on its last lines, before the session ends. */
-export function signInRefused(term: Terminal): boolean {
-  const buffer = term.buffer.active, end = buffer.baseY + buffer.cursorY;
-  let text = "";
-  for (let row = Math.max(0, end - 7); row <= end; row++) {
-    const line = buffer.getLine(row);
-    text += (line?.isWrapped ? "" : "\n") + (line?.translateToString(!buffer.getLine(row + 1)?.isWrapped) ?? "");
+/**
+ * refused: the host did not accept the sign-in. lost: it stopped answering. closed: it ended the
+ * connection itself, as in a restart. exit: the shell ended.
+ */
+export type End = "refused" | "lost" | "closed" | "exit";
+
+// The words of ssh itself, which start a line. A program on the host can print the same ones, but not as its last.
+const SAYS: [End, RegExp][] = [
+  ["refused", /Permission denied \([\w,-]+\)|Too many authentication failures/],
+  ["lost", /^(?:Timeout, server .+ not responding|client_loop: send disconnect|Read from remote host .+: |Connection reset by |ssh_dispatch_run_fatal: .+: (?:Broken pipe|Connection (?:timed out|reset)))/m],
+  ["closed", /^(?:Connection to .+ closed by remote host|Connection closed by )/m],
+];
+
+/** Why a session ended. ssh says so on its last lines, which can be wrapped on a small screen. */
+export function endOf(term: Terminal): End {
+  const buffer = term.buffer.active, last: string[] = [];
+  let line = "";
+  for (let row = buffer.baseY + buffer.cursorY; row >= 0 && last.length < 3; row--) {
+    const now = buffer.getLine(row);
+    line = (now?.translateToString(!buffer.getLine(row + 1)?.isWrapped) ?? "") + line;
+    if (now?.isWrapped) continue;
+    if (line.trim()) last.unshift(line);
+    line = "";
   }
-  return /Permission denied \([\w,-]+\)|Too many authentication failures/.test(text);
+  const text = last.join("\n");
+  return SAYS.find(([, pattern]) => pattern.test(text))?.[0] ?? "exit";
 }
 
 /**

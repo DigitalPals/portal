@@ -22,6 +22,7 @@ export function installBrowser(): void {
   vi.stubGlobal("document", page);
   vi.stubGlobal("location", new URL("http://portal.test/"));
   vi.stubGlobal("history", { replaceState() {}, pushState() {} });
+  vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), { media: query, matches: query.includes("min-width") }));
   vi.stubGlobal("addEventListener", windowEvents.addEventListener.bind(windowEvents));
   vi.stubGlobal("removeEventListener", windowEvents.removeEventListener.bind(windowEvents));
 }

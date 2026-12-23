@@ -104,6 +104,18 @@ const streams = new Set();
 const passkeys = new Map();
 setInterval(() => { for (const stream of streams) stream.write(":\n\n"); }, 15_000);
 const revisions = () => Object.fromEntries(Object.entries(services).map(([name, item]) => [name, item.revision]));
+const system = (hostname) => { const os = systems.get(hostname) ?? "ubuntu"; return os.endsWith("bsd") ? { uname: os } : { uname: "Linux", os_release: `ID=${os}` }; };
+/** What the server learned about hosts. Most of them it knows from before. */
+const facts = hosts.filter((item) => systems.get(item.hostname)).map((item, at) => ({
+  target_user: item.username, target_host: item.hostname, target_port: item.port, ...system(item.hostname), connected_at: ago(60 * (at + 1) ** 2),
+}));
+const announce = (what) => { for (const stream of streams) stream.write(`event: ${what}\ndata: {}\n\n`); };
+function learn({ target_user, target_host, target_port }, news) {
+  let fact = facts.find((item) => item.target_user === target_user && item.target_host === target_host && item.target_port === target_port);
+  if (!fact) facts.push(fact = { target_user, target_host, target_port });
+  Object.assign(fact, news);
+  announce("facts");
+}
 const syncEvent = () => `event: sync\ndata: ${JSON.stringify({ api_version: 2, generated_at: ago(0), services: revisions() })}\n\n`;
 
 createServer(async (req, res) => {
@@ -152,6 +164,7 @@ createServer(async (req, res) => {
     streams.add(res);
     return req.on("close", () => streams.delete(res));
   }
+  if (route === "GET /api/hosts/facts") return send(200, { api_version: 2, facts });
   if (route === "GET /api/sessions") return send(200, { api_version: 2, generated_at: ago(0), sessions: sessions.map(({ output, ...item }) => ({ ...item, last_output_at: item.updated_at })) });
   const found = id && sessions.find((item) => item.session_id === id);
   if (url.pathname.startsWith("/api/sessions/") && url.pathname !== "/api/sessions/terminal") {
@@ -251,7 +264,9 @@ function fakeShell(ws) {
     ws.send(Buffer.from("\x1b[H\x1b[J")); // dtach clears the screen when a client attaches
     if (HOSTS[start.target_host]?.denied) { out(`${start.target_user}@${start.target_host}: Permission denied (publickey,password).\r\n`); return end(); }
     if (!known) { out(`Welcome to the mock server (${start.cols}x${start.rows}).\r\n\r\n`); prompt(); }
-    if (start.detect_os) setTimeout(() => say({ type: "os_detected", uname: "Linux", os_release: `ID=${systems.get(start.target_host) ?? "ubuntu"}` }), 300);
+    if (!known) learn(start, { connected_at: ago(0) });
+    if (start.detect_os) setTimeout(() => learn(start, system(start.target_host)), 300);
+    announce("sessions");
   };
   let pending;
   ws.on("message", (data, binary) => {

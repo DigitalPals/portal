@@ -12,6 +12,7 @@ const views = createParts<Overlay["kind"]>({
   shortcuts: () => import("./Shortcuts").then((file) => file.Shortcuts),
   snippet: () => import("./SnippetEditor").then((file) => file.SnippetEditor),
   "vault-key": () => import("./VaultKeyEditor").then((file) => file.VaultKeyEditor),
+  files: () => import("../files/FilesDialog").then((file) => file.FilesDialog),
 });
 
 export function Overlays(): JSX.Element {

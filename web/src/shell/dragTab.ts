@@ -13,24 +13,29 @@ export function dropIndex(boxes: { left: number; width: number }[], from: number
   }, from);
 }
 
+/** What happens below the strip, where the terminals are. `over` says whether the tab can go there. */
+export interface Below { over(x: number, y: number): boolean; leave(): void; drop(): void }
+const DEPTH = 26;
+
 /**
  * Drag one tab along the strip. The tab stays under the pointer and its neighbours
- * slide aside; the list itself changes once, on release. Escape puts it back.
+ * slide aside; the list itself changes once, on release. Escape puts it back. Further down it
+ * can go beside a terminal.
  */
-export function dragTab(down: PointerEvent, node: HTMLElement, strip: HTMLElement, onActive: (active: boolean) => void, onDrop: (to: number) => void): void {
+export function dragTab(down: PointerEvent, node: HTMLElement, strip: HTMLElement, onActive: (active: boolean) => void, onDrop: (to: number) => void, below?: Below): void {
   const nodes = [...strip.children] as HTMLElement[];
   const from = nodes.indexOf(node);
   const boxes = nodes.map((item) => ({ left: item.offsetLeft, width: item.offsetWidth }));
   const own = boxes[from]!;
   const last = boxes.at(-1)!;
   const origin = down.clientX + strip.scrollLeft;
-  let active = false;
+  let active = false, under = false;
   let to = from;
   let x = down.clientX;
   let frame = 0;
 
   const place = () => {
-    const moved = Math.max(boxes[0]!.left - own.left, Math.min(x + strip.scrollLeft - origin, last.left + last.width - own.left - own.width));
+    const moved = under ? 0 : Math.max(boxes[0]!.left - own.left, Math.min(x + strip.scrollLeft - origin, last.left + last.width - own.left - own.width));
     to = dropIndex(boxes, from, moved);
     node.style.translate = `${moved}px`;
     nodes.forEach((item, at) => {
@@ -48,6 +53,7 @@ export function dragTab(down: PointerEvent, node: HTMLElement, strip: HTMLElemen
   };
   const onMove = (event: PointerEvent) => {
     x = event.clientX;
+    const was = under;
     if (!event.buttons) return finish(false); // released before this file was there
     if (!active) {
       if (Math.abs(x - down.clientX) < START) return;
@@ -56,6 +62,8 @@ export function dragTab(down: PointerEvent, node: HTMLElement, strip: HTMLElemen
       onActive(true);
       frame = requestAnimationFrame(scroll);
     }
+    under = event.clientY > strip.getBoundingClientRect().bottom + DEPTH && (below?.over(x, event.clientY) ?? false);
+    if (was && !under) below!.leave();
     place();
   };
   const finish = (drop: boolean) => {
@@ -65,7 +73,8 @@ export function dragTab(down: PointerEvent, node: HTMLElement, strip: HTMLElemen
     const before = node.getBoundingClientRect().left;
     onActive(false);
     for (const item of nodes) item.style.translate = "";
-    if (drop && to !== from) onDrop(to);
+    if (under) { if (drop) below!.drop(); else below!.leave(); }
+    else if (drop && to !== from) onDrop(to);
     const offset = before - node.getBoundingClientRect().left;
     if (offset && !matchMedia("(prefers-reduced-motion: reduce)").matches) node.animate({ translate: [`${offset}px`, "0px"] }, { duration: 160, easing: "cubic-bezier(.2, .8, .2, 1)" });
   };

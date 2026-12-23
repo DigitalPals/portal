@@ -139,6 +139,8 @@ kbd {
 @media (hover: none) { .menu { min-width: 220px; } .menu-item { height: 42px; font-size: 15px; } }
 .menu-item > span:nth-child(2) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-item .icon { width: 16px; color: var(--text-2); }
+.menu-item:has(small) { height: auto; padding-block: 6px; line-height: 1.35; }
+.menu-item small { display: block; font-size: 12px; font-weight: 450; color: var(--text-2); }
 .menu-item:focus { outline: 0; background: var(--hover); }
 .menu-item.danger, .menu-item.danger .icon { color: var(--danger); }
 .menu-item.danger:focus { background: var(--danger-wash); color: color-mix(in srgb, var(--danger) 60%, var(--text)); }

@@ -1,51 +1,82 @@
-import { For, onCleanup, type JSX } from "solid-js";
+import { createMemo, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Terminal } from "@xterm/xterm";
-import { Icon } from "../ui/Icon";
-import { arrow, type Modifier } from "./keys";
+import { prefs, setPref } from "../data/prefs";
+import { Icon, type IconName } from "../ui/Icon";
+import { arrow, functionKey, type Modifier } from "./keys";
 
-/** The keys a phone keyboard lacks. Pressing one keeps the keyboard open. */
+type Name = "ctrl" | "alt";
+/** `repeat`: goes on while the finger stays on it. */
+interface Key { label?: string; icon?: IconName; name?: string; data?: () => string; repeat?: boolean; modifier?: Name; press?: () => void; pressed?: boolean }
+
+const plain = (label: string, data: string, name?: string, repeat?: boolean): Key => ({ label, name, data: () => data, repeat });
+const symbol = (char: string): Key => plain(char, char);
+
+/**
+ * The keys that a phone keyboard lacks or hides. The first row is always there and fits the
+ * narrowest phone; the others open below it and stay as they were left. Pressing a key
+ * keeps the keyboard open.
+ */
 export function KeyBar(props: {
   term: Terminal;
   ctrl: Modifier; alt: Modifier;
-  onModifier: (key: "ctrl" | "alt", value: Modifier) => void;
+  onModifier: (key: Name, value: Modifier) => void;
   send: (data: string) => void;
   paste: () => void;
+  files: () => void;
+  /** The text box above the keys. */
+  writing: boolean;
+  onWrite: () => void;
 }): JSX.Element {
-  // A key counts when it is let go, so that a swipe along the bar types nothing.
-  let repeat: ReturnType<typeof setTimeout> | undefined, repeated = false;
-  const stop = () => clearTimeout(repeat);
+  const cursor = (label: string, name: string, direction: Parameters<typeof arrow>[1]): Key => ({ label, name, data: () => arrow(props.term, direction), repeat: direction !== "H" && direction !== "F" });
+  const rows = createMemo((): Key[][] => [
+    [
+      plain("esc", "\x1b", "Escape"), plain("tab", "\t", "Tab"), { label: "ctrl", modifier: "ctrl" },
+      cursor("←", "Left", "D"), cursor("↓", "Down", "B"), cursor("↑", "Up", "A"), cursor("→", "Right", "C"),
+      { icon: "compose", name: "Write a message", press: () => props.onWrite(), pressed: props.writing },
+      { icon: "keyboard", name: prefs.moreKeys ? "Fewer keys" : "More keys", press: () => setPref("moreKeys", !prefs.moreKeys), pressed: prefs.moreKeys },
+    ],
+    ...(prefs.moreKeys ? [
+      [
+        plain("⇧tab", "\x1b[Z", "Shift Tab"), { label: "alt", modifier: "alt" as const }, plain("^C", "\x03", "Control C"),
+        cursor("home", "Home", "H"), cursor("end", "End", "F"), plain("pgup", "\x1b[5~", "Page Up", true), plain("pgdn", "\x1b[6~", "Page Down", true),
+        { icon: "clipboard" as const, name: "Paste", press: () => props.paste() }, { icon: "paperclip" as const, name: "Files", press: () => props.files() },
+      ],
+      ["|", "/", "~", "-", "_", "*", "$", ">", "`"].map(symbol),
+      [
+        ...["\\", "{", "}", "[", "]", "<", "&", ";", "'", "\""].map(symbol), plain("del", "\x1b[3~", "Delete", true), plain("ins", "\x1b[2~", "Insert"),
+        ...Array.from({ length: 12 }, (_, at) => plain(`F${at + 1}`, functionKey(at + 1))),
+      ],
+    ] : []),
+  ]);
+
+  // A key counts when it is let go, so that a swipe along a row types nothing.
+  let again: ReturnType<typeof setTimeout> | undefined, repeated = false;
+  const stop = () => clearTimeout(again);
   const hold = (data: () => string) => {
-    const again = () => { repeated = true; props.send(data()); repeat = setTimeout(again, 55); };
-    repeated = false;
-    repeat = setTimeout(again, 380);
+    const next = () => { repeated = true; props.send(data()); again = setTimeout(next, 55); };
+    again = setTimeout(next, 380);
   };
   onCleanup(stop);
   // Tap: for one key. Tap again: until tapped once more.
-  const next: Record<Modifier, Modifier> = { off: "once", once: "locked", locked: "off" };
-  const Key = (key: { label: string; name?: string; data: string }) => (
-    <button type="button" aria-label={key.name} onClick={() => props.send(key.data)}>{key.label}</button>
-  );
-  const Arrow = (key: { label: string; name: string; direction: "A" | "B" | "C" | "D" }) => {
-    const data = () => arrow(props.term, key.direction);
+  const NEXT: Record<Modifier, Modifier> = { off: "once", once: "locked", locked: "off" };
+  const Button = ({ label, icon, name, data, repeat, modifier, press, pressed }: Key): JSX.Element => {
+    const state = () => (modifier ? props[modifier] : pressed ? "once" : undefined);
+    const tap = () => {
+      if (modifier) props.onModifier(modifier, NEXT[props[modifier]]);
+      else if (press) press();
+      else if (!repeated) props.send(data!());
+    };
     return (
-      <button type="button" aria-label={key.name} onPointerDown={() => hold(data)} onPointerUp={stop} onPointerCancel={stop} onPointerLeave={stop}
-        onClick={() => { if (!repeated) props.send(data()); repeated = false; }}>{key.label}</button>
+      <button type="button" aria-label={name} data-long={label && /[mgp⇧]/.test(label) && label.length > 3 ? "" : undefined} data-state={state()} aria-pressed={modifier ? state() !== "off" : pressed}
+        onPointerDown={() => { repeated = false; if (repeat) hold(data!); }} onPointerUp={stop} onPointerCancel={stop} onPointerLeave={stop} onClick={tap}>
+        <Show when={icon} fallback={label}>{(shape) => <Icon name={shape()} size={18} />}</Show>
+      </button>
     );
   };
   return (
     // Without this the button takes the focus and the keyboard closes.
     <div class="term-keys" role="toolbar" aria-label="Extra keys" on:mousedown={(event: MouseEvent) => event.preventDefault()}>
-      <Key label="esc" name="Escape" data={"\x1b"} />
-      <Key label="tab" name="Tab" data={"\t"} />
-      <For each={["ctrl", "alt"] as const}>
-        {(key) => <button type="button" aria-pressed={props[key] !== "off"} data-state={props[key]} onClick={() => props.onModifier(key, next[props[key]])}>{key}</button>}
-      </For>
-      <Arrow label="←" name="Left" direction="D" />
-      <Arrow label="↓" name="Down" direction="B" />
-      <Arrow label="↑" name="Up" direction="A" />
-      <Arrow label="→" name="Right" direction="C" />
-      <button type="button" aria-label="Paste" onClick={() => props.paste()}><Icon name="clipboard" size={17} /></button>
-      <For each={["|", "/", "~", "-"]}>{(char) => <Key label={char} data={char} />}</For>
+      <For each={rows()}>{(row) => <div class="term-key-row"><For each={row}>{(key) => <Button {...key} />}</For></div>}</For>
     </div>
   );
 }

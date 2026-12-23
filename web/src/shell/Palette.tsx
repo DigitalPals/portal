@@ -4,7 +4,8 @@ import type { Host, Snippet } from "../api/types";
 import { signOut } from "../api/session";
 import { connect, connectAll, parseTarget, quickConnect, readAddress } from "../data/connect";
 import { hostOs, lastConnected } from "../data/hosts";
-import { openSession, sessionName, tabTitle } from "../data/names";
+import { joinTab } from "../data/splits";
+import { openSession, sessionName, tabName, tabTitle } from "../data/names";
 import { FONT_SIZE, fontSize, prefs, setPref, theme } from "../data/prefs";
 import { activeSessions, clock } from "../data/sessions";
 import { sync } from "../data/sync";
@@ -20,7 +21,7 @@ import { Icon, Kbd, Modal, osLabel, OsTile, type IconName } from "../ui";
 import { report } from "./actions";
 import { closeOverlay, openOverlay, type PaletteScope } from "./overlays";
 import { tabKey } from "./shortcuts";
-import { sessionMenu } from "./tabMenus";
+import { duplicateTab, sessionMenu } from "./tabMenus";
 import "../styles/overlays.css";
 
 interface Item {
@@ -144,8 +145,11 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ...PAGES.map(([page, icon, words]): Item => ({ id: page, group: "Go to", title: titleOf(page), icon, quiet: true, also: also(words), verb: "Go to page", run: () => go({ page }) })),
       ...THEMES.map((item): Item => ({
         id: item.id, group: "Theme", title: item.name, icon: theme().id === item.id ? "check" : "palette", quiet: true, hint: () => (item.dark ? "Dark" : "Light"),
-        also: [{ text: "theme appearance colours colors", weight: 0.7 }, { text: item.dark ? "dark" : "light", weight: 0.6 }], verb: "Use theme", run: () => setPref("theme", item.id),
+        also: [{ text: "theme appearance colours colors", weight: 0.7 }, { text: item.dark ? "dark" : "light", weight: 0.6 }], verb: "Use theme",
+        // A light one is only for the light while Portal follows the device, so choosing it ends that.
+        run: () => { setPref("theme", item.id); if (!item.dark && prefs.followDevice) setPref("followDevice", false); },
       })),
+      { id: "follow", group: "Theme", title: "Follow this device", icon: prefs.followDevice ? "check" : "palette", quiet: true, hint: () => "Light or dark", also: also("theme appearance colours colors light dark system auto same"), verb: prefs.followDevice ? "Stop following" : "Follow", run: () => setPref("followDevice", !prefs.followDevice) },
       ...(prefs.theme ? [{ id: "theme", group: "Theme", title: "Default theme", icon: "palette" as const, quiet: true, also: also("theme appearance colours colors same"), verb: "Use theme", run: () => setPref("theme", undefined) }] : []),
     ];
   };
@@ -153,6 +157,20 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
   const items = createMemo((): Item[] => {
     const at = scope();
     if (at?.ask === "connect") return recentHosts().map((host) => connectItem(host, "Hosts"));
+    if (at?.ask === "beside") {
+      const { tab } = at, place = (id: string) => joinTab(id, at.at), here = tabs.filter((item) => item.id === tab.id || (tab.group && item.group === tab.group)), taken = new Set(tabs.map((item) => item.id));
+      return [
+        { id: "again", group: "This host", title: `New session on ${hostOf(tab)?.name ?? address(tab.target)}`, icon: "plus", verb: "Open beside it", run: () => duplicateTab(tab, place) },
+        ...tabsByUse().filter((item) => !here.includes(item)).map((item): Item => ({
+          id: item.id, group: "Open tabs", title: tabTitle(item), detail: address(item.target), host: hostOf(item) ?? null, live: item.status === "connected", verb: "Put beside it", bonus: 5, also: [{ text: item.name, weight: 1 }],
+          run: () => { place(item.id); go({ tab: item.id }); },
+        })),
+        ...activeSessions().filter((session) => !taken.has(session.session_id)).map((session): Item => ({
+          id: session.session_id, group: "Running sessions", title: sessionName(session), detail: address(sessionTarget(session)), host: sessionHost(session) ?? null, live: true, bonus: 3, verb: "Open beside it", run: () => openSession(session, place),
+        })),
+        ...recentHosts().map((host) => hostItem(host, "Hosts", "Open beside it", () => connect(host, undefined, place))),
+      ];
+    }
     if (at?.ask === "edit") return recentHosts().map((host) => hostItem(host, "Hosts", "Edit", () => editHost(host)));
     if (at?.ask === "insert") return snippets().map((snippet) => snippetItem(snippet, shell() ? insert(snippet) : elsewhere(snippet)));
     if (at?.ask === "snippet") return snippets().map((snippet) => snippetItem(snippet, { verb: `Run on ${at.host.name}`, run: () => connect(at.host, snippet.command) }));
@@ -181,9 +199,9 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       group.rows.push({ row, score });
     };
     const plain = (item: Item): Row => ({ ...item, titleHits: [], detailHits: [] });
-    const mayConnect = !scope() || scope()!.ask === "connect";
+    const at0 = scope(), mayConnect = !at0 || at0.ask === "connect" || at0.ask === "beside";
     const target = mayConnect ? parseTarget(query()) : undefined;
-    if (target) add(plain({ id: "target", group: "Connect", title: `Connect to ${address(target)}`, detail: target.left && `Left out: ${target.left}`, icon: "terminal", verb: "Connect", run: () => quickConnect(target) }), 1000);
+    if (target) add(plain({ id: "target", group: "Connect", title: `Connect to ${address(target)}`, detail: target.left && `Left out: ${target.left}`, icon: "terminal", verb: "Connect", run: () => quickConnect(target, at0?.ask === "beside" ? (id) => joinTab(id, at0.at) : undefined) }), 1000);
     if (!parts.length) for (const item of list) if (!item.quiet || scope()) add(plain(item), 0);
     // Loose letters only count when nothing really matches; next to a real match they are noise.
     for (const fuzzy of parts.length ? [false, true] : []) {
@@ -254,9 +272,9 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
 
   const label = () => {
     const at = scope();
-    return !at ? "Find a host, session or command" : at.ask === "connect" ? "Connect to a host or user@hostname" : at.ask === "edit" ? "Edit which host?" : at.ask === "insert" ? "Find a snippet to insert" : at.ask === "snippet" ? "Run a snippet on this host" : "Run it on which host?";
+    return !at ? "Find a host, session or command" : at.ask === "beside" ? "What goes beside it?" : at.ask === "connect" ? "Connect to a host or user@hostname" : at.ask === "edit" ? "Edit which host?" : at.ask === "insert" ? "Find a snippet to insert" : at.ask === "snippet" ? "Run a snippet on this host" : "Run it on which host?";
   };
-  const chip = () => { const at = scope(); return at?.ask === "snippet" ? at.host.name : at?.ask === "host" ? at.snippet.name : undefined; };
+  const chip = () => { const at = scope(); return at?.ask === "snippet" ? at.host.name : at?.ask === "host" ? at.snippet.name : at?.ask === "beside" ? tabName(at.tab) : undefined; };
 
   return (
     <Modal class="palette" label="Command palette" onClose={props.onClose}>

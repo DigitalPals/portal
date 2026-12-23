@@ -70,6 +70,10 @@ export const THEMES: readonly PortalTheme[] = [
 export const themeById = (id: string | undefined): PortalTheme =>
   THEMES.find((theme) => theme.id === id) ?? THEMES[0]!;
 
+/** The theme for a device that is dark or light now: the chosen one when it fits, else the first that does. */
+export const themeFor = (id: string | undefined, dark: boolean): PortalTheme =>
+  [themeById(id), ...THEMES].find((theme) => theme.dark === dark)!;
+
 /** Black or white, whichever reads better on `background`. */
 export function textOn(background: string): string {
   const [r, g, b] = [1, 3, 5].map((at) => {

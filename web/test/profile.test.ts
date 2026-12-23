@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FakeServer, FakeStream, host } from "./fake-server";
+import { FakeServer, FakeStream, host, json } from "./fake-server";
 import {
-  deleteGroup, deleteHost, duplicateHost, findHost, hostOs, lastConnected, newGroup, newHost, noteHost, restoreHost, saveGroup, saveHost, validateHost,
+  deleteGroup, deleteHost, duplicateHost, findHost, hostOs, lastConnected, newGroup, newHost, restoreHost, saveGroup, saveHost, startFacts, unknownOs, validateHost,
 } from "../src/data/hosts";
+import { announce } from "../src/data/live";
 import { deleteSnippet, newSnippet, restoreSnippet, saveSnippet } from "../src/data/snippets";
 import { startSync, sync } from "../src/data/sync";
 
@@ -87,14 +88,22 @@ describe("hosts", () => {
     expect("parent_id" in saved().groups[0]).toBe(false);
   });
 
-  it("remembers the system and last connection in this browser only", () => {
-    server.requests = [];
-    noteHost(id(1), { os: "debian" });
-    noteHost(id(1), { connected: "2026-12-21T10:00:00Z" });
-    expect(hostOs(findHost(id(1)))).toBe("debian");
+  it("gets the system and the last connection of an address from the server", async () => {
+    let facts: object[] = [{ target_user: "john", target_host: "h1.example.net", target_port: 22, uname: "Linux", os_release: "ID=debian", connected_at: "2026-12-21T10:00:00Z" }];
+    server.other = (_, path) => (path === "/api/hosts/facts" ? json({ facts }) : undefined);
+    const stopFacts = startFacts();
+    expect(unknownOs(findHost(id(1))!)).toBe(true);
+    announce("facts");
+    await vi.waitFor(() => expect(hostOs(findHost(id(1)))).toBe("debian"));
     expect(lastConnected(findHost(id(1))!)).toBe("2026-12-21T10:00:00Z");
+    // The same address in another spelling; another port is another machine.
+    expect(hostOs(host(1, { hostname: "H1.Example.NET" }))).toBe("debian");
+    expect(hostOs(host(1, { id: "other", port: 2222 }))).toBeUndefined();
     expect(lastConnected(host(2))).toBeUndefined();
-    expect(server.requests).toHaveLength(0);
+    facts = [];
+    announce("facts");
+    await vi.waitFor(() => expect(hostOs(findHost(id(1)))).toBeUndefined());
+    stopFacts();
   });
 });
 

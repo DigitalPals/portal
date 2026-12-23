@@ -17,6 +17,7 @@ a.btn { color: inherit; text-decoration: none; }
 .theme input:focus-visible + .theme-preview { outline: 2px solid var(--ring); outline-offset: 6px; }
 .theme-name { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
 .theme input:checked ~ .theme-name { color: var(--text); font-weight: 550; }
+.theme:has(input:disabled) { cursor: default; }
 .theme-name .icon { color: var(--accent); }
 
 .slider { display: flex; align-items: center; gap: 12px; flex: none; }

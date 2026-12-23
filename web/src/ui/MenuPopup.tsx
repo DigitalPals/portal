@@ -47,7 +47,7 @@ export function MenuPopup(props: { anchor: Anchor; items: MenuItem[]; onClose: (
               onPointerMove={(event) => event.currentTarget.focus({ preventScroll: true })}
               onClick={() => { props.onClose(); item.onSelect(); }}>
               <Show when={item.checked ? "check" : item.icon} fallback={<span class="icon" />}>{(name) => <Icon name={name()} />}</Show>
-              <span>{item.label}</span>
+              <span>{item.label}<Show when={item.note}><small>{item.note}</small></Show></span>
               <Show when={item.hint}><kbd>{item.hint}</kbd></Show>
             </button>
           )}

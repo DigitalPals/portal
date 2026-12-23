@@ -1,13 +1,33 @@
 /* The terminal and what lies over it. Loaded together with xterm.js. */
 .term-deck { position: absolute; inset: 0; }
-.term { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term); color: var(--term-fg); }
+.term { position: absolute; display: flex; flex-direction: column; background: var(--term); color: var(--term-fg); }
 .term-screen { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; transition: opacity 160ms; }
 .term[data-paused] .term-screen { opacity: .6; }
 .term-screen .xterm { height: 100%; font-synthesis: style; }
 .term-screen .xterm-viewport { overflow: hidden; background: none !important; }
 .term-screen .xterm-helper-textarea { font-size: 16px !important; } /* stops iOS from zooming in on focus */
 .term-screen .composition-view { background: var(--term); color: var(--term-fg); text-decoration: underline; }
-.term[data-dropping]::after { content: "Drop the image to upload it"; position: absolute; inset: 8px; display: grid; place-items: center; z-index: 20; border-radius: var(--r-l); font-weight: 550; color: var(--text); background: color-mix(in srgb, var(--panel) 88%, transparent); outline: 2px dashed var(--accent); outline-offset: -2px; pointer-events: none; }
+.term[data-dropping]::after { content: "Drop files to upload them"; position: absolute; inset: 8px; display: grid; place-items: center; z-index: 20; border-radius: var(--r-l); font-weight: 550; color: var(--text); background: color-mix(in srgb, var(--panel) 88%, transparent); outline: 2px dashed var(--accent); outline-offset: -2px; pointer-events: none; }
+
+/* Terminals beside each other. The lines between them can be dragged. */
+.term-deck[data-split] { background: var(--frame); }
+.term[data-shares] { border: 0 solid var(--frame); border-width: 0 2px 2px 0; overflow: hidden; }
+.term-head { flex: none; display: flex; align-items: center; gap: 7px; height: 27px; padding: 0 4px 0 10px; font-size: 12px; font-weight: 550; color: var(--text-3); background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: inset 0 2px transparent; user-select: none; }
+.term-head .truncate { flex: 1; }
+.term-head .icon-btn { width: 22px; height: 22px; opacity: 0; }
+.term:is(:hover, :focus-within) .term-head .icon-btn { opacity: 1; }
+.term[data-in-use] .term-head { color: var(--text); box-shadow: inset 0 2px var(--accent); }
+.term-divider { position: absolute; z-index: 15; touch-action: none; }
+.term-divider[data-axis="x"] { width: 9px !important; margin-left: -6px; cursor: col-resize; }
+.term-divider[data-axis="y"] { height: 9px !important; margin-top: -6px; cursor: row-resize; }
+.term-divider::after { content: ""; position: absolute; inset: 0; margin: auto; border-radius: 2px; background: var(--accent); opacity: 0; transition: opacity var(--fast); }
+.term-divider[data-axis="x"]::after { width: 3px; }
+.term-divider[data-axis="y"]::after { height: 3px; }
+.term-divider:is(:hover, :active, :focus-visible)::after { opacity: 1; }
+.term-divider:focus-visible { outline: 0; }
+
+.split-preview { position: absolute; z-index: 16; padding: 6px; pointer-events: none; transition: left 120ms var(--ease), top 120ms var(--ease), width 120ms var(--ease), height 120ms var(--ease); }
+.split-preview::after { content: ""; display: block; height: 100%; border-radius: var(--r-l); background: var(--accent-wash); outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* States */
 .term-wait { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--text-2); font-size: 13px; pointer-events: none; animation: fade 160ms; }
@@ -56,11 +76,22 @@
 
 /* Keys a phone keyboard lacks */
 @media (pointer: coarse) { .term-ended kbd { display: none; } }
-.term-keys { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; padding: 5px 6px max(5px, env(safe-area-inset-bottom)); background: var(--frame); touch-action: pan-x; }
-.term-keys button { flex: 1 0 auto; display: grid; place-items: center; min-width: 40px; height: 38px; padding: 0 6px; border-radius: 7px; font-size: 14px; font-weight: 550; color: var(--text); background: var(--surface); user-select: none; -webkit-user-select: none; }
+.term-keys { display: grid; gap: 5px; padding: 5px 6px max(5px, env(safe-area-inset-bottom)); background: var(--frame); }
+.term-key-row { display: flex; gap: 5px; }
+.term-keys button { flex: 1 1 0; display: grid; place-items: center; min-width: 0; height: 38px; border-radius: 7px; font-size: 13.5px; font-weight: 550; color: var(--text); background: var(--surface); user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+/* The first rows fit every phone. The rarest keys are in a last one that scrolls. */
+.term-key-row:nth-child(4) { overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+.term-key-row:nth-child(4) button { flex: 0 0 calc((100vw - 12px) / 8.5 - 5px); min-width: 38px; touch-action: pan-x; } /* half a key shows that there are more */
+.term-keys button[data-long] { font-size: 12px; letter-spacing: -.02em; }
 .term-keys button:active { background: var(--hover); }
 .term-keys [data-state="once"] { color: var(--accent); background: var(--accent-wash); }
 .term-keys [data-state="locked"] { color: var(--on-accent); background: var(--accent); }
+
+/* The text box over the keys */
+.term-compose { display: grid; gap: 6px; padding: 8px; background: var(--panel); color: var(--text); border-top: 1px solid var(--line); animation: rise 110ms var(--ease); }
+.term-compose textarea { width: 100%; min-height: 64px; max-height: min(200px, 34dvh); padding: 9px 11px; border: 0; border-radius: var(--r); outline: 0; resize: none; field-sizing: content; font: 450 14px/1.45 var(--font); background: var(--surface); box-shadow: inset 0 0 0 1px var(--edge); }
+.term-compose textarea:focus { box-shadow: inset 0 0 0 1.5px var(--ring); }
+@media (pointer: coarse) { .term-compose textarea { font-size: 16px; } } /* stops iOS from zooming in on focus */
 
 @media (max-width: 720px) {
   .term-find { left: 8px; right: 8px; top: 8px; }

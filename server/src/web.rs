@@ -41,15 +41,24 @@ use tower_http::trace::TraceLayer;
 use url::{Host, Url};
 use uuid::Uuid;
 
+mod account;
+mod activity;
+mod alerts;
 mod browser;
 mod client;
+mod connection;
 mod cut_over;
+mod facts;
+mod files;
+mod install_key;
 mod known_hosts;
 mod login;
 mod output;
 mod owner;
 mod pacing;
+mod sftp;
 mod vault_passkeys;
+use connection::HostConnection;
 use known_hosts::{HostKey, KnownKeys};
 use login::{Login, authenticated_login, authenticated_user};
 pub use owner::{SetupMode, owner_setup_cli};
@@ -72,6 +81,9 @@ const WEB_TERMINAL_MESSAGE_MAX_BYTES: usize =
 const WEB_TERMINAL_START_TIMEOUT: Duration = Duration::from_secs(25);
 const WEB_TERMINAL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const WEB_TERMINAL_OS_DETECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long work that follows the sign-in to a host waits for it. Somebody may have to
+/// look up a password first.
+const SIGN_IN_PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// A target decides what it sends back, so only this much is read.
 const TARGET_OUTPUT_MAX_BYTES: u64 = 64 * 1024;
 const OS_RELEASE_MARKER: &str = "__PORTAL_OS_RELEASE__\n";
@@ -103,8 +115,12 @@ struct AppState {
     db: Arc<Mutex<Connection>>,
     state_dir: PathBuf,
     public_url: String,
-    sync_events: broadcast::Sender<SyncRevisionEvent>,
+    live: broadcast::Sender<LiveEvent>,
     flows: Arc<Mutex<owner::Flows>>,
+    /// What the programs in the terminals are doing.
+    activity: Arc<activity::Board>,
+    /// Downloads that were asked for and not fetched yet.
+    downloads: Arc<files::Tickets>,
     /// Signalled after a sign-out or a passkey reset, see [`login`].
     logins_ended: watch::Sender<()>,
     stopping: Arc<AtomicBool>,
@@ -127,6 +143,18 @@ struct SyncServiceState {
 struct SyncRevisionEvent {
     user_id: String,
     services: HashMap<String, String>,
+}
+
+/// What open browsers hear at once, on the stream of `/api/sync/v2/events`.
+#[derive(Debug, Clone)]
+enum LiveEvent {
+    /// Synced data was saved.
+    Sync(SyncRevisionEvent),
+    /// A session started, ended, or its program does something else now. Browsers
+    /// read the list again.
+    Sessions,
+    /// The server learned something about a host, see [`facts`].
+    Facts,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +222,15 @@ enum WebTerminalControl {
     },
     /// Page scripts cannot send a WebSocket ping.
     Ping,
+    /// Let the host accept a key of the vault from now on.
+    InstallKey {
+        request_id: Uuid,
+        public_key: String,
+    },
+    /// Whether the owner is looking at this terminal. Then nothing has to alert them.
+    Watching {
+        visible: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -206,21 +243,6 @@ struct WebTerminalHostKeyVerification {
     key_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     old_fingerprint: Option<String>,
-}
-
-#[derive(Clone)]
-struct WebTerminalUploadTarget {
-    target_host: String,
-    target_port: u16,
-    target_user: String,
-    known_hosts_path: PathBuf,
-    identity_file: Option<PathBuf>,
-    control_path: Option<PathBuf>,
-}
-
-struct WebTerminalUploadResult {
-    request_id: Uuid,
-    result: Result<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,6 +278,9 @@ struct ListedSession {
     metadata: SessionMetadata,
     active: bool,
     last_output_at: Option<DateTime<Utc>>,
+    /// Only for a running session whose program said something about itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<activity::Activity>,
     preview_base64: Option<String>,
     preview_truncated: bool,
 }
@@ -285,13 +310,15 @@ async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>)
             }
         }
     };
-    let (sync_events, _) = broadcast::channel(256);
+    let (live, _) = broadcast::channel(256);
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
         state_dir,
         public_url,
-        sync_events,
+        live,
         flows: Arc::new(Mutex::new(owner::Flows::default())),
+        activity: Arc::default(),
+        downloads: Arc::default(),
         logins_ended: watch::Sender::new(()),
         stopping: Arc::new(AtomicBool::new(false)),
     };
@@ -299,6 +326,10 @@ async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>)
     let app = Router::new()
         .merge(client::routes())
         .merge(browser::routes())
+        .merge(account::routes())
+        .merge(alerts::routes())
+        .merge(facts::routes())
+        .merge(files::routes())
         .merge(vault_passkeys::routes())
         .route("/setup", get(owner::setup_page))
         .route("/webauthn/setup/info", post(setup_info))
@@ -510,6 +541,7 @@ fn init_db(db: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    tx.execute_batch(facts::TABLE)?;
     ensure_password_hash_column(&tx)?;
     cut_over::from_portal_hub(&tx)?;
     tx.commit()?;
@@ -577,7 +609,7 @@ async fn api_sessions(
     if let Err(response) = authenticated_user(&state, &headers) {
         return response;
     }
-    match listed_sessions(&state.state_dir, query) {
+    match listed_sessions(&state.state_dir, query, &state.activity) {
         // The web client polls this list; an audit row per poll would bury the rest.
         Ok(sessions) => Json(json!({
             "api_version": 2,
@@ -607,6 +639,7 @@ async fn api_session_delete(
                 &user_id,
                 json!({"session_id": session_id, "process_signaled": killed}),
             );
+            let _ = state.live.send(LiveEvent::Sessions);
             Json(json!({
                 "api_version": 2,
                 "session_id": session_id,
@@ -654,6 +687,7 @@ async fn api_session_update(
                     "display_name": metadata.display_name,
                 }),
             );
+            let _ = state.live.send(LiveEvent::Sessions);
             Json(json!({
                 "api_version": 2,
                 "session_id": session_id,
@@ -701,7 +735,7 @@ async fn handle_terminal_socket(state: AppState, login: Login, socket: WebSocket
         // out; the session itself goes on.
         biased;
         () = login.over(&state) => {}
-        () = run_terminal(&state, start_message, &mut ws_tx, &mut ws_rx) => {}
+        () = run_terminal(&state, &login.user_id, start_message, &mut ws_tx, &mut ws_rx) => {}
     }
 }
 
@@ -712,6 +746,7 @@ async fn send_terminal_error(ws_tx: &mut TerminalSender, message: impl std::fmt:
 
 async fn run_terminal(
     state: &AppState,
+    user_id: &str,
     start_message: Option<Result<WsMessage, axum::Error>>,
     ws_tx: &mut TerminalSender,
     ws_rx: &mut TerminalReceiver,
@@ -744,17 +779,26 @@ async fn run_terminal(
             json!({"type": "started", "session_id": start.session_id}).to_string(),
         ))
         .await;
+    let _ = state.live.send(LiveEvent::Sessions);
+    let about = facts::About::new(user_id, &start);
+    if terminal.is_new {
+        facts::connected(state, &about);
+    }
 
-    let (upload_result_tx, mut upload_result_rx) = mpsc::channel::<WebTerminalUploadResult>(8);
-    let (os_detection_tx, mut os_detection_rx) = oneshot::channel();
-    let mut os_detection_pending = start.detect_os;
+    // Answers to requests that take a while, such as uploads.
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Value>(8);
     if start.detect_os {
-        let target = terminal.upload_target.clone();
+        let (state, about) = (state.clone(), about.clone());
+        let target = terminal.connection.clone();
         tokio::spawn(async move {
-            let _ = os_detection_tx.send(detect_target_os(&target).await);
+            match detect_target_os(&target).await {
+                Ok(found) => facts::system(&state, &about, &found),
+                Err(error) => eprintln!("Portal target OS detection failed: {error:#}"),
+            }
         });
     }
 
+    let looker = activity::Looker::new(state.activity.clone(), start.session_id);
     let mut pacer = pacing::OutputPacer::new(start.flow_control);
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -788,55 +832,13 @@ async fn run_terminal(
                     break;
                 }
             }
-            upload_result = upload_result_rx.recv() => {
-                let Some(upload_result) = upload_result else {
-                    continue;
-                };
-                let payload = match upload_result.result {
-                    Ok(path) => json!({
-                        "type": "upload_file_result",
-                        "request_id": upload_result.request_id,
-                        "path": path,
-                    }),
-                    Err(error) => json!({
-                        "type": "upload_file_result",
-                        "request_id": upload_result.request_id,
-                        "error": error,
-                    }),
-                };
+            Some(reply) = reply_rx.recv() => {
                 if ws_tx
-                    .send(WsMessage::Text(payload.to_string()))
+                    .send(WsMessage::Text(reply.to_string()))
                     .await
                     .is_err()
                 {
                     break;
-                }
-            }
-            os_detection = &mut os_detection_rx, if os_detection_pending => {
-                os_detection_pending = false;
-                match os_detection {
-                    Ok(Ok(detection)) => {
-                        let mut payload = json!({
-                            "type": "os_detected",
-                            "uname": detection.uname,
-                        });
-                        if let Some(os_release) = detection.os_release {
-                            payload["os_release"] = Value::String(os_release);
-                        }
-                        if ws_tx
-                            .send(WsMessage::Text(payload.to_string()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        eprintln!("Portal target OS detection failed: {error:#}");
-                    }
-                    Err(_) => {
-                        eprintln!("Portal target OS detection task ended unexpectedly");
-                    }
                 }
             }
             message = ws_rx.next() => {
@@ -866,19 +868,20 @@ async fn run_terminal(
                                 filename,
                                 contents_base64,
                             }) => {
-                                let upload_target = terminal.upload_target.clone();
-                                let upload_result_tx = upload_result_tx.clone();
+                                let target = terminal.connection.clone();
+                                let reply_tx = reply_tx.clone();
                                 tokio::spawn(async move {
-                                    let result = upload_file_to_target(
-                                        upload_target,
-                                        filename,
-                                        contents_base64,
-                                    )
-                                    .await
-                                    .map_err(|error| error.to_string());
-                                    let _ = upload_result_tx
-                                        .send(WebTerminalUploadResult { request_id, result })
-                                        .await;
+                                    let upload =
+                                        upload_file_to_target(target, filename, contents_base64);
+                                    let mut reply = json!({
+                                        "type": "upload_file_result",
+                                        "request_id": request_id,
+                                    });
+                                    match upload.await {
+                                        Ok(path) => reply["path"] = path.into(),
+                                        Err(error) => reply["error"] = error.to_string().into(),
+                                    }
+                                    let _ = reply_tx.send(reply).await;
                                 });
                             }
                             Ok(WebTerminalControl::Ack { bytes }) => pacer.acknowledge(bytes),
@@ -886,6 +889,27 @@ async fn run_terminal(
                                 let _ = ws_tx
                                     .send(WsMessage::Text(json!({"type": "pong"}).to_string()))
                                     .await;
+                            }
+                            Ok(WebTerminalControl::InstallKey {
+                                request_id,
+                                public_key,
+                            }) => {
+                                let target = terminal.connection.clone();
+                                let reply_tx = reply_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = install_key::install(&target, &public_key).await;
+                                    let mut reply = json!({
+                                        "type": "install_key_result",
+                                        "request_id": request_id,
+                                    });
+                                    if let Err(error) = result {
+                                        reply["error"] = error.to_string().into();
+                                    }
+                                    let _ = reply_tx.send(reply).await;
+                                });
+                            }
+                            Ok(WebTerminalControl::Watching { visible }) => {
+                                looker.set(visible);
                             }
                             Ok(WebTerminalControl::HostKeyResponse { .. }) | Err(_) => {}
                         }
@@ -933,7 +957,7 @@ async fn coalesce_terminal_output(
 }
 
 async fn upload_file_to_target(
-    target: WebTerminalUploadTarget,
+    target: HostConnection,
     filename: String,
     contents_base64: String,
 ) -> Result<String> {
@@ -1055,42 +1079,9 @@ fn target_upload_stream_error(
 
 /// A command next to a running terminal. It normally goes through the terminal's own
 /// SSH connection; without that, the target must have the key the owner trusts.
-fn target_ssh_command(target: &WebTerminalUploadTarget) -> TokioCommand {
-    let mut command = TokioCommand::new("ssh");
+fn target_upload_ssh_command(target: &HostConnection, filename: &str) -> TokioCommand {
+    let mut command = target.ssh();
     command
-        .arg("-F")
-        .arg("/dev/null")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=yes")
-        .arg("-o")
-        .arg(super::host_key_alias(
-            &target.target_host,
-            target.target_port,
-        ))
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            target.known_hosts_path.display()
-        ))
-        .arg("-p")
-        .arg(target.target_port.to_string())
-        .arg("-l")
-        .arg(&target.target_user);
-    if let Some(control_path) = &target.control_path {
-        command
-            .arg("-o")
-            .arg(format!("ControlPath={}", control_path.display()));
-    }
-    command
-}
-
-fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -> TokioCommand {
-    let mut command = target_ssh_command(target);
-    command
-        .arg("-o")
-        .arg("ForwardAgent=yes")
         .arg("-o")
         .arg(if target.identity_file.is_some() {
             "IdentitiesOnly=yes"
@@ -1102,9 +1093,7 @@ fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -
     if let Some(identity_file) = &target.identity_file {
         command.arg("-i").arg(identity_file);
     }
-    if target.control_path.is_some() {
-        command.arg("-o").arg("ControlMaster=auto");
-    }
+    command.arg("-o").arg("ControlMaster=auto");
     command
         .arg("--")
         .arg(&target.target_host)
@@ -1112,15 +1101,9 @@ fn target_upload_ssh_command(target: &WebTerminalUploadTarget, filename: &str) -
     command
 }
 
-async fn detect_target_os(target: &WebTerminalUploadTarget) -> Result<TargetOsDetection> {
+async fn detect_target_os(target: &HostConnection) -> Result<TargetOsDetection> {
+    target.signed_in(SIGN_IN_PATIENCE).await?;
     timeout(WEB_TERMINAL_OS_DETECTION_TIMEOUT, async {
-        let control_path = target
-            .control_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("target SSH control socket is unavailable"))?;
-        while !control_path.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
         // Let the user-facing SSH process request its PTY and shell before an
         // exec channel is opened. Some PAM setups otherwise consume login/MOTD
         // output on the metadata channel instead of the visible terminal.
@@ -1146,11 +1129,9 @@ async fn detect_target_os(target: &WebTerminalUploadTarget) -> Result<TargetOsDe
     .context("target OS detection timed out")?
 }
 
-fn target_os_detection_ssh_command(target: &WebTerminalUploadTarget) -> TokioCommand {
-    let mut command = target_ssh_command(target);
+fn target_os_detection_ssh_command(target: &HostConnection) -> TokioCommand {
+    let mut command = target.ssh_over_session();
     command
-        .arg("-o")
-        .arg("ControlMaster=no")
         .arg("--")
         .arg(&target.target_host)
         .arg(target_os_shell_command());
@@ -1329,16 +1310,14 @@ async fn wait_for_host_key_response(
             .context("terminal socket failed during host key verification")?;
 
         match message {
-            WsMessage::Text(text) => match serde_json::from_str::<WebTerminalControl>(&text) {
-                Ok(WebTerminalControl::HostKeyResponse { accepted }) => return Ok(accepted),
-                Ok(
-                    WebTerminalControl::Resize { .. }
-                    | WebTerminalControl::UploadFile { .. }
-                    | WebTerminalControl::Ack { .. }
-                    | WebTerminalControl::Ping,
-                )
-                | Err(_) => {}
-            },
+            WsMessage::Text(text) => {
+                // Everything else is about a terminal that is not there yet.
+                if let Ok(WebTerminalControl::HostKeyResponse { accepted }) =
+                    serde_json::from_str(&text)
+                {
+                    return Ok(accepted);
+                }
+            }
             WsMessage::Close(_) => bail!("terminal socket closed during host key verification"),
             WsMessage::Ping(data) => {
                 let _ = ws_tx.send(WsMessage::Pong(data)).await;
@@ -1449,13 +1428,15 @@ fn known_hosts_path(state_dir: &Path) -> PathBuf {
 }
 
 struct TerminalPty {
+    /// Whether this started the session, instead of coming back to it.
+    is_new: bool,
     master: Box<dyn portable_pty::MasterPty + Send>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
     input: pacing::PtyInput,
     output_rx: mpsc::Receiver<Vec<u8>>,
     child_exit_rx: mpsc::Receiver<()>,
     identity_file: Option<PathBuf>,
-    upload_target: WebTerminalUploadTarget,
+    connection: HostConnection,
 }
 
 fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<TerminalPty> {
@@ -1475,13 +1456,14 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     let identity_file = write_web_identity_file(state, start.private_key.as_deref())?;
     let sessions = super::State::new(state.state_dir.clone());
     let control_path = sessions.control_socket_path(start.session_id);
-    let upload_target = WebTerminalUploadTarget {
+    let connection = HostConnection {
         target_host: start.target_host.clone(),
         target_port: start.target_port,
         target_user: start.target_user.clone(),
         known_hosts_path: known_hosts_path(&state.state_dir),
         identity_file: identity_file.clone(),
-        control_path: Some(control_path.clone()),
+        control_path: control_path.clone(),
+        session_socket: sessions.session_socket_path(start.session_id),
     };
     let attach_request = super::AttachRequest {
         session_id: start.session_id,
@@ -1525,6 +1507,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
         }
     };
     let mut prepared = prepared;
+    let is_new = !prepared.should_replay;
     prepared.record_process_id(
         &sessions,
         child.process_id().and_then(|id| i32::try_from(id).ok()),
@@ -1537,6 +1520,7 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
     queue_replay_output(&prepared, &output_tx)?;
     tokio::spawn(pacing::read_output(pty.clone(), output_tx));
     let (child_exit_tx, child_exit_rx) = mpsc::channel(1);
+    let live = state.live.clone();
     thread::spawn(move || {
         let mut child = child;
         match child.wait() {
@@ -1551,17 +1535,19 @@ fn spawn_terminal_pty(state: &AppState, start: &WebTerminalStart) -> Result<Term
                 eprintln!("Portal terminal session wait failed: {error}");
             }
         }
+        let _ = live.send(LiveEvent::Sessions);
         let _ = child_exit_tx.blocking_send(());
     });
 
     Ok(TerminalPty {
+        is_new,
         master: pair.master,
         child_killer,
         input: pacing::PtyInput::new(pty),
         output_rx,
         child_exit_rx,
         identity_file,
-        upload_target,
+        connection,
     })
 }
 
@@ -1691,7 +1677,6 @@ async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -
         Err(response) => return response,
     };
     let user_id = login.user_id.clone();
-
     let initial_services = match load_sync_v2(&state, &user_id) {
         Ok(services) => revision_map(&services),
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
@@ -1700,27 +1685,28 @@ async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -
         sync_event(initial_services).unwrap_or_else(|error| error_event(error.to_string())),
     ));
 
-    let stream_user_id = user_id;
     let update_state = state.clone();
-    let updates = BroadcastStream::new(state.sync_events.subscribe()).filter_map(move |event| {
-        let stream_user_id = stream_user_id.clone();
-        let update_state = update_state.clone();
-        async move {
-            match event {
-                Ok(event) if event.user_id == stream_user_id => {
-                    Some(Ok(sync_event(event.services)
-                        .unwrap_or_else(|error| error_event(error.to_string()))))
-                }
-                Ok(_) => None,
-                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
-                    let event = load_sync_v2(&update_state, &stream_user_id)
-                        .map(|services| revision_map(&services))
-                        .and_then(|revisions| sync_event(revisions).map_err(Into::into))
-                        .unwrap_or_else(|error| error_event(error.to_string()));
-                    Some(Ok(event))
-                }
+    let updates = BroadcastStream::new(state.live.subscribe()).flat_map(move |event| {
+        let events = match event {
+            Ok(LiveEvent::Sync(event)) if event.user_id == user_id => {
+                vec![
+                    sync_event(event.services)
+                        .unwrap_or_else(|error| error_event(error.to_string())),
+                ]
             }
-        }
+            Ok(LiveEvent::Sync(_)) => vec![],
+            Ok(LiveEvent::Sessions) => vec![notice("sessions")],
+            Ok(LiveEvent::Facts) => vec![notice("facts")],
+            // It missed some, so it hears that all of them may have changed.
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+                let sync = load_sync_v2(&update_state, &user_id)
+                    .map(|services| revision_map(&services))
+                    .and_then(|revisions| sync_event(revisions).map_err(Into::into))
+                    .unwrap_or_else(|error| error_event(error.to_string()));
+                vec![sync, notice("sessions"), notice("facts")]
+            }
+        };
+        futures_util::stream::iter(events.into_iter().map(Ok))
     });
 
     let stream = initial.chain(updates);
@@ -1732,6 +1718,7 @@ async fn api_sync_v2_events(State(state): State<AppState>, headers: HeaderMap) -
 fn listed_sessions(
     state_dir: &std::path::Path,
     query: SessionsQuery,
+    activity: &activity::Board,
 ) -> Result<Vec<ListedSession>> {
     ensure_session_dirs(state_dir)?;
     let mut sessions = Vec::new();
@@ -1755,6 +1742,7 @@ fn listed_sessions(
             (None, false)
         };
         sessions.push(ListedSession {
+            activity: active.then(|| activity.of(metadata.session_id)).flatten(),
             metadata,
             active,
             last_output_at,
@@ -2042,10 +2030,10 @@ fn broadcast_sync_revisions(
     user_id: &str,
     services: &HashMap<String, SyncServiceState>,
 ) {
-    let _ = state.sync_events.send(SyncRevisionEvent {
+    let _ = state.live.send(LiveEvent::Sync(SyncRevisionEvent {
         user_id: user_id.to_string(),
         services: revision_map(services),
-    });
+    }));
 }
 
 fn revision_map(services: &HashMap<String, SyncServiceState>) -> HashMap<String, String> {
@@ -2062,6 +2050,11 @@ fn sync_event(services: HashMap<String, String>) -> Result<Event, serde_json::Er
         "services": services,
     }))
     .map(|data| Event::default().event("sync").data(data))
+}
+
+/// Something changed. What it is now, clients ask for themselves.
+fn notice(what: &str) -> Event {
+    Event::default().event(what).data("{}")
 }
 
 fn error_event(message: String) -> Event {
@@ -2536,14 +2529,16 @@ mod tests {
     pub(super) fn test_state() -> AppState {
         let db = Connection::open_in_memory().unwrap();
         init_db(&db).unwrap();
-        let (sync_events, _) = broadcast::channel(16);
+        let (live, _) = broadcast::channel(16);
         AppState {
             db: Arc::new(Mutex::new(db)),
             state_dir: std::path::PathBuf::from("/tmp")
                 .join(format!("portal-test-{}", Uuid::new_v4())),
             public_url: "http://portal.localhost:8080".to_string(),
-            sync_events,
+            live,
             flows: Default::default(),
+            activity: Arc::default(),
+            downloads: Arc::default(),
             logins_ended: watch::Sender::new(()),
             stopping: Arc::new(AtomicBool::new(false)),
         }
@@ -2736,13 +2731,14 @@ mod tests {
 
     #[test]
     fn side_commands_accept_only_the_trusted_key() {
-        let target = WebTerminalUploadTarget {
+        let target = HostConnection {
             target_host: "0:0::1".into(),
             target_port: 2222,
             target_user: "john".into(),
             known_hosts_path: "/state/ssh/known_hosts".into(),
             identity_file: None,
-            control_path: Some("/run/ctl/id".into()),
+            control_path: "/run/ctl/id".into(),
+            session_socket: "/run/sockets/id".into(),
         };
         for command in [
             target_upload_ssh_command(&target, "paste.png"),
@@ -3020,7 +3016,9 @@ mod tests {
                 include_preview: false,
                 preview_bytes: 0,
             };
-            listed_sessions(&state.state_dir, query).unwrap().remove(0)
+            listed_sessions(&state.state_dir, query, &state.activity)
+                .unwrap()
+                .remove(0)
         };
         assert!(list().last_output_at.is_none());
         let log = logs_dir(&state.state_dir).join(format!("{session_id}.typescript"));
@@ -3135,14 +3133,16 @@ mod tests {
         )
         .unwrap();
         init_db(&db).unwrap();
-        let (sync_events, _) = broadcast::channel(16);
+        let (live, _) = broadcast::channel(16);
         let state = AppState {
             db: Arc::new(Mutex::new(db)),
             state_dir: std::path::PathBuf::from("/tmp")
                 .join(format!("portal-test-{}", Uuid::new_v4())),
             public_url: "http://portal.localhost:8080".to_string(),
-            sync_events,
+            live,
             flows: Default::default(),
+            activity: Arc::default(),
+            downloads: Arc::default(),
             logins_ended: watch::Sender::new(()),
             stopping: Arc::new(AtomicBool::new(false)),
         };

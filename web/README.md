@@ -20,7 +20,7 @@ server still builds and says that the web client is missing.
 | Part | Choice | Why |
 | --- | --- | --- |
 | UI | SolidJS 1.9, plain CSS | Fine-grained updates. The same small app is 7 KB compressed, against 23 KB on Solid 2.0. |
-| Terminal | xterm.js 6 with its WebGL renderer | Loaded after the first page is up. The visible terminal owns a GPU context, hidden ones do not. |
+| Terminal | xterm.js 6 with its WebGL renderer | Loaded after the first page is up. Terminals on screen own a GPU context, hidden ones do not. |
 | Data | One store, live updates over SSE | Edits show at once and are applied again after a conflict. |
 | Vault | Opened by the passkey (WebAuthn PRF); Argon2id and XChaCha20-Poly1305 in a worker | Signing in is all it takes. The entries are decrypted in the browser, never on the server's disk. |
 
@@ -29,6 +29,21 @@ server still builds and says that the web client is missing.
 - `src/terminal` everything xterm. Only `registry.ts` may be imported from outside; the rest loads lazily.
 - `src/vault` vault access and cryptography. `vault.ts` and `passkey.ts` are in the first load; the rest, such as
   `manage.ts`, is not.
+
+### Typing on a phone
+
+Keyboards on Android press no keys: they change the text of a field, and change it again when somebody taps a suggestion.
+xterm.js guesses from that what was typed and gets it wrong (xtermjs/xterm.js#3600). So on Android `terminal/typing.ts` takes
+its text field over and keeps the field and the line in the terminal equal: after every change it sends what differs.
+Everything else that reaches the terminal (Enter, an arrow, a paste) must go through `send()` or `paste()` of the pane, which
+make the field forget the line. `terminal/Compose.tsx` is a normal text field for longer texts, with the help of the keyboard;
+what is in it stays in memory.
+
+### Terminals beside each other
+
+Tabs with the same `group` are on screen together, and stand next to each other in the list. `lib/split.ts` knows where each
+one lies, `data/splits.ts` makes and ends groups, and `TerminalDeck.tsx` lays them out. `currentTab()` is the one that keys go
+to, `shownTabs()` are all on screen. Below 900 px there is only room for the one in use; the groups stay.
 
 ## Rules
 

@@ -104,6 +104,14 @@ fn session_contracts_cover_list_update_and_delete_shapes() {
                 "ended_at": null,
                 "active": true,
                 "last_output_at": "2026-04-29T11:29:59Z",
+                "activity": {
+                    "state": "blocked",
+                    "kind": "permission",
+                    "app": "claude-code",
+                    "message": "Run cargo test?",
+                    "since": "2026-04-29T11:29:59Z",
+                    "needs_you": true
+                },
                 "preview_base64": "cHJldmlldw==",
                 "preview_truncated": false
             }]
@@ -274,11 +282,18 @@ fn terminal_websocket_contracts_cover_client_and_server_messages() {
     assert_valid(
         "terminal-control-message",
         json!({
-            "type": "os_detected",
-            "uname": "Linux",
-            "os_release": "ID=ubuntu\nID_LIKE=debian\n"
+            "type": "install_key",
+            "request_id": session_id,
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemo"
         }),
     );
+    for answer in [
+        json!({ "type": "install_key_result", "request_id": session_id }),
+        json!({ "type": "install_key_result", "request_id": session_id, "error": "no home" }),
+        json!({ "type": "watching", "visible": true }),
+    ] {
+        assert_valid("terminal-control-message", answer);
+    }
     assert_valid("terminal-control-message", json!({ "type": "closed" }));
     assert_valid(
         "terminal-control-message",
