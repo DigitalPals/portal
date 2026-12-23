@@ -10,6 +10,20 @@ import { tabs } from "./tabs";
 const [state, setState] = createStore<{ ready: boolean; error?: string; list: Session[] }>({ ready: false, list: [] });
 export { state as allSessions };
 export const activeSessions = (): Session[] => state.list.filter((session) => session.active);
+/** Where something happened that the owner has not seen yet, in any browser. */
+export const needing = (): Session[] => activeSessions().filter((session) => session.activity?.needs_you);
+
+/** The dot of a session whose program said what it does: its colour, its words, and a sign for who sees no colours. */
+export type Mark = [tone: string, text: string, sign?: string];
+export function markOf(session: Session | undefined): Mark | undefined {
+  const { state, needs_you } = session?.activity ?? {};
+  return state === "error" ? ["danger", "failed", "×"]
+    : state === "done" ? ["ok", "done", "✓"]
+    : needs_you ? ["warn", "needs you", "!"]
+    // Somebody looked at its question and left it open.
+    : state === "blocked" ? ["", "waiting", "?"]
+    : state === "working" ? ["", "working", "…"] : undefined;
+}
 
 /** Ticks every 30 seconds, for relative times. */
 const [clock, setClock] = createSignal(Date.now());

@@ -138,7 +138,7 @@ fn load(db: &Connection, login: &Login) -> Result<Overview> {
     let mut browsers = Vec::new();
     for (token_hash, listed) in rows {
         browsers.push(ListedBrowser {
-            locked: browser::is_locked(db, &token_hash)?,
+            locked: lock::is_locked(db, &token_hash)?,
             this: token_hash == login.token_hash,
             ..listed
         });

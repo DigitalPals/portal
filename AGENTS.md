@@ -40,7 +40,8 @@ data of Portal Hub once, at the first start. Everything after that can rely on i
   target/debug/portal`. About 20 seconds against a local server and sshd. `SHOTS=folder` saves screenshots.
   `scripts/test-terminal.mjs` does the same for the terminal itself: split view, keys and a phone keyboard. New checks can
   start from `scripts/fixture.mjs`, which gives them a server, a host and a signed-in browser.
-- Passkeys, signed-in browsers and the lock in a real browser: the same, with `scripts/test-account.mjs`.
+- The same way: `scripts/test-account.mjs` for passkeys, signed-in browsers and the lock, `scripts/test-vault.mjs` for keys
+  and passwords, `scripts/test-alerts.mjs` for alerts.
 - The container tests are in `deploy/README.md`. They lease their own fixtures and never join a tailnet. Anything that
   builds the image runs through `scripts/on-beast.sh`: The Dragon's firewall gives containers no internet.
 

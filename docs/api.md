@@ -127,6 +127,10 @@ PATCH  /api/account/passkeys/{id}
 DELETE /api/account/passkeys/{id}
 DELETE /api/account/browsers/{id}
 PUT    /api/account/lock
+GET    /api/alerts
+PUT    /api/alerts/device
+DELETE /api/alerts/device/{id}
+POST   /api/alerts/test
 ```
 
 All of them except `/api/info` need a [sign-in](#sign-in), and answer `423` while the browser is [locked](#lock).
@@ -220,6 +224,32 @@ then asks for the key file or the password once and encrypts it again, under the
 and `preview_bytes` are supported query parameters.
 Web session previews are capped at 64 KiB before base64 encoding so large
 terminal logs do not block session pickers.
+
+A running session has an `activity` when its program said something about itself:
+
+```json
+{
+  "state": "blocked",
+  "kind": "permission",
+  "app": "claude-code",
+  "message": "Run cargo test?",
+  "since": "2026-12-22T20:00:00Z",
+  "needs_you": true,
+  "window_title": "Fix the parser"
+}
+```
+
+- `state` is `idle`, `working`, `blocked`, `done` or `error`, as the
+  [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) says it. `kind` tells
+  what a `blocked` program waits for: `permission`, `question` or `auth`. A command that ran for 30 seconds or longer and
+  has ended counts as `done` or `error`, with its name in `title`.
+- A program can also report for its workers. Then this is the one that matters most: what needs the owner, then errors,
+  results, work and rest. The result of a worker does not count while its program goes on working.
+- `needs_you` is there from the moment something happens that the owner should see until they look at the terminal, in any
+  browser, or type in it. A `blocked` program that was seen and not answered stays `blocked` without `needs_you`. `done`
+  and `error` go when they were seen.
+- `title`, `message` and `window_title` come from programs on the host. They are one line, without control characters and
+  invisible ones, and cut when they are long. `progress` is a percentage. Every field can be missing.
 
 `DELETE /api/sessions/{id}` ends a session. `PATCH /api/sessions/{id}` with `{"display_name": "…"}` names it, and
 `null` takes the name away.
@@ -385,6 +415,41 @@ Errors are `{"error": "...", "code": "..."}`:
 "os_release": "ID=debian", "connected_at": "..."}]}`. `connected_at` is the start of the last new session. Fields that the
 server does not know are missing. Facts belong to an address and not to a host in the synced list, so every browser has
 them, and saving them never conflicts with an edit.
+
+## Alerts
+
+The server tells browsers with [Web Push](https://www.rfc-editor.org/rfc/rfc8030) when a terminal needs the owner, also
+when Portal is closed.
+
+```text
+GET    /api/alerts               -> {"available": true, "public_key": "...", "signed_in_at": "...", "devices": [
+                                      {"id": "...", "name": "Chrome on Android", "created_at": "...", "this": true,
+                                       "events": {"attention": true, "commands": true, "bell": false}}]}
+PUT    /api/alerts/device        {"subscription": {...}, "events": {...}}  -> {"device": {...}}
+DELETE /api/alerts/device/{id}   -> 204, or 404
+POST   /api/alerts/test          -> 204 once the push service has taken an alert for this browser
+```
+
+- `available` is false, with a `reason` in words, when the server keeps no output (`PORTAL_LOGGING_MODE=disabled`). `PUT`
+  then answers `409`.
+- `public_key` belongs in `applicationServerKey` when the browser subscribes. `subscription` is what
+  `PushSubscription.toJSON()` returns. A browser has one device; `PUT` again changes it. The address must be one of the
+  push services of Google, Mozilla, Apple or Microsoft, or the answer is `400`.
+- A device belongs to the sign-in that made it and goes when that ends. `signed_in_at` lets a browser tell a new sign-in,
+  after which it subscribes again, from a device that the owner removed elsewhere.
+- `attention`: a program is blocked, done or has failed, or asks for a notification itself (OSC 9, 99 and 777).
+  `commands`: a command that ran for 30 seconds or longer has ended. That needs a shell that marks its commands
+  (OSC 133), as fish does. `bell`: a terminal rings.
+- Nothing is sent about a terminal that somebody looks at, nor about a state that changes back within two seconds. A
+  newer alert about a terminal replaces the older one. Between two alerts of one terminal are at least 30 seconds, and more
+  each time until the owner looks; something more important does not wait.
+- An alert that cannot be delivered is tried four more times within 45 minutes. A push service that answers `404` or `410`
+  ends the subscription.
+- `POST /api/alerts/test` answers `404` when alerts are off on this browser, `410` when the browser gave its address up,
+  and `502` with the reason when the push service cannot be reached.
+
+The message is encrypted for the browser and holds `title` (the name of the terminal, never text of a program), `body`,
+`session` and `waiting`: the sessions that need the owner at that moment.
 
 ## Sign-in
 

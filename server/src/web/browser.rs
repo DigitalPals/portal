@@ -15,7 +15,6 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderValue, header};
 use clock::Moment;
 use lock::HANDHELD_MINUTES;
-pub(super) use lock::is_locked;
 use login::{Refusal, even_locked};
 use names::Device;
 

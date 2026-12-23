@@ -6,6 +6,7 @@ import { cleanPaste, clipboardText, fromEvent, pasteName } from "../src/terminal
 import { functionKey, longKeys, withModifiers } from "../src/terminal/keys";
 import { allowed, findAddresses, onHost, plainAddress } from "../src/terminal/links";
 import { endOf, isQuestion, runWhenReady } from "../src/terminal/runner";
+import { answerPrograms } from "../src/terminal/signals";
 import { change } from "../src/terminal/typing";
 import { toast } from "../src/ui/toast";
 
@@ -169,6 +170,30 @@ describe("a command that waits for the shell", () => {
     expect(send.mock.calls).toEqual([["uptime\r"]]);
     expect(done).toHaveBeenCalledOnce();
     vi.useRealTimers();
+  });
+});
+
+describe("what programs say about themselves", () => {
+  const terminal = () => {
+    const term = new Terminal({ allowProposedApi: true }), state = { past: false, sent: [] as string[] };
+    answerPrograms(term, { send: (data) => state.sent.push(data), past: () => state.past });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    return { term, state, write };
+  };
+  const QUESTION = "\x1b]7501;?\x1b\\";
+  it("answers whether it understands them, but not for old output", async () => {
+    const { state, write } = terminal();
+    await write(QUESTION);
+    expect(state.sent).toEqual(["\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"]);
+    state.past = true;
+    await write(QUESTION);
+    expect(state.sent).toHaveLength(1);
+  });
+  it("answers no reports and shows none of them", async () => {
+    const { term, state, write } = terminal();
+    await write(["7501;state=working:app=codex", "7;file://h/srv", "9;Hello", "99;i=1;Hello", "133;A;click_events=1", "133;C;cmdline_url=ls", "777;notify;a;b"].map((text) => `\x1b]${text}\x07`).join("") + "ok");
+    expect(term.buffer.active.getLine(0)!.translateToString(true)).toBe("ok");
+    expect(state.sent).toEqual([]);
   });
 });
 

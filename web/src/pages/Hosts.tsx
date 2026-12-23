@@ -3,7 +3,7 @@ import type { Host, Session } from "../api/types";
 import { connect, parseTarget, quickConnect, splitAddress } from "../data/connect";
 import { hostOs, lastConnected } from "../data/hosts";
 import { openSession, sessionName } from "../data/names";
-import { activeSessions, clock, allSessions } from "../data/sessions";
+import { activeSessions, clock, allSessions, markOf } from "../data/sessions";
 import { refresh, sync } from "../data/sync";
 import { sessionHost, sessionTarget } from "../data/tabs";
 import { bestHost, filterHosts, indexHosts, sections, step, type Arrow, type Section, type Sort } from "../lib/hostlist";
@@ -231,9 +231,10 @@ export function Hosts(): JSX.Element {
   );
 }
 
-/** One quiet row back into what is still running on the server. Newest first, so it keeps its order. */
+/** One quiet row back into what is still running on the server. What needs the owner, then newest first, so it keeps its order. */
 function RunningNow(): JSX.Element {
-  const list = createMemo(() => [...activeSessions()].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+  const needs = (session: Session) => Number(session.activity?.needs_you ?? 0);
+  const list = createMemo(() => [...activeSessions()].sort((a, b) => needs(b) - needs(a) || b.created_at.localeCompare(a.created_at)));
   return (
     <Show when={list().length}>
       <section class="running" aria-label="Running now">
@@ -245,9 +246,9 @@ function RunningNow(): JSX.Element {
           <For each={list().slice(0, 8)}>
             {(session) => (
               <button type="button" class="running-item" title={`${address(sessionTarget(session))}\nLast output ${ago(session.last_output_at ?? session.updated_at, clock())}`} onClick={() => openSession(session)}>
-                <OsTile os={hostOs(sessionHost(session))} size={22} />
+                <span class="running-mark"><OsTile os={hostOs(sessionHost(session))} size={22} /><Show when={markOf(session)}>{(mark) => <span class="dot" data-tone={mark()[0]} data-sign={mark()[2]} aria-hidden="true" />}</Show></span>
                 <span class="truncate">{sessionName(session)}</span>
-                <span class="running-time">{ago(session.last_output_at ?? session.updated_at, clock())}</span>
+                <span class="running-time">{markOf(session)?.[1] ?? ago(session.last_output_at ?? session.updated_at, clock())}</span>
               </button>
             )}
           </For>

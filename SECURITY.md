@@ -143,6 +143,21 @@ maintainer with:
 - One device can only push out its own unfinished sign-ins, not those of others. The
   server tells devices apart by the address that Tailscale Serve
   reports. The audit log keeps the latest 1000 failed sign-ins.
+- Alerts go through the push service of the browser: Google, Mozilla, Apple or Microsoft. It
+  learns that your server sent something to your device and when, whether it is urgent, and
+  that two alerts are about the same terminal, but not which one. Names and texts are
+  encrypted for the browser, and all alerts are equally long. Turning alerts on is a choice
+  per device, and the server contacts nobody before that.
+- What an alert says shows on the lock screen of a phone, if its settings allow that: the
+  name of the terminal, the message of the program, and of a command only its first words.
+- Any program on a host can write such messages, so treat them like text in the terminal. The
+  title is always the name of the terminal, which programs cannot change. Portal limits how
+  long the texts are, how many workers a program can speak for and how often it alerts.
+- Alerts of a browser end with its sign-in. A stolen login can send alerts to a browser of its
+  own until then; the device shows in the settings and in the audit events. The server calls
+  only the push services named above, so an address cannot make it call your own network.
+- The key that signs alerts and the addresses of devices are in the database. Together they
+  let somebody send alerts in Portal's name.
 - Use a dedicated non-root user.
 - Restrict access with Tailscale ACLs.
 - Consider `PORTAL_ALLOWED_TARGETS` in shared environments.

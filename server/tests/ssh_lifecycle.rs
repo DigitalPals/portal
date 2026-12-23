@@ -547,6 +547,86 @@ fn locking_closes_what_this_browser_opened_and_its_session_goes_on() {
 }
 
 #[test]
+fn a_program_that_needs_the_owner_is_noticed_without_a_browser() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping activity test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let mut start = fixture.start_request();
+    let mut terminal = server.connect();
+    terminal.send_json(&start);
+    terminal.accept_host_key();
+    terminal.wait_for_shell(false);
+    let session = server.sessions().remove(0);
+    assert_eq!(session["activity"], serde_json::Value::Null);
+
+    // It asks when nobody is there any more.
+    let ask = r"\033]7501;state=blocked:kind=permission:app=claude-code:msg=UnVuIGl0Pw==\033\\";
+    terminal.type_text(&format!("sleep 1; printf '{ask}'\n"));
+    terminal.read_until(b"printf", false);
+    drop(terminal);
+    let mut events = server.request("GET", "/api/sync/v2/events");
+    let activity = server.wait_for_session(|session| session["activity"]["needs_you"] == true);
+    let activity = &activity["activity"];
+    assert_eq!(activity["state"], "blocked");
+    assert_eq!(activity["kind"], "permission");
+    assert_eq!(activity["app"], "claude-code");
+    assert_eq!(activity["message"], "Run it?");
+    // Every open browser hears that at once.
+    let (mut heard, mut piece) = (String::new(), [0; 1024]);
+    while !heard.contains("event: sessions") {
+        let size = events.read(&mut piece).unwrap();
+        heard += &String::from_utf8_lossy(&piece[..size]);
+    }
+
+    // Open is not enough. The owner has to look.
+    start["attach_only"] = true.into();
+    let mut terminal = server.connect_as(WebServer::OTHER);
+    terminal.send_json(&start);
+    assert_eq!(terminal.read_json()["type"], "started");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(server.sessions()[0]["activity"]["needs_you"], true);
+    terminal.send_json(&serde_json::json!({"type": "watching", "visible": true}));
+    let seen = server.wait_for_session(|session| session["activity"]["needs_you"].is_null());
+    assert_eq!(seen["activity"]["state"], "blocked");
+    terminal.type_text("printf '\\033]7501;state=clear\\033\\\\'\n");
+    server.wait_for_session(|session| session["activity"].is_null());
+
+    // The shell ends while nobody has it open.
+    terminal.type_text("sleep 1; exit\n");
+    terminal.read_until(b"exit", false);
+    drop(terminal);
+    server.wait_for_session(|session| session["active"] == false);
+    let ended = server.wait_for_session(|session| !session["ended_at"].is_null());
+    assert!(ended["ended_at"].as_str() > ended["created_at"].as_str());
+}
+
+#[test]
+fn without_recorded_output_there_are_no_alerts_and_it_says_why() {
+    let server = WebServer::start_with(
+        TempDir::new("ph"),
+        None,
+        &[("PORTAL_LOGGING_MODE", "disabled")],
+    );
+    let alerts = server.read_json("GET", "/api/alerts");
+    assert_eq!(alerts["available"], false);
+    assert!(
+        alerts["reason"]
+            .as_str()
+            .unwrap()
+            .contains("keeps no output")
+    );
+    let server = WebServer::start();
+    let alerts = server.read_json("GET", "/api/alerts");
+    assert_eq!(
+        (&alerts["available"], &alerts["reason"]),
+        (&true.into(), &serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn a_terminal_must_say_quickly_and_plainly_what_it_wants() {
     let server = WebServer::start();
     let mut silent = server.connect();
@@ -841,6 +921,33 @@ impl WebServer {
         );
         stream.write_all(request.as_bytes()).unwrap();
         stream
+    }
+
+    fn read_json(&self, method: &str, path: &str) -> serde_json::Value {
+        let mut reply = String::new();
+        self.request(method, path)
+            .read_to_string(&mut reply)
+            .unwrap();
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn sessions(&self) -> Vec<serde_json::Value> {
+        let list = self.read_json("GET", "/api/sessions")["sessions"].take();
+        serde_json::from_value(list).unwrap()
+    }
+
+    /// The only session, once it is like that.
+    fn wait_for_session(&self, is_so: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let start = Instant::now();
+        loop {
+            let session = self.sessions().remove(0);
+            if is_so(&session) {
+                return session;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{session:#}");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// A terminal socket of the browser.

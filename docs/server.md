@@ -43,6 +43,17 @@ shells. The installer and the example services set this up.
   doesn't fit is turned down with a message that says what to do. `portal keep --check` tells whether one is running,
   and its version.
 
+## Alerts
+
+The server follows the recorded output of every running session, also when no browser is open. It reads what programs say
+about themselves, what they send as notifications, the bell and the marks that shells put around commands, and nothing
+else. Browsers see the result in their lists, and devices that asked for it get an alert through the push service of their
+browser. For that the server needs to reach these names over HTTPS, and the certificates of the package `ca-certificates`:
+`fcm.googleapis.com`, `updates.push.services.mozilla.com`, `*.push.apple.com` and `*.notify.windows.com`. Alerts wait up
+to 45 minutes when it can't, and nothing else waits for them. With `PORTAL_LOGGING_MODE=disabled` there is no output to
+follow, so there are no alerts. After a restart the server reads the logs again: what programs were doing comes back, but
+nothing that happened before the restart or during it alerts.
+
 ## Owner setup and sign-in
 
 There is one account, the owner, who signs in with passkeys only. Passkeys belong to the host name of the public HTTPS

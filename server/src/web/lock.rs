@@ -92,6 +92,11 @@ fn forget_use(db: &Connection, token_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether this login is still there, locked or not.
+pub(super) fn is_signed_in(db: &Connection, token_hash: &str) -> Result<bool> {
+    Ok(standing(db, token_hash, &Moment::now())? != Standing::Ended)
+}
+
 /// Whether nothing may be shown in the browser of this login. That is also so when the
 /// login is not there any more.
 pub(super) fn is_locked(db: &Connection, token_hash: &str) -> Result<bool> {

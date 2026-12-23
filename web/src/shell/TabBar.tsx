@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { Dynamic } from "solid-js/web";
 import { hostOs } from "../data/hosts";
 import { tabName, tabTitle } from "../data/names";
+import { allSessions, markOf, type Mark } from "../data/sessions";
 import { online, sync, unsaved } from "../data/sync";
 import { activeTab, canSplit, closeTab, hostOf, moveTab, recentTab, shownTabs, tabs, type Tab } from "../data/tabs";
 import { currentTab, go } from "../lib/router";
@@ -19,10 +20,10 @@ import { openOverlay } from "./overlays";
 const loadMore = () => import("./more");
 
 /** The dot on a tab, and what a screen reader says instead. */
-const STATE: Partial<Record<Tab["status"], [tone: string, text: string]>> = {
+const STATE: Partial<Record<Tab["status"], Mark>> = {
   connecting: ["warn", "connecting"], reconnecting: ["warn", "reconnecting"], verify: ["warn", "has a question"], failed: ["danger", "not connected"], ended: ["", "ended"],
 };
-const stateOf = (tab: Tab) => STATE[tab.status] ?? (tab.unseen ? ["ok", "new output"] : undefined);
+const stateOf = (tab: Tab): Mark | undefined => STATE[tab.status] ?? markOf(allSessions.list.find((session) => session.session_id === tab.id)) ?? (tab.unseen ? ["ok", "new output"] : undefined);
 
 /** The tab whose name is being edited in place, and the field for it. */
 const [renaming, setRenaming] = createSignal<{ id: string; Field: Component<{ tab: Tab }> }>();
@@ -103,7 +104,7 @@ export function TabBar(): JSX.Element {
               onContextMenu={(event) => menu.open(event, () => loadMore().then((more) => more.tabMenu(tab)))}>
               <span class="tab-mark">
                 <OsTile os={hostOs(hostOf(tab))} size={18} />
-                <Show when={stateOf(tab)}>{(state) => <span class="dot" data-tone={state()[0]} />}</Show>
+                <Show when={stateOf(tab)}>{(state) => <span class="dot" data-tone={state()[0]} data-sign={state()[2]} />}</Show>
               </span>
               <Show when={isRenaming(tab) && renaming()} fallback={<span class="tab-title">{tabTitle(tab)}</span>}>{(field) => <Dynamic component={field().Field} tab={tab} />}</Show>
               {/* For the pointer. A tab holds no button for others: they have Delete and the menu. */}

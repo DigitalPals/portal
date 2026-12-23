@@ -167,6 +167,10 @@ kbd {
 .dot[data-tone="ok"] { background: var(--ok); }
 .dot[data-tone="warn"] { background: var(--warn); }
 .dot[data-tone="danger"] { background: var(--danger); }
+/* What a program is doing. The sign says it without its colour. */
+.dot[data-sign] { display: grid; place-items: center; box-sizing: content-box; width: 12px; height: 12px; color: var(--frame); font: 800 10px/1 var(--font); }
+.dot[data-sign]::before { content: attr(data-sign); }
+.dot[data-sign="…"]::before { translate: 0 -3px; }
 .empty { display: grid; justify-items: center; gap: 6px; margin: clamp(32px, 12vh, 120px) auto; max-width: 380px; text-align: center; }
 .empty h2 { font-size: 16px; }
 .empty p { color: var(--text-2); }

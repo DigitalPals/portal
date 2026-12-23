@@ -1,22 +1,22 @@
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { prefs, setPref } from "../data/prefs";
-import { activeSessions } from "../data/sessions";
+import { activeSessions, needing } from "../data/sessions";
 import { currentPage, currentTab, go, hrefOf, titleOf, type Page } from "../lib/router";
 import { Icon, type IconName } from "../ui/Icon";
 
-/** `count` shows a number, which is read out with the name. */
-const NAV: { page: Page; icon: IconName; count?: () => number }[] = [
+/** `count` shows a number, which is read out with the name. `needs`: how many of those need the owner. */
+const NAV: { page: Page; icon: IconName; count?: () => number; needs?: () => number }[] = [
   { page: "hosts", icon: "server" },
-  { page: "sessions", icon: "stack", count: () => activeSessions().length },
+  { page: "sessions", icon: "stack", count: () => activeSessions().length, needs: () => needing().length },
   { page: "snippets", icon: "code" },
   { page: "vault", icon: "key" },
   { page: "settings", icon: "settings" },
 ];
 
 const NavItem = (props: { item: (typeof NAV)[number]; collapsed?: boolean }): JSX.Element => {
-  const { page, icon, count } = props.item;
+  const { page, icon, count, needs } = props.item;
   const title = titleOf(page);
-  const label = () => [title, count?.() && `${count()} running`].filter(Boolean).join(", ");
+  const label = () => [title, count?.() && `${count()} running`, needs?.() && `${needs()} waiting for you`].filter(Boolean).join(", ");
   return (
     <a class="nav-item" href={hrefOf({ page })} aria-current={currentPage() === page ? "page" : undefined} title={props.collapsed ? label() : undefined} aria-label={label()}
       onClick={(event) => {
@@ -26,6 +26,7 @@ const NavItem = (props: { item: (typeof NAV)[number]; collapsed?: boolean }): JS
       }}>
       <Icon name={icon} />
       <span class="nav-label">{title}</span>
+      <Show when={needs?.()}><span class="dot" data-tone="warn" data-sign="!" /></Show>
       <Show when={count?.()}>{(running) => <span class="count">{running()}</span>}</Show>
     </a>
   );

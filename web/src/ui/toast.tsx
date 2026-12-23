@@ -31,6 +31,9 @@ const wait = (id: number, time: number) => { clearTimeout(timers.get(id)); timer
 const hold = () => timers.forEach(clearTimeout);
 const release = () => { if (!host!.matches(":hover, :focus-within")) for (const item of items) wait(item.id, 5000); };
 
+/** For a message that is no longer true. */
+export const takeBack = (text: string): void => { for (const item of items.filter((item) => item.text === text)) dismiss(item.id); };
+
 export function toast(text: string, options: ToastOptions = {}): void {
   const same = items.find((item) => item.text === text);
   if (same) dismiss(same.id);

@@ -333,6 +333,7 @@ async fn run_async(state_dir: PathBuf, bind: String, public_url: Option<String>)
         stopping: Arc::new(AtomicBool::new(false)),
     };
 
+    activity::start(&state);
     let app = Router::new()
         .merge(client::routes())
         .merge(browser::routes())
@@ -565,6 +566,7 @@ fn init_db(db: &Connection) -> Result<()> {
         "#,
     )?;
     tx.execute_batch(facts::TABLE)?;
+    tx.execute_batch(alerts::TABLES)?;
     ensure_password_hash_column(&tx)?;
     account::upgrade(&tx)?;
     cut_over::from_portal_hub(&tx)?;
@@ -881,6 +883,7 @@ async fn run_terminal(
                 };
                 match message {
                     Ok(WsMessage::Binary(data)) => {
+                        looker.typed(&data);
                         if !terminal.input.send(&data) {
                             let message = "the program in the terminal does not read its input";
                             send_terminal_error(ws_tx, message).await;

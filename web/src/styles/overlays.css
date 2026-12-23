@@ -20,7 +20,9 @@
 .palette-icon { display: grid; place-items: center; flex: none; width: 24px; height: 24px; color: var(--text-2); }
 .palette-item[aria-selected="true"] .palette-icon { color: var(--text); }
 .palette-mark { position: relative; display: grid; flex: none; }
-.palette-mark > .dot { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border: 2px solid var(--panel); }
+.palette-mark > .dot { position: absolute; right: -3px; bottom: -3px; border: 2px solid var(--panel); }
+.palette-mark > .dot:not([data-sign]) { width: 9px; height: 9px; }
+.palette-mark > .dot[data-sign] { right: -6px; bottom: -5px; }
 .palette-item[aria-selected="true"] .dot { border-color: var(--selected); }
 .palette-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; font-size: 13.5px; }
 .palette-detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 12.5px; }

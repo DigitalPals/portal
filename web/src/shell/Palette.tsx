@@ -1,15 +1,16 @@
 import { createMemo, createSignal, createUniqueId, For, Show, untrack, type JSX } from "solid-js";
 import { unwrap } from "solid-js/store";
-import type { Host, Snippet } from "../api/types";
+import type { Host, Session, Snippet } from "../api/types";
 import { signOut } from "../api/session";
 import { connect, connectAll, parseTarget, quickConnect, readAddress } from "../data/connect";
 import { hostOs, lastConnected } from "../data/hosts";
 import { joinTab } from "../data/splits";
 import { openSession, sessionName, tabName, tabTitle } from "../data/names";
 import { FONT_SIZE, fontSize, prefs, setPref, theme } from "../data/prefs";
-import { activeSessions, clock } from "../data/sessions";
+import { activeSessions, allSessions, clock, markOf, type Mark } from "../data/sessions";
 import { sync } from "../data/sync";
-import { activeTab, hostOf, sessionHost, sessionTarget, tabs, tabsByUse } from "../data/tabs";
+import { activeTab, hostOf, sessionHost, sessionTarget, tabs, tabsByUse, type Tab } from "../data/tabs";
+import { appName } from "../lib/activity";
 import { hostFields, sortHosts } from "../lib/hostlist";
 import { pieces, rank, words, type Field, type Range } from "../lib/match";
 import { go, titleOf, type Page } from "../lib/router";
@@ -37,7 +38,7 @@ interface Item {
   /** The host whose system mark to show instead of an icon. */
   host?: Host | null;
   /** The shell is running: a dot on the mark, as in the tab bar. */
-  live?: boolean;
+  dot?: Mark;
   /** Text at the right end. A function, so only the rows on screen format a time. */
   hint?: () => string | undefined;
   /** Left out until something is typed. */
@@ -107,6 +108,13 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       : { verb: "Choose a host", stay: true, run: () => ask({ ask: "host", snippet }) };
   };
 
+  /** The dot of a running session, and what is found besides its name. */
+  const live = (session: Session | undefined): Pick<Item, "dot" | "also"> & { says?: string } => {
+    const mark = markOf(session), { app, message } = session?.activity ?? {};
+    return { dot: mark ?? ["ok", ""], says: mark?.[1], also: [{ text: [mark?.[1], app && appName(app), message].filter(Boolean).join(" "), weight: 0.6 }] };
+  };
+  const sessionOf = (tab: Tab) => allSessions.list.find((session) => session.session_id === tab.id);
+
   const everything = (): Item[] => {
     const tab = activeTab(), own = tab && hostOf(tab);
     const open = new Set(tabs.map((item) => item.id));
@@ -116,16 +124,19 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
     return [
       // What is already open comes first: going back to it is the most common move.
       ...tabsByUse().flatMap((item): Item[] => {
-        const at = tabs.indexOf(item);
+        const at = tabs.indexOf(item), { dot, says, also = [] } = live(sessionOf(item));
         return item.id === tab?.id ? [] : [{
-          id: item.id, group: "Open tabs", title: tabTitle(item), detail: address(item.target), host: hostOf(item) ?? null, live: item.status === "connected", hint: () => (at < 9 ? `${tabKey}${at + 1}` : undefined),
-          verb: "Go to tab", run: () => go({ tab: item.id }), also: [{ text: item.name, weight: 1 }], bonus: 5,
+          id: item.id, group: "Open tabs", title: tabTitle(item), detail: address(item.target), host: hostOf(item) ?? null, dot: item.status === "connected" ? dot : undefined, hint: () => says ?? (at < 9 ? `${tabKey}${at + 1}` : undefined),
+          verb: "Go to tab", run: () => go({ tab: item.id }), also: [{ text: item.name, weight: 1 }, ...also], bonus: 5,
         }];
       }),
-      ...activeSessions().filter((session) => !open.has(session.session_id)).map((session, at): Item => ({
-        id: session.session_id, group: "Running sessions", title: sessionName(session), detail: address(sessionTarget(session)), host: sessionHost(session) ?? null, live: true, bonus: 3,
-        hint: () => `Started ${ago(session.created_at, clock())}`, quiet: at >= 4, verb: "Open session", run: () => openSession(session),
-      })),
+      ...activeSessions().filter((session) => !open.has(session.session_id)).map((session, at): Item => {
+        const { says, ...rest } = live(session);
+        return {
+          id: session.session_id, group: "Running sessions", title: sessionName(session), detail: address(sessionTarget(session)), host: sessionHost(session) ?? null, bonus: 3, ...rest,
+          hint: () => says ?? `Started ${ago(session.created_at, clock())}`, quiet: at >= 4 && !session.activity?.needs_you, verb: "Open session", run: () => openSession(session),
+        };
+      }),
       ...hosts.map((host, at): Item => ({ ...connectItem(host, "Hosts"), quiet: at >= 6 || (known && !lastConnected(host)) })),
       ...snippets().map((snippet, at): Item => ({ ...snippetItem(snippet, inShell ? insert(snippet) : elsewhere(snippet)), quiet: !inShell || at >= 5 })),
       ...(tab ? sessionMenu(tab) : []).flatMap((item): Item[] => (item === "separator" || item.disabled ? [] : [{
@@ -163,13 +174,17 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       const { tab } = at, place = (id: string) => joinTab(id, at.at), here = tabs.filter((item) => item.id === tab.id || (tab.group && item.group === tab.group)), taken = new Set(tabs.map((item) => item.id));
       return [
         { id: "again", group: "This host", title: `New session on ${hostOf(tab)?.name ?? address(tab.target)}`, icon: "plus", verb: "Open beside it", run: () => duplicateTab(tab, place) },
-        ...tabsByUse().filter((item) => !here.includes(item)).map((item): Item => ({
-          id: item.id, group: "Open tabs", title: tabTitle(item), detail: address(item.target), host: hostOf(item) ?? null, live: item.status === "connected", verb: "Put beside it", bonus: 5, also: [{ text: item.name, weight: 1 }],
-          run: () => { place(item.id); go({ tab: item.id }); },
-        })),
-        ...activeSessions().filter((session) => !taken.has(session.session_id)).map((session): Item => ({
-          id: session.session_id, group: "Running sessions", title: sessionName(session), detail: address(sessionTarget(session)), host: sessionHost(session) ?? null, live: true, bonus: 3, verb: "Open beside it", run: () => openSession(session, place),
-        })),
+        ...tabsByUse().filter((item) => !here.includes(item)).map((item): Item => {
+          const { dot, says, also = [] } = live(sessionOf(item));
+          return {
+            id: item.id, group: "Open tabs", title: tabTitle(item), detail: address(item.target), host: hostOf(item) ?? null, dot: item.status === "connected" ? dot : undefined, hint: () => says, verb: "Put beside it", bonus: 5, also: [{ text: item.name, weight: 1 }, ...also],
+            run: () => { place(item.id); go({ tab: item.id }); },
+          };
+        }),
+        ...activeSessions().filter((session) => !taken.has(session.session_id)).map((session): Item => {
+          const { says, ...rest } = live(session);
+          return { id: session.session_id, group: "Running sessions", title: sessionName(session), detail: address(sessionTarget(session)), host: sessionHost(session) ?? null, bonus: 3, ...rest, hint: () => says, verb: "Open beside it", run: () => openSession(session, place) };
+        }),
         ...recentHosts().map((host) => hostItem(host, "Hosts", "Open beside it", () => connect(host, undefined, place))),
       ];
     }
@@ -298,7 +313,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
                 {({ row, at }) => (
                   <div class="palette-item" role="option" id={`${list}-${at}`} data-at={at} aria-selected={cursor() === at}
                     onPointerDown={(event) => event.preventDefault()} onClick={(event) => choose(row, event.ctrlKey || event.metaKey)}>
-                    <Show when={row.host !== undefined} fallback={<span class="palette-icon"><Icon name={row.icon!} /></span>}><span class="palette-mark"><OsTile os={hostOs(row.host ?? undefined)} size={24} /><Show when={row.live}><span class="dot" data-tone="ok" /></Show></span></Show>
+                    <Show when={row.host !== undefined} fallback={<span class="palette-icon"><Icon name={row.icon!} /></span>}><span class="palette-mark"><OsTile os={hostOs(row.host ?? undefined)} size={24} /><Show when={row.dot}>{(dot) => <span class="dot" data-tone={dot()[0]} data-sign={dot()[2]} aria-hidden="true" />}</Show></span></Show>
                     <span class="palette-title"><Marked text={row.title} hits={row.titleHits} /></span>
                     <Show when={row.detail}>{(detail) => <span class="palette-detail mono"><Marked text={detail()} hits={row.detailHits} /></span>}</Show>
                     <Show when={row.hint?.()}>{(hint) => <span class="palette-hint">{hint()}</span>}</Show>
