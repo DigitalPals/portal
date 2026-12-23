@@ -122,7 +122,7 @@ export class Connection {
   private lastSent = 0;
   private lastBeat = 0;
   private readonly uploads = new Map<string, { resolve(path: string): void; reject(error: Error): void }>();
-  private readonly installs = new Map<string, { resolve(): void; reject(error: Error): void }>();
+  private readonly installs = new Map<string, { publicKey: string; resolve(): void; reject(error: Error): void }>();
   private watched = false;
 
   constructor(private readonly options: ConnectionOptions) {
@@ -145,7 +145,16 @@ export class Connection {
     void this.connect();
   }
 
-  close(): void {
+  close(): void { this.stop("The connection was lost before the key was on the host."); }
+
+  /** For good. A connection that only starts over takes the keys along that wait for a sign-in. */
+  private stop(reason: string): void {
+    this.letGo();
+    for (const install of this.installs.values()) install.reject(new Error(reason));
+    this.installs.clear();
+  }
+
+  private letGo(): void {
     this.run++;
     this.drop();
   }
@@ -234,14 +243,22 @@ export class Connection {
     });
   }
 
-  /** Let the host accept this key from now on. The server waits until the sign-in is done, so this can take minutes. */
+  /**
+   * Let the host accept this key from now on. The server waits until the sign-in is done, so this can take
+   * minutes. It stops waiting when the connection is gone, and a phone drops that as soon as its owner looks
+   * a password up in another app. So a new connection asks again; a key that is there is not added twice.
+   */
   installKey(publicKey: string): Promise<void> {
     if (!this.started) return Promise.reject(new Error("The terminal is not connected."));
     const id = crypto.randomUUID();
     return new Promise<void>((resolve, reject) => {
-      this.installs.set(id, { resolve, reject });
-      this.message({ type: "install_key", request_id: id, public_key: publicKey });
+      this.installs.set(id, { publicKey, resolve, reject });
+      this.askToInstall(id, publicKey);
     });
+  }
+
+  private askToInstall(id: string, publicKey: string): void {
+    this.message({ type: "install_key", request_id: id, public_key: publicKey });
   }
 
   /** Whether the owner is looking at this terminal. The server alerts them about the others. */
@@ -284,8 +301,6 @@ export class Connection {
     }
     for (const upload of this.uploads.values()) upload.reject(new Error("The connection was lost during the upload."));
     this.uploads.clear();
-    for (const install of this.installs.values()) install.reject(new Error("The connection was lost before the key was on the host."));
-    this.installs.clear();
   }
 
   private fail(error: string, key?: boolean): void {
@@ -294,13 +309,13 @@ export class Connection {
   }
 
   private end(gone: boolean): void {
-    this.close();
+    this.stop("The session ended before the key was on the host.");
     this.set({ status: "ended", gone });
   }
 
   private retryLater(reason = this.reason): void {
     if (!this.started) this.failures++;
-    this.close();
+    this.letGo();
     this.unsure = true;
     this.reason = reason;
     const error = this.failures < TRIES ? undefined : reason;
@@ -315,7 +330,7 @@ export class Connection {
   }
 
   private async connect(): Promise<void> {
-    this.close();
+    this.letGo();
     const run = this.run, current = () => run === this.run;
     const { options } = this;
     this.lastTry = Date.now();
@@ -421,6 +436,7 @@ export class Connection {
         this.set({ status: "connected" });
         this.sendSize(this.options.screen.size());
         if (this.watched) this.message({ type: "watching", visible: true });
+        for (const [id, { publicKey }] of this.installs) this.askToInstall(id, publicKey);
         // Only a connection that lasts counts as one.
         this.later(10_000, () => { this.attempt = 0; });
         begin();

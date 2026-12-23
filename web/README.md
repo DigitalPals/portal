@@ -23,6 +23,7 @@ server still builds and says that the web client is missing.
 | Terminal | xterm.js 6 with its WebGL renderer | Loaded after the first page is up. Terminals on screen own a GPU context, hidden ones do not. |
 | Data | One store, live updates over SSE | Edits show at once and are applied again after a conflict. |
 | Vault | Opened by the passkey (WebAuthn PRF); Argon2id and XChaCha20-Poly1305 in a worker | Signing in is all it takes. The entries are decrypted in the browser, never on the server's disk. |
+| New keys | Ed25519 from WebCrypto, written as an OpenSSH file (`vault/makeKey.ts`) | A phone has no key files. No library is needed for one format. |
 
 - `src/api` HTTP, sign-in and wire types. `src/data` synced data, tabs, sessions, preferences and connecting.
 - `src/ui` the component kit. `src/shell` frame, tabs, navigation, overlays. `src/pages` one file per page.
@@ -51,7 +52,8 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
 - **Never rebuild a synced object.** Payloads can hold fields this version does not know, from a newer one in another browser.
   Edit in place through `edit()` in `src/data/sync.ts`, and leave optional fields out instead of writing `null`.
 - **Appearance belongs to the browser.** It is not synced.
-- **Secrets stay in memory.** No private key, vault secret or terminal text in storage, URLs, logs or errors. Two things
+- **Secrets stay in memory.** No private key, password, vault secret or terminal text in storage, URLs, logs or errors.
+  A password is bytes and gets wiped, except in the field where it is typed and where the owner asked to see or copy it. Two things
   are stored until the sign-in ends, and neither opens anything alone. The session key in `localStorage` is half of the sign-in;
   scripts cannot read the other half, a cookie. The key made from the passkey is in IndexedDB, where scripts can use it
   but not read it, and it needs what the server only gives to who is signed in. Signing out and locking wipe the second one.
@@ -67,8 +69,15 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
 - **The passkey opens the vault, nothing else does.** Its PRF answer becomes a key, that key opens the vault secret that
   the server keeps sealed, and that secret opens the entries. The answer and the secret never go to the server. The first
   sign-in makes the secret, and nobody has to approve anything.
-- **A passkey reset leaves locked keys.** The vault has a new secret then, and does not open the keys that are there. That
-  is normal, not an error: ask for the key file once and encrypt the key again under the same ID, because hosts name it.
+- **A passkey reset leaves locked entries.** The vault has a new secret then, and does not open the keys and passwords that
+  are there. That is normal, not an error: ask for the key file or the password once and encrypt it again under the same ID,
+  because hosts name it.
+- **The list of the vault is a claim.** Somebody with a stolen login can change it. `openEntry()` checks the fingerprint of a
+  key and the name of a password against what is encrypted, and what goes onto a host comes from the private key itself.
+- **A password is offered, never typed by itself.** All that is known of a question is text that any program can print
+  (`terminal/question.ts`). So `Fill.tsx` types one password per tap, looks again right before it types, shows the names and
+  the address that the owner knows and no text of the program, and makes them choose when the password or the question is
+  about another machine.
 - **What a host says is not to be trusted.** Names of files go through `visible()` before they are shown and through `quote()` before
   they are typed in a terminal, and a name with a new line in it is never typed.
 - **Check before encrypting.** A passkey reset in another browser leaves a dead secret in a page that stayed open, so

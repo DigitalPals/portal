@@ -4,7 +4,7 @@
 .vault-text h2 { font-size: 15px; line-height: 20px; }
 .vault-text p { margin-top: 3px; max-width: 76ch; color: var(--text-2); font-size: 13.5px; }
 .vault-side { display: flex; flex: none; gap: 4px; margin-top: 2px; }
-.vault-restart { margin-top: 26px; }
+.vault-note.vault-restart { margin-top: 26px; }
 .vault-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; color: var(--text-2); background: color-mix(in srgb, var(--text-3) 13%, transparent); }
 .vault-icon[data-tone="warn"] { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); }
 
@@ -35,6 +35,8 @@
   .vault-status { flex-wrap: wrap; padding: 14px; }
   .vault-key[data-closed] { flex-wrap: wrap; }
   .vault-key[data-closed] .lines { flex-basis: 120px; }
+  /* Two badges would leave no room for the name. */
+  .vault-key[data-closed] .vault-name { flex-wrap: wrap; row-gap: 2px; }
   .vault-open { order: 1; margin-left: 46px; }
   .vault-text { flex-basis: 220px; }
   .vault-side { width: 100%; }
@@ -44,3 +46,10 @@
 .key-ok { display: inline-flex; gap: 6px; color: var(--text); }
 .key-ok .icon { margin-top: 2px; color: var(--ok); }
 .editor-failure { min-width: 0; font-size: 12.5px; color: var(--danger); }
+.key-copy { display: grid; justify-items: start; gap: 12px; min-width: 0; }
+
+/* Passwords */
+.lines > .vault-secret { color: var(--text); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.secret-input { position: relative; }
+.secret-input > .input { padding-right: 38px; }
+.secret-input > .icon-btn { position: absolute; right: 7px; top: calc(50% - 11px); }

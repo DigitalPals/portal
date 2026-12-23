@@ -17,6 +17,7 @@ import { byName, plural } from "../lib/text";
 import { THEMES } from "../lib/themes";
 import { address, ago, isMac } from "../lib/util";
 import { terminal } from "../terminal/registry";
+import { putOnHost } from "../vault/putKey";
 import { Icon, Kbd, Modal, osLabel, OsTile, type IconName } from "../ui";
 import { report } from "./actions";
 import { closeOverlay, openOverlay, type PaletteScope } from "./overlays";
@@ -55,7 +56,7 @@ interface Item {
 interface Row extends Item { titleHits: Range[]; detailHits: Range[] }
 
 const PAGES: [page: Page, icon: IconName, also: string][] = [
-  ["hosts", "server", "servers"], ["sessions", "stack", "running shells"], ["snippets", "code", "commands"], ["vault", "key", "keys devices access approve"], ["settings", "settings", "preferences options appearance cursor screen reader"],
+  ["hosts", "server", "servers"], ["sessions", "stack", "running shells"], ["snippets", "code", "commands"], ["vault", "key", "keys passwords devices access approve"], ["settings", "settings", "preferences options appearance cursor screen reader"],
 ];
 /** Other words for the same thing. */
 const also = (text: string): Field[] => [{ text, weight: 0.6 }];
@@ -135,7 +136,8 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ...(hosts.length ? [{ id: "edit-host", group: "Actions", title: "Edit a host", icon: "pencil" as const, quiet: true, also: also("change rename server"), verb: "Choose a host", stay: true, run: () => ask({ ask: "edit" }) }] : []),
       { id: "new-snippet", group: "Actions", title: "New snippet", icon: "plus", also: also("add create command"), verb: "Open", run: () => openOverlay({ kind: "snippet" }) },
       { id: "new-group", group: "Actions", title: "New group", icon: "folder", quiet: true, also: also("add create folder"), verb: "Open", run: () => openOverlay({ kind: "group" }) },
-      { id: "add-key", group: "Actions", title: "Add key to the vault", icon: "key", quiet: true, also: also("new import private ssh"), verb: "Open", run: () => openOverlay({ kind: "vault-key" }) },
+      { id: "add-key", group: "Actions", title: "Add key to the vault", icon: "key", quiet: true, also: also("new make generate import private ssh"), verb: "Open", run: () => openOverlay({ kind: "vault-key" }) },
+      { id: "add-password", group: "Actions", title: "Add password to the vault", icon: "password", quiet: true, also: also("new save sudo"), verb: "Open", run: () => openOverlay({ kind: "vault-password" }) },
       ...(matchMedia("(hover: none)").matches ? [] : [{ id: "shortcuts", group: "Actions", title: "Keyboard shortcuts", icon: "keyboard" as const, also: also("keys help"), verb: "Show", run: () => openOverlay({ kind: "shortcuts" }) }]),
       ...([["Larger", 1], ["Smaller", -1]] as const).map(([word, by]): Item => ({
         id: word, group: "Actions", title: `${word} terminal text`, icon: "text", quiet: true, also: also("font size zoom"), hint: () => `${fontSize()} px`, verb: `Make it ${word.toLowerCase()}`, stay: true, run: () => resize(by),
@@ -172,6 +174,7 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
       ];
     }
     if (at?.ask === "edit") return recentHosts().map((host) => hostItem(host, "Hosts", "Edit", () => editHost(host)));
+    if (at?.ask === "put") return recentHosts().filter((host) => host.username.trim()).map((host) => hostItem(host, "Hosts", "Put the key there", () => void putOnHost(at.key, host)));
     if (at?.ask === "insert") return snippets().map((snippet) => snippetItem(snippet, shell() ? insert(snippet) : elsewhere(snippet)));
     if (at?.ask === "snippet") return snippets().map((snippet) => snippetItem(snippet, { verb: `Run on ${at.host.name}`, run: () => connect(at.host, snippet.command) }));
     if (at?.ask === "host") {
@@ -272,9 +275,9 @@ export function Palette(props: { scope?: PaletteScope; onClose: () => void }): J
 
   const label = () => {
     const at = scope();
-    return !at ? "Find a host, session or command" : at.ask === "beside" ? "What goes beside it?" : at.ask === "connect" ? "Connect to a host or user@hostname" : at.ask === "edit" ? "Edit which host?" : at.ask === "insert" ? "Find a snippet to insert" : at.ask === "snippet" ? "Run a snippet on this host" : "Run it on which host?";
+    return !at ? "Find a host, session or command" : at.ask === "beside" ? "What goes beside it?" : at.ask === "connect" ? "Connect to a host or user@hostname" : at.ask === "edit" ? "Edit which host?" : at.ask === "insert" ? "Find a snippet to insert" : at.ask === "snippet" ? "Run a snippet on this host" : at.ask === "put" ? "Put it on which host?" : "Run it on which host?";
   };
-  const chip = () => { const at = scope(); return at?.ask === "snippet" ? at.host.name : at?.ask === "host" ? at.snippet.name : at?.ask === "beside" ? tabName(at.tab) : undefined; };
+  const chip = () => { const at = scope(); return at?.ask === "snippet" ? at.host.name : at?.ask === "host" ? at.snippet.name : at?.ask === "beside" ? tabName(at.tab) : at?.ask === "put" ? at.key.name : undefined; };
 
   return (
     <Modal class="palette" label="Command palette" onClose={props.onClose}>

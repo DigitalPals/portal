@@ -23,6 +23,7 @@ export const SHORTCUTS: { keys: string; does: string }[] = [
   { keys: `${mod}F`, does: "Find in the terminal" },
   { keys: `${mod}C`, does: "Copy" },
   { keys: `${mod}V`, does: "Paste text, an image or a file" },
+  { keys: isMac ? "⌘Enter" : "Ctrl+Shift+Enter", does: "Type the password that is offered" },
   { keys: "F11", does: "Full screen; Ctrl+W then goes to the terminal" },
   { keys: "?", does: "Show this list" },
 ];

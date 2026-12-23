@@ -1,0 +1,26 @@
+/* The offer of a password. It stands on the line below the terminal, so also on the extra keys of a phone. */
+.fill { position: relative; flex: none; height: 0; z-index: 12; container-type: inline-size; }
+.fill-stack { position: absolute; right: 20px; display: grid; justify-items: end; gap: 8px; max-width: min(480px, 100% - 40px); }
+.fill-offer, .fill-key { display: flex; max-width: 100%; border-radius: 11px; background: var(--surface); color: var(--text); box-shadow: var(--shadow), 0 0 0 1px var(--border); animation: toast-in 200ms var(--ease); }
+.fill-offer button { display: flex; align-items: center; transition: background var(--fast); }
+.fill-offer button:hover { background: var(--hover); }
+.fill-offer button:focus-visible { outline-offset: -2px; }
+.fill-type { gap: 12px; min-width: 0; min-height: 48px; padding: 7px 14px; border-radius: 11px; text-align: left; }
+.fill-type:not(:last-child) { padding-right: 12px; border-start-end-radius: 0; border-end-end-radius: 0; }
+.fill-type > .icon { color: var(--accent); }
+.fill-type > .spinner { width: 16px; height: 16px; margin: 1px; }
+/* Nothing is cut off: the names are what the owner decides by. */
+.fill-what { display: grid; min-width: 0; font-size: 13.5px; line-height: 1.35; overflow-wrap: anywhere; }
+.fill-what strong { font-weight: 620; }
+.fill-what small { font-size: 12px; color: var(--text-2); }
+.fill-type kbd { flex: none; }
+.fill-more { flex: none; justify-content: center; width: 40px; border-left: 1px solid var(--line); border-radius: 0 11px 11px 0; color: var(--text-2); }
+/* Who has signed in already does not have to read this: the key is there before it shows. */
+.fill-key { gap: 10px; padding: 9px 14px; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; animation-delay: 1200ms; animation-fill-mode: backwards; }
+.fill-key .icon { margin-top: 1px; color: var(--accent); }
+
+@media (pointer: coarse) { .fill-type kbd { display: none; } .fill-more { width: 46px; } }
+@container (max-width: 440px) { .fill-type kbd { display: none; } }
+@media (max-width: 720px) { .fill-stack { right: 8px; max-width: calc(100% - 16px); } }
+/* Fill.tsx measures it: the keys below a terminal can be one row or four. */
+body:has(.term:not([hidden]) .fill-offer) .toasts { bottom: var(--over-offer); }

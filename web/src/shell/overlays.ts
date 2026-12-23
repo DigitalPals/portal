@@ -11,6 +11,8 @@ export type PaletteScope =
   | { ask: "connect" }
   /** Which host to change? */
   | { ask: "edit" }
+  /** Which host lets this key in from now on? */
+  | { ask: "put"; key: VaultKey }
   /** Which snippet goes into the current terminal? */
   | { ask: "insert" }
   /** Which snippet runs in a new session on this host? */
@@ -27,8 +29,12 @@ export type Overlay =
   | { kind: "host"; host?: Host; focus?: "username"; draft?: Partial<Host>; left?: string }
   | { kind: "group"; group?: HostGroup }
   | { kind: "snippet"; snippet?: Snippet }
-  /** `reopen`: a key that is in the vault but that the passkey does not open. */
-  | { kind: "vault-key"; reopen?: VaultKey; done?: () => void }
+  /** `reopen`: a key that is in the vault but that the passkey does not open. `make`: a new one, not a file. */
+  | { kind: "vault-key"; reopen?: VaultKey; make?: boolean; done?: (id: string) => void }
+  /** `id`: change this one. */
+  | { kind: "vault-password"; id?: string; done?: (id: string) => void }
+  /** Which key signs in to the host of this terminal from now on? */
+  | { kind: "put-key"; tab: Tab }
   | { kind: "files"; tab: Tab; files?: File[]; path?: string }
   | ({ kind: "ask" } & Question);
 

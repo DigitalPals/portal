@@ -98,7 +98,7 @@ export function TerminalPane(props: { tab: Tab; place: Box | undefined }): JSX.E
     connection?.send(data);
   }
 
-  function send(data: string): void {
+  function send(data: string | Uint8Array<ArrayBuffer>): void {
     typing?.forget();
     connection?.send(data);
     screen()?.term.scrollToBottom();

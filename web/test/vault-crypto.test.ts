@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fromBase64, toBase64, utf8, type Bytes } from "../src/vault/bytes";
-import { decrypt, encrypt } from "../src/vault/cipher";
+import { decrypt, encrypt, openEntry, sealPassword, tryEntries } from "../src/vault/cipher";
 import { cleanPrivateKey, keyDetails } from "../src/vault/openssh";
 import { newSecret, seal, secretId, unseal } from "../src/vault/passkey";
 import { FakePasskey } from "./passkey";
@@ -29,6 +29,51 @@ describe("the vault format", () => {
     expect(fromBase64(written.nonce_base64)).toHaveLength(24);
     expect(text(await decrypt(written, utf8("secret")))).toBe("key");
   });
+});
+
+describe("a password in the vault", () => {
+  const { vault_secret, plaintext, password: entry } = fixture("vault-password");
+  const secret = () => utf8(vault_secret), label = { id: entry.id, name: entry.name };
+  const inside = async (encryption: typeof entry.encryption) => text(await decrypt(encryption, secret()));
+  it("is read as it is stored", async () => {
+    expect(text(await openEntry({ encryption: entry.encryption, label }, secret()))).toBe(plaintext);
+    expect(JSON.parse(await inside(entry.encryption))).toEqual({ ...label, password: plaintext });
+    expect(JSON.stringify({ ...entry, encryption: undefined })).not.toContain(plaintext);
+  });
+
+  it("tells nothing about its length", async () => {
+    const sizes = new Set<number>();
+    for (const password of ["x", "x".repeat(60), "ü".repeat(60)]) {
+      const encryption = await sealPassword(label, utf8(password), undefined, secret());
+      sizes.add(fromBase64(encryption.ciphertext_base64).length);
+      expect(text(await openEntry({ encryption, label }, secret()))).toBe(password);
+    }
+    expect([...sizes]).toEqual([256 + 16]);
+    // Also when it fits exactly.
+    const { length } = JSON.stringify({ ...label, password: "" });
+    const exact = await sealPassword(label, utf8("x".repeat(256 - length)), undefined, secret());
+    expect(fromBase64(exact.ciphertext_base64)).toHaveLength(512 + 16);
+  });
+
+  it("keeps every character", async () => {
+    for (const password of ['"\\/\u2028\u{1F511}{}', "  spaces  ", "\u0000", "__proto__"]) {
+      const encryption = await sealPassword(label, utf8(password), undefined, secret());
+      expect(text(await openEntry({ encryption, label }, secret()))).toBe(password);
+    }
+  });
+
+  it("says what is wrong in its own words", async () => {
+    const open = (proof: object) => openEntry({ encryption: entry.encryption, label, ...proof }, secret());
+    await expect(openEntry({ encryption: entry.encryption, label }, utf8("other"))).rejects.toThrow("Your passkey can't open this password.");
+    await expect(open({ label: { ...label, id: "x" } })).rejects.toThrow("not the password that the vault says");
+    await expect(open({ label: { ...label, name: "x" } })).rejects.toThrow("not the password that the vault says");
+    await expect(open({ encryption: undefined })).rejects.toThrow("This password is damaged.");
+    for (const content of ["", "null", "7", '"x"', "{}", '{"password":7}', "not JSON", keyLike]) {
+      await expect(open({ encryption: await encrypt(utf8(content), secret()) })).rejects.toThrow(/^This password is damaged\. Type it in again\.$/);
+    }
+    expect(await tryEntries([{ encryption: entry.encryption, label }, { encryption: entry.encryption, label: { ...label, name: "x" } }, { label }], secret())).toEqual([true, false, false]);
+  });
+  const keyLike = "-----BEGIN RSA PRIVATE KEY-----";
 });
 
 describe("sealing with a passkey", () => {

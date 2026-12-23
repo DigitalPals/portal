@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show, untrack, type JSX } from "solid-js";
-import { createStore } from "solid-js/store";
+import { createStore, reconcile } from "solid-js/store";
 import type { AuthMethod, Host } from "../api/types";
 import { connect, defaultKeyId, splitAddress } from "../data/connect";
 import { findHost, newGroup, newHost, saveGroup, saveHost, validateHost, type HostErrors, type HostField } from "../data/hosts";
@@ -7,15 +7,18 @@ import { plain, same } from "../data/patch";
 import { sync } from "../data/sync";
 import { sections } from "../lib/hostlist";
 import { go } from "../lib/router";
+import { byName } from "../lib/text";
 import { errorText, isMac } from "../lib/util";
 import { Button, Dialog, Field, Icon, TagInput, toast } from "../ui";
 import { removeHost } from "./remove";
 import { vaultKey, vaultKeys } from "../vault/entries";
+import { vaultPassword, vaultPasswords } from "../vault/passwords";
 import { openOverlay } from "./overlays";
+import { VaultPasswordEditor } from "./vaultDialogs";
 import "../styles/overlays.css";
 
 type SignIn = AuthMethod["type"];
-const NEW_GROUP = "new";
+const NEW_GROUP = "new", NEW_PASSWORD = "new";
 
 const keys = vaultKeys;
 /** The key for hosts without one of their own. */
@@ -42,19 +45,28 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
   let form!: HTMLDivElement;
   let done = false;
 
-  // Going back to the first choice gives the original setting back, field for field.
   const signIn = () => draft.auth.type;
+  /** In place of what is there. A store would add the fields to the old ones. */
+  const setAuth = (next: AuthMethod) => setDraft("auth", reconcile(plain(next)));
+  // Going back to the first choice gives the original setting back, field for field.
   const chooseSignIn = (next: SignIn) => {
     setErrors("key", undefined);
-    setDraft("auth", () => plain<AuthMethod>(next === start.auth.type ? start.auth
-      : next === "public_key" ? { type: next, vault_key_id: (defaultKey() ?? keys()[0])?.id ?? "" } : { type: next }));
+    setAuth(next === start.auth.type ? start.auth
+      : next === "public_key" ? { type: next, vault_key_id: (defaultKey() ?? keys()[0])?.id ?? "" } : { type: next });
   };
   // An empty id means "vault key" is chosen while the vault has none.
   const chosenKey = () => (draft.auth.type === "public_key" ? draft.auth.vault_key_id : undefined);
+  /** Without one the owner types it. */
+  const chosenPassword = () => (draft.auth.type === "password" ? draft.auth.vault_password_id : undefined);
+  const choosePassword = (id: string) => { if (draft.auth.type === "password") setAuth({ ...draft.auth, vault_password_id: id || undefined }); };
+  const passwordHint = () => (!chosenPassword() ? "You type it in the terminal. Portal does not store it."
+    : vaultPassword(chosenPassword()) ? "One tap types it when the terminal asks." : "It is no longer in the vault, so you type it in the terminal.");
+  /** The question for a new password, over this form. */
+  const [adding, setAdding] = createSignal(false);
   const signInHint = (): string => {
     switch (signIn()) {
-      case "public_key": return "";
-      case "password": return "You type it in the terminal. Portal does not store it.";
+      // These have a field of their own.
+      case "public_key": case "password": return "";
       case "agent": return defaultKey() ? `The vault key ${defaultKey()!.name} signs in.` : "The server asks for a password in the terminal.";
     }
   };
@@ -133,7 +145,7 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
     return base && !connectFirst ? saves : connectFirst ? [saves, connects] : [connects, saves];
   };
 
-  return (
+  return (<>
     <Dialog title={base ? `Edit ${base.name}` : "New host"} width={540} onClose={close} onSubmit={() => save(connectFirst)} footer={<>
       <Show when={base}><Button variant="ghost" class="start delete" icon="trash" onClick={() => { done = true; props.onClose(); removeHost(base!); }}>Delete</Button></Show>
       <Button onClick={close}>Cancel</Button>
@@ -174,7 +186,24 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
           </Field>
         </div>
         <div class="half">
-          <Show when={signIn() === "public_key"} fallback={<p class="field-hint sign-in-hint">{signInHint()}</p>}>
+          <Show when={signIn() === "password"}>
+            <Field label="Password" hint={passwordHint()}>
+              {(id) => (
+                <select id={id} class="select" value={chosenPassword() ?? ""} onChange={({ currentTarget: select }) => {
+                  if (select.value !== NEW_PASSWORD) return choosePassword(select.value);
+                  select.value = chosenPassword() ?? "";
+                  setAdding(true);
+                }}>
+                  <option value="">I type it myself</option>
+                  <Show when={chosenPassword() && !vaultPassword(chosenPassword())}><option value={chosenPassword()}>A password that was deleted</option></Show>
+                  <For each={vaultPasswords().toSorted(byName)}>{(entry) => <option value={entry.id}>{entry.name}</option>}</For>
+                  <option value={NEW_PASSWORD}>Add a password…</option>
+                </select>
+              )}
+            </Field>
+          </Show>
+          <Show when={signInHint()}><p class="field-hint sign-in-hint">{signInHint()}</p></Show>
+          <Show when={signIn() === "public_key"}>
             <Show when={keys().length} fallback={
               <p class="field-hint sign-in-hint">Your vault has no keys yet. <button type="button" class="link" onClick={() => { close(); go({ page: "vault" }); }}>Open the vault</button></p>
             }>
@@ -216,5 +245,6 @@ export function HostEditor(props: { host?: Host; draft?: Partial<Host>; focus?: 
         </Field>
       </div>
     </Dialog>
-  );
+    <Show when={adding()}><VaultPasswordEditor done={choosePassword} onClose={() => setAdding(false)} /></Show>
+  </>);
 }

@@ -9,7 +9,8 @@
 // Vault: the first sign-in with a passkey opens it. The keys in it are locked, as after a passkey reset;
 // vault-key.json in server/contracts/ belongs to "john@laptop". Change the vault with
 //   curl -X POST "http://127.0.0.1:8787/mock/vault?keys=0"
-// ?keys=0 empties it, ?keys=9 makes it hold nine keys and ?damaged adds a key that never opens.
+// ?keys=0 empties it, ?keys=9 makes it hold nine keys, ?passwords=5 five passwords, and ?damaged adds a key that never opens.
+// A terminal that asks for a password: connect to the NAS, or run sudo, passphrase, code or hop in any other.
 // Files: every host has the same made-up disk. /root is closed, /srv/many holds 5,000 files, /srv/slow
 // answers late, and uploads go at 10 MB/s, so that there is something to see.
 import { createServer } from "node:http";
@@ -59,6 +60,12 @@ async function seal(text, secret) {
 const oldKey = await seal("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n", vaultFixture.vault_secret);
 const key = (n, name, algorithm, fingerprint) => ({ id: uuid(300 + n), name, public_key: `${algorithm} AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDe`, fingerprint, algorithm, created_at: ago(80000), updated_at: ago(8000), encryption: oldKey });
 
+const password = async (n, name) => {
+  const id = uuid(350 + n), text = JSON.stringify({ id, name, password: `demo password ${n}` });
+  return { id, name, created_at: ago(60000), updated_at: ago(n === 1 ? 3000 : 60000), encryption: await seal(text.padEnd(256), vaultFixture.vault_secret) };
+};
+const demoPasswords = await Promise.all(["NAS admin", "sudo on the web servers"].map((name, n) => password(n + 1, name)));
+
 const service = (payload) => ({ revision: randomUUID(), payload, tombstones: [] });
 const services = {
   hosts: service({ hosts, groups: empty ? [] : groups }),
@@ -71,7 +78,7 @@ const services = {
   vault: service({ keys: empty ? [] : [
     { ...key(1, "john@laptop", vaultFixture.key.algorithm, vaultFixture.key.fingerprint), encryption, created_at: ago(70000) },
     key(2, "deploy key", "ssh-rsa", "SHA256:Jq8r0vXk5sLqQeWcVbNmAs9dGhMTz3o2Yw1Zy7n2m6c"),
-  ] }),
+  ], passwords: empty ? [] : demoPasswords }),
 };
 
 const PROMPT = "\x1b[1;32mjohn@demo\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
@@ -242,13 +249,14 @@ createServer(async (req, res) => {
     return send(200, whose());
   }
   if (route === "POST /mock/vault") {
-    let { keys } = services.vault.payload;
-    const count = url.searchParams.get("keys");
+    let { keys, passwords = [] } = services.vault.payload;
+    const count = url.searchParams.get("keys"), many = url.searchParams.get("passwords");
     if (count !== null) keys = Array.from({ length: Number(count) }, (_, n) => demoKeys[n] ?? key(200 + n, `key ${n + 1}`, "ssh-ed25519", `SHA256:${String(n).padStart(43, "k")}`));
     if (url.searchParams.has("damaged")) keys.push({ ...key(400 + keys.length, "old backup key", "ssh-rsa"), encryption: undefined });
-    services.vault = { ...services.vault, revision: randomUUID(), payload: { keys } };
+    if (many !== null || count === "0") passwords = await Promise.all(Array.from({ length: Number(many) }, (_, n) => demoPasswords[n] ?? password(n + 1, `password ${n + 1}`)));
+    services.vault = { ...services.vault, revision: randomUUID(), payload: { keys, passwords } };
     for (const stream of streams) stream.write(syncEvent());
-    return send(200, { keys: keys.length });
+    return send(200, { keys: keys.length, passwords: passwords.length });
   }
   if (req.method === "GET" && url.pathname.startsWith("/api/files/")) {
     // A link has the cookie only, so it has a ticket.
@@ -332,7 +340,7 @@ createServer(async (req, res) => {
   }
   if (route === "GET /api/vault/passkeys") return send(200, { passkeys: [...passkeys].map(([credential_id, copy]) => ({ credential_id, sealed_secret: copy?.sealed_secret ?? null })) });
   if (route === "DELETE /api/vault/passkeys") {
-    if (services.vault.payload.keys.length) return send(409, { error: "the vault is not empty" });
+    if (Object.values(services.vault.payload).some((list) => list.length)) return send(409, { error: "the vault is not empty" });
     for (const id of passkeys.keys()) passkeys.set(id, undefined);
     return send(204);
   }
@@ -360,12 +368,20 @@ const HOSTS = {
   "closed.test": { error: "ssh-keyscan failed for closed.test:22: " },
   "blocked.test": { error: "target host 'blocked.test' is not allowed by PORTAL_ALLOWED_TARGETS" },
   "denied.test": { denied: true },
+  "nas.home.arpa": { password: true },
+  "password.test": { password: true },
+  // Its home folder can't be written.
+  "readonly.test": { password: true, install: "the folder .ssh can't be made in the home folder there, because the disk is read-only" },
   "silent.test": { silent: true },
 };
-const TRY = "colors, flood, stream 20, links, paths, cd ~/app, wide, full, plain, title x, copy x, bell, drop, exit";
+const TRY = "sudo, passphrase, code, hop, colors, flood, stream 20, links, paths, cd ~/app, wide, full, plain, title x, copy x, bell, drop, exit";
+/** What a program asks without showing the answer. */
+const QUESTIONS = {
+  sudo: (user) => `[sudo] password for ${user}: `, passphrase: () => "Enter passphrase for key '/home/john/.ssh/id_ed25519': ", code: () => "Verification code: ", hop: () => "root@db-1.example.net's password: ",
+};
 
 function fakeShell(ws) {
-  let line = "", record, paste = true, full = false, size = { cols: 80, rows: 24 }, unacknowledged = 0, resume;
+  let line = "", secret, signIn, record, paste = true, full = false, size = { cols: 80, rows: 24 }, unacknowledged = 0, resume;
   const say = (message) => ws.send(JSON.stringify(message));
   const send = (bytes) => {
     if (record) record.output = (record.output + bytes.toString()).slice(-2_000_000);
@@ -373,6 +389,7 @@ function fakeShell(ws) {
     ws.send(bytes);
   };
   const out = (text) => send(Buffer.from(text));
+  const ask = (question, answered) => { out(question); secret = { question, answered }; };
   const prompt = () => out(`${paste ? "\x1b[?2004h" : "\x1b[?2004l"}${PROMPT}`);
   const end = () => { record.active = false; record.ended_at = ago(0); say({ type: "closed" }); ws.close(); };
   // A full-screen program: draws a frame of the size it was told and follows the mouse.
@@ -395,6 +412,12 @@ function fakeShell(ws) {
   const run = (command) => {
     const [name, argument = ""] = command.split(/ (.*)/s);
     if (name === "exit") return end();
+    if (Object.hasOwn(QUESTIONS, name)) return ask(QUESTIONS[name](record.target_user), (answer) => {
+      if (answer === "wrong") { out("Sorry, try again.\r\n"); return false; }
+      out(`mock: that were ${answer.length} characters.\r\n`);
+      prompt();
+      return true;
+    });
     if (name === "drop") return ws.terminate();
     if (name === "stream") return void stream(Number(argument) || 20);
     if (name === "full") { full = true; out("\x1b[?1049h\x1b[?1000h\x1b[?1006h"); return draw(); }
@@ -422,7 +445,10 @@ function fakeShell(ws) {
     say({ type: "started", session_id: start.session_id });
     ws.send(Buffer.from("\x1b[H\x1b[J")); // dtach clears the screen when a client attaches
     if (HOSTS[start.target_host]?.denied) { out(`${start.target_user}@${start.target_host}: Permission denied (publickey,password).\r\n`); return end(); }
-    if (!known) { out(`Welcome to the mock server (${start.cols}x${start.rows}).\r\n\r\n`); prompt(); }
+    const welcome = () => { signIn.done = true; for (const go of signIn.waiting) go(); out(`Welcome to the mock server (${start.cols}x${start.rows}).\r\n\r\n`); prompt(); return true; };
+    signIn = { done: known, waiting: [] };
+    if (!known && HOSTS[start.target_host]?.password) ask(`${start.target_user}@${start.target_host}'s password: `, (answer) => (answer === "wrong" ? (out("Permission denied, please try again.\r\n"), false) : welcome()));
+    else if (!known) welcome();
     if (!known) learn(start, { connected_at: ago(0) });
     if (start.detect_os) setTimeout(() => learn(start, system(start.target_host)), 300);
     announce("sessions");
@@ -436,6 +462,17 @@ function fakeShell(ws) {
         return;
       }
       for (const char of data.toString().replace(/\x1b\[20[01]~/g, "").replace(/\x1b\[?[\d;]*[A-Za-z]/g, "")) {
+        if (secret && char !== "\x03") {
+          if (char !== "\r") { line += char; continue; }
+          const { question, answered } = secret, answer = line;
+          secret = undefined;
+          line = "";
+          out("\r\n");
+          // Like PAM, it takes a while.
+          setTimeout(() => { if (!answered(answer)) ask(question, answered); }, 500);
+          continue;
+        }
+        secret = undefined;
         if (char === "\r") { out("\r\n"); const command = line.trim(); line = ""; run(command); if (ws.readyState !== 1) return; }
         else if (char === "\x7f") { if (line) { line = line.slice(0, -1); out("\b \b"); } }
         else if (char === "\x03") { line = ""; out("^C\r\n"); prompt(); }
@@ -462,6 +499,11 @@ function fakeShell(ws) {
     } else if (message.type === "resize") {
       size = { cols: message.cols, rows: message.rows };
       if (full) draw();
+    } else if (message.type === "install_key") {
+      const { request_id } = message, error = HOSTS[record.target_host]?.install;
+      const go = () => setTimeout(() => say({ type: "install_key_result", request_id, ...(error && { error }) }), 700);
+      if (signIn.done) go();
+      else signIn.waiting.push(go);
     } else if (message.type === "upload_file") {
       const { request_id, filename } = message;
       setTimeout(() => say({ type: "upload_file_result", request_id, path: `/home/demo/.cache/portal/pastes/${filename}` }), 400);

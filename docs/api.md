@@ -182,6 +182,17 @@ in them, and `facts` for [what the server knows about hosts](#host-facts). Brows
 
 ## Vault
 
+The payload of the `vault` service has the lists `keys` and `passwords`. The second is missing in a vault that never had
+one. Every entry has an `id`, a `name`, dates and `encryption`: Argon2id over the unlock key of the vault, then
+XChaCha20-Poly1305. The browser does that, and the server cannot read an entry. A key also shows its type, public key and
+fingerprint. Of a password only the name and the dates are readable. What is encrypted is
+`{"id": "…", "name": "…", "password": "…"}`, filled up with spaces to a multiple of 256 bytes, so that its length does
+not tell how long the password is. The web client refuses a password that has another `id` or `name` inside than outside,
+so renaming one encrypts it again. It refuses a key that does not have the fingerprint that the entry names.
+
+A host with `"auth": {"type": "password"}` can name a password of the vault in `vault_password_id`. Without it the owner
+types the password. Nothing is ever filled in by the server, and by the web client only after a tap.
+
 The web client opens the vault with the owner's passkey alone. It asks the
 passkey for a WebAuthn PRF output (`eval.first` is the UTF-8 text `Portal vault`),
 derives an AES-256-GCM key from it (HKDF-SHA256 without salt, info
@@ -197,10 +208,11 @@ and `404` for an unknown passkey. A passkey that is added in the settings gets i
 a setup link gets it there later, or when it is used to sign in and the vault is then unlocked with the first. A passkey
 reset removes the copies, and removing one passkey removes its copy.
 `DELETE /api/vault/passkeys` does so too, to start a new vault. It answers `409` while the vault holds any entry, because that
-could need the unlock key. The server never receives the PRF output or the unlock key.
+could need the unlock key: a key, a password, or anything in a list that this server does not know. The server never
+receives the PRF output or the unlock key.
 
 After a passkey reset the vault gets a new unlock key, which does not open the entries that are there. The web client
-then asks for the key file once and encrypts the key again, under the same ID, because hosts name that.
+then asks for the key file or the password once and encrypts it again, under the same ID, because hosts name that.
 
 ## Sessions
 
@@ -284,8 +296,14 @@ output. An unknown session gives `404`, a session without a log an empty body.
 These requests are not in the audit log.
 
 `{"type":"install_key","request_id":"...","public_key":"ssh-ed25519 AAAA..."}` lets the host accept a key from now on,
-like `ssh-copy-id`. The server waits until the owner has signed in to the host in this terminal, and answers with
-`install_key_result`, with an `error` when it failed.
+like `ssh-copy-id`. The server waits up to five minutes until the owner has signed in to the host in this terminal, and
+answers with `install_key_result`, with an `error` for the owner when it failed. It stops waiting when the socket closes or
+its login ends, so a client that connects again has to ask again. The key goes over the connection of the terminal; nobody
+signs in for it. `public_key` is a type, a key and an optional name with one space between them. Options, control characters
+and types that OpenSSH does not sign in with are refused. The key gets a line of its own at the end of
+`~/.ssh/authorized_keys` (`/etc/dropbear/authorized_keys` for root on OpenWrt), once. When it is there already with
+limits such as `from=` or `command=`, nothing changes and that is an error. The host needs `/bin/sh`. The audit log gets an
+event `key_install` with the address, the fingerprint and whether it worked.
 
 `{"type":"watching","visible":true}` says that the owner is looking at this terminal, and `false` that they are not any
 more. What happens in a terminal that somebody looks at needs no alert.

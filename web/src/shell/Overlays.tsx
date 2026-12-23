@@ -4,6 +4,7 @@ import { didNotOpen, whenIdle } from "../ui/late";
 import { closeOverlay, overlay, type Overlay } from "./overlays";
 import { createParts } from "./parts";
 
+const vault = () => import("./vaultDialogs");
 const views = createParts<Overlay["kind"]>({
   palette: () => import("./Palette").then((file) => file.Palette),
   host: () => import("./HostEditor").then((file) => file.HostEditor),
@@ -11,7 +12,9 @@ const views = createParts<Overlay["kind"]>({
   ask: () => import("./Ask").then((file) => file.Ask),
   shortcuts: () => import("./Shortcuts").then((file) => file.Shortcuts),
   snippet: () => import("./SnippetEditor").then((file) => file.SnippetEditor),
-  "vault-key": () => import("./VaultKeyEditor").then((file) => file.VaultKeyEditor),
+  "vault-key": () => vault().then((file) => file.VaultKeyEditor),
+  "vault-password": () => vault().then((file) => file.VaultPasswordEditor),
+  "put-key": () => vault().then((file) => file.PutKey),
   files: () => import("../files/FilesDialog").then((file) => file.FilesDialog),
 });
 

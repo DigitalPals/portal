@@ -54,6 +54,7 @@ export function sessionMenu(tab: Tab): MenuItem[] {
     { label: "Files", icon: "folder", also: "upload download sftp scp", disabled: tab.status !== "connected", onSelect: () => openFiles(tab) },
     { label: "Paste", icon: "clipboard", onSelect: act((handle) => void handle.pasteClipboard()) },
     { label: "Clear", icon: "eraser", onSelect: act((handle) => { handle.clear(); if (!touch.matches) handle.focus(); }) },
+    { label: "Sign in with a key next time…", icon: "key", disabled: tab.status !== "connected", onSelect: () => openOverlay({ kind: "put-key", tab }) },
     "separator",
     ...tabMenu(tab),
   ];

@@ -127,6 +127,27 @@ describe("starting", () => {
     await expect(connection.installKey("x")).rejects.toThrow("not connected");
   });
 
+  it("asks for a key again after a new connection, until the session is over", async () => {
+    const { connection } = await connected();
+    let there = false;
+    const waiting = connection.installKey("ssh-ed25519 AAAA").then(() => { there = true; });
+    const asked = FakeSocket.last.of("install_key");
+    connection.reconnect();
+    await settle();
+    await FakeSocket.last.open();
+    // Not before the server says that the session is there.
+    expect(FakeSocket.last.of("install_key")).toEqual([]);
+    FakeSocket.last.say({ type: "started", session_id: "x" });
+    expect(FakeSocket.last.of("install_key")).toEqual(asked);
+    expect(there).toBe(false);
+    FakeSocket.last.say({ type: "install_key_result", request_id: asked[0]!.request_id });
+    await waiting;
+
+    const never = connection.installKey("ssh-ed25519 BBBB");
+    FakeSocket.last.say({ type: "closed" });
+    await expect(never).rejects.toThrow("The session ended before the key was on the host.");
+  });
+
   it("passes the key straight into the start request and keeps no copy", async () => {
     const { connection } = await connected({ privateKey: async () => "SECRET-KEY" });
     expect(FakeSocket.last.json()[0]!.private_key).toBe("SECRET-KEY");

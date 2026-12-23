@@ -23,26 +23,27 @@ maintainer with:
 - Session logs may contain secrets. Protect `/var/lib/portal`.
 - Synced hosts, settings, and snippets are readable by anyone who can read the
   state directory.
-- Vault private keys are encrypted in the browser. The server stores the result and never
-  the key that opens it.
+- Vault private keys and passwords are encrypted in the browser. The server stores the result and
+  never the key that opens it. It can see the names of passwords and when they changed.
 - In the web client the owner's passkey opens the vault. The server stores the vault's
   unlock key only as each passkey sealed it (WebAuthn PRF), so its database opens nothing. A
   stolen login can delete vault entries and start a new vault once it is empty. It cannot
   replace the unlock key of entries that are there. If it gets there before your first
   sign-in in a browser, your passkey can't open the vault until you start a new one; nothing
-  is lost then. Someone who can use one of your passkeys can use every key in the vault.
+  is lost then. Someone who can use one of your passkeys can use everything in the vault.
 - The web client keeps the key made from the passkey in the browser until you sign out or
   the browser locks, or until the page next opens after the login ended or locked. A reload
   before that needs no question. Page scripts can use it but not read it. A copy of the
   browser's profile, with a login that still works and is not locked, can open the vault:
   sign out on computers that are not yours.
 - When every passkey that opens the vault is lost, or after a passkey reset, the entries are
-  unreadable for good. Keep the key files. A passkey that you add in the settings opens the
-  vault too, so it is a real spare. One from a setup link (`--mode add`) can only sign in
-  until you let it open the vault; the settings and the Vault page say when that is still to
-  do.
+  unreadable for good. Keep the key files and know your passwords. A key that was made in
+  the browser has no file until you save a copy from its menu. That copy works without your
+  passkey. A passkey that you add in the settings opens the vault too, so it is a real spare.
+  One from a setup link (`--mode add`) can only sign in until you let it open the vault; the
+  settings and the Vault page say when that is still to do.
 - Sync and vault operations are written to `/var/lib/portal/sync/audit.log`
-  without private key blobs or terminal previews.
+  without private key blobs, passwords or terminal previews.
 - The account, passkeys, sign-ins, synced data and web audit events are
   in `/var/lib/portal/portal.db`. Protect this database like credential data.
 - The web client signs in with the same passkey. The login has two halves: a cookie
@@ -95,6 +96,22 @@ maintainer with:
 - `portal keep`, which holds the terminals, runs what the web server asks for. Both have
   the same user and see the same files, so it gives an attacker who has one of them nothing
   new. It has no network port and answers no other user.
+- Passwords are typed by a tap and never by themselves. Any program on a host can print
+  "password:", also one that wants to steal it, and then the button appears as for `sudo`. The button
+  says which password goes to which address, and nothing in it comes from the program. Tap it only when you
+  expect the question. For a question about another machine, or with a password that belongs to another
+  machine, you have to choose one first. Keys don't have this problem: a host never gets to see them.
+- Whoever has a browser with a login and an open vault can use, see and copy the passwords and save
+  the key files. A stolen login without the passkey cannot read them, but it can change the lists: point a
+  host to another address or to another password, or delete entries. It cannot pass one password off
+  as another, because its name is also inside what is encrypted, so the name on the button is
+  right. The address is where it goes: look at that. A key is checked against the fingerprint in the list.
+- A password that is typed goes through the server to the host, like everything you type. It is not in
+  the recorded output, unless the program on the host shows what you type.
+- "Put on a host" adds a public key to `authorized_keys` for good, also after the login ended. The
+  key comes out of the encrypted entry, so a changed list cannot make you install somebody else's. A
+  stolen login can add keys of its own to hosts with an open terminal, as it can run any command there. Keys that
+  went through Portal are in the audit events (`key_install`); keys that somebody typed into a terminal are not.
 - To connect with a vault key, the web client decrypts it in the browser and sends
   it to the server for that session, which keeps it in memory-backed storage when
   `PORTAL_RUN_DIR` is a tmpfs, and removes it afterwards.

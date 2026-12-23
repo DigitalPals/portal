@@ -928,19 +928,14 @@ async fn run_terminal(
                                 request_id,
                                 public_key,
                             }) => {
-                                let target = terminal.connection.clone();
-                                let reply_tx = reply_tx.clone();
-                                tokio::spawn(async move {
-                                    let result = install_key::install(&target, &public_key).await;
-                                    let mut reply = json!({
-                                        "type": "install_key_result",
-                                        "request_id": request_id,
-                                    });
-                                    if let Err(error) = result {
-                                        reply["error"] = error.to_string().into();
-                                    }
-                                    let _ = reply_tx.send(reply).await;
-                                });
+                                tokio::spawn(install_key::answer(
+                                    state.clone(),
+                                    user_id.to_string(),
+                                    terminal.connection.clone(),
+                                    request_id,
+                                    public_key,
+                                    reply_tx.clone(),
+                                ));
                             }
                             Ok(WebTerminalControl::Watching { visible }) => {
                                 looker.set(visible);

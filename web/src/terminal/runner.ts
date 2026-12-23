@@ -1,7 +1,8 @@
 import type { Terminal } from "@xterm/xterm";
+import { passwordQuestion } from "./question";
 
-/** The line asks for a secret or a decision, not for a command. */
-export const isQuestion = (line: string): boolean =>
+/** The line asks for a secret or a decision, not for a command. Without knowing which machine it is, any will do. */
+export const isQuestion = (line: string): boolean => passwordQuestion(line) !== undefined ||
   /(password|passphrase|passcode|verification|one-time|\botp|token|\bpin\b|\bcode\b|yes\/no)[^$#%>]*[:?)\]]\s*$/i.test(line);
 
 /**

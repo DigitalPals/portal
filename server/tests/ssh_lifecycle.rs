@@ -646,6 +646,77 @@ fn the_largest_image_fits_in_one_websocket_frame() {
     terminal.assert_answers_ping();
 }
 
+#[test]
+fn a_key_goes_onto_a_host_over_the_open_connection_and_signs_in_there() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping key test; required system dependencies are missing");
+        return;
+    }
+    let mut fixture = SshFixture::start().expect("start local sshd fixture");
+    let home = fixture.move_home();
+    let keys = home.join(".ssh/authorized_keys");
+    let server = WebServer::start();
+    let mut terminal = server.open_terminal(&fixture, false);
+    // Never the home folder of whoever runs this test.
+    terminal.type_text("printf 'HOME%s;' \"=$HOME\"\n");
+    terminal.read_until(format!("HOME={};", home.display()).as_bytes(), false);
+    assert!(!home.join(".ssh").exists());
+
+    let new_key = fixture.root.path.join("new key");
+    generate_key("ed25519", &new_key);
+    let public_key = fs::read_to_string(new_key.with_extension("pub")).unwrap();
+    let install = |terminal: &mut WebTerminal, public_key: &str| {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        terminal.send_json(&serde_json::json!({
+            "type": "install_key", "request_id": request_id, "public_key": public_key,
+        }));
+        let reply = terminal.read_json();
+        assert_eq!(reply["type"], "install_key_result", "{reply}");
+        assert_eq!(reply["request_id"], request_id);
+        reply["error"].as_str().unwrap_or_default().to_string()
+    };
+    for hostile in [
+        public_key.clone(),
+        format!("command=\"id\" {}", public_key.trim()),
+        format!("{} x\nssh-ed25519 AAAA", public_key.trim()),
+    ] {
+        let error = install(&mut terminal, &hostile);
+        assert!(error.contains("not a public key"), "{hostile}: {error}");
+    }
+    assert!(!home.join(".ssh").exists());
+
+    let before = fixture.sign_ins();
+    for _ in 0..2 {
+        assert_eq!(install(&mut terminal, public_key.trim()), "");
+        assert_eq!(fs::read_to_string(&keys).unwrap(), public_key);
+    }
+    assert_eq!(fixture.sign_ins(), before, "it signed in again");
+    terminal.assert_answers_ping();
+
+    // Only the new key is left, and it opens a session.
+    fs::remove_file(fixture.root.path.join("authorized_keys")).unwrap();
+    let mut start = fixture.start_request();
+    start["private_key"] = fs::read_to_string(&new_key).unwrap().into();
+    let mut with_key = server.connect();
+    with_key.send_json(&start);
+    assert_eq!(with_key.read_json()["type"], "started");
+    with_key.wait_for_shell(false);
+    assert_eq!(fixture.sign_ins(), before + 1);
+
+    // A host that takes one command per connection, which the terminal is.
+    fixture.configure("MaxSessions 1");
+    start["session_id"] = uuid::Uuid::new_v4().to_string().into();
+    let mut alone = server.connect();
+    alone.send_json(&start);
+    assert_eq!(alone.read_json()["type"], "started");
+    alone.wait_for_shell(false);
+    let before = fixture.sign_ins();
+    let error = install(&mut alone, public_key.trim());
+    assert!(error.contains("does not take another command"), "{error}");
+    assert_eq!(fixture.sign_ins(), before, "it knocked on the door");
+    alone.assert_answers_ping();
+}
+
 /// The server with two browsers that are signed in.
 struct WebServer {
     root: TempDir,
@@ -1277,6 +1348,48 @@ LogLevel ERROR
             "rows": 24,
             "private_key": fs::read_to_string(&self.client_key).unwrap(),
         })
+    }
+
+    /// Give the account another home folder, with a file of keys that counts too.
+    fn move_home(&mut self) -> PathBuf {
+        let home = self.root.path.join("home");
+        fs::create_dir(&home).unwrap();
+        // sshd takes the first value it finds.
+        let config = self.root.path.join("sshd_config");
+        let old = fs::read_to_string(&config).unwrap();
+        let place = home.join(".ssh/authorized_keys");
+        let both = |line: &str| match line.strip_prefix("AuthorizedKeysFile ") {
+            Some(file) => format!("AuthorizedKeysFile {file} {}\n", place.display()),
+            None => format!("{line}\n"),
+        };
+        fs::write(&config, old.lines().map(both).collect::<String>()).unwrap();
+        self.configure(&format!("LogLevel INFO\nSetEnv HOME={}", home.display()));
+        home
+    }
+
+    /// Set something of the server and start it again. What it is already doing goes on.
+    fn configure(&mut self, settings: &str) {
+        let config = self.root.path.join("sshd_config");
+        let old = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{settings}\n{old}")).unwrap();
+        self.stop_listening();
+        self.sshd_log = self.root.path.join("sshd.log");
+        self.child = spawn_sshd(&self.root.path, &["ed25519"]).unwrap();
+        self.wait_until_listening();
+    }
+
+    /// How often somebody has signed in since the last start.
+    fn sign_ins(&self) -> usize {
+        let log = fs::read(&self.sshd_log).unwrap();
+        count_occurrences(&log, b"Accepted publickey")
+    }
+
+    fn wait_until_listening(&self) {
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no sshd");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Stop the server but not the connections it already has.

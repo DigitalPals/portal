@@ -14,4 +14,5 @@ Requests are stricter than answers: answers use `additionalProperties: true`.
 
 Signing in (`/api/web/session`), the raw output of a session and the web client's pages have no schema.
 
-`fixtures/vault-key.json` is a vault key as it is stored. Vaults hold such entries, so they must stay readable.
+`fixtures/vault-key.json` and `fixtures/vault-password.json` are a key and a password as the vault stores them. Vaults hold
+such entries, so they must stay readable.

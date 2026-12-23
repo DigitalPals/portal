@@ -18,16 +18,22 @@ const secrets: Uint8Array[] = [];
 let checks = 0;
 /** Holds the answers of the next check back. */
 let held: Promise<void> | undefined;
+const seen = (secret: () => never) => { const value = secret(); if (!secrets.includes(value)) secrets.push(value); return value; };
 vi.mock("../src/vault/client", async () => {
   const cipher = await import("../src/vault/cipher");
-  const seen = (secret: () => never) => { const value = secret(); if (!secrets.includes(value)) secrets.push(value); return value; };
   class ClosedKey extends Error {}
   return {
     ClosedKey,
     decryptInWorker: (entry: never, secret: () => never) => cipher.openEntry(entry, seen(secret)).catch((error) => { throw error instanceof cipher.WrongSecret ? new ClosedKey(error.message) : error; }),
-    encryptInWorker: async (bytes: never, secret: () => never) => cipher.encrypt(bytes, seen(secret)),
     checkInWorker: async (entries: unknown[], secret: () => never) => { checks += entries.length; const answers = await cipher.tryEntries(entries as never, seen(secret)); await held; return answers; },
     stopWorker: vi.fn(),
+  };
+});
+vi.mock("../src/vault/encrypt", async () => {
+  const cipher = await import("../src/vault/cipher");
+  return {
+    encryptInWorker: async (bytes: never, secret: () => never) => cipher.encrypt(bytes, seen(secret)),
+    publicPartInWorker: async (entry: never, secret: () => never) => cipher.publicPart(entry, seen(secret)),
   };
 });
 const user = "00000000-0000-4000-8000-0000000000aa";
@@ -377,9 +383,9 @@ describe("a key that the passkey does not open", () => {
 
   it("is found, and says what helps when it is used", async () => {
     await vault.addVaultKey("work", pem);
-    await vault.findClosedKeys();
+    await vault.findClosed(vault.vaultKeys());
     expect(sync.services.vault.payload.keys.map(vault.isClosed)).toEqual([true, false]);
-    await vault.findClosedKeys();
+    await vault.findClosed(vault.vaultKeys());
     expect(checks).toBe(2);
     await expect(vault.privateKey(locked.key.id)).rejects.toBeInstanceOf(ClosedKey);
     await expect(vault.privateKey(locked.key.id)).rejects.toThrow(/added before a passkey reset/);
@@ -389,7 +395,7 @@ describe("a key that the passkey does not open", () => {
   });
 
   it("opens with the passkey once its key file was chosen, and hosts go on using it", async () => {
-    await vault.findClosedKeys();
+    await vault.findClosed(vault.vaultKeys());
     await vault.reopenVaultKey(locked.key, keyFile);
     const [key, ...more] = server.services.vault.payload.keys;
     expect(more).toEqual([]);
@@ -535,4 +541,17 @@ describe("keys", () => {
     expect(server.services.vault.payload.keys).toHaveLength(1);
     await expect(vault.privateKey(added.id)).rejects.toThrow("no longer in the vault");
   });
+});
+
+it("takes the public key from the private key, not from the list", async () => {
+  await signIn(phone);
+  const id = await vault.addVaultKey("work", keyFile);
+  const { publicPartInWorker } = await import("../src/vault/encrypt");
+  const part = async (patch: object) => publicPartInWorker({ ...vault.vaultKey(id)!, ...patch }, vault.currentSecret);
+  expect(await part({})).toEqual({ public_key: locked.key.public_key, fingerprint: locked.key.fingerprint, algorithm: locked.key.algorithm });
+  // Somebody with a stolen login wrote their own key there, to be put on a host by the owner.
+  expect((await part({ public_key: "ssh-ed25519 AAAAevil" })).public_key).toBe(locked.key.public_key);
+  await expect(part({ fingerprint: "SHA256:evil" })).rejects.toThrow(/not the key that the vault says/);
+  const old = await vault.addVaultKey("old", pem);
+  await expect(publicPartInWorker({ encryption: vault.vaultKey(old)!.encryption }, vault.currentSecret)).rejects.toThrow(/can't see its public key/);
 });
