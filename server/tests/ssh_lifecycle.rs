@@ -473,6 +473,60 @@ fn signing_out_closes_what_this_browser_opened_and_nothing_else() {
 }
 
 #[test]
+fn locking_closes_what_this_browser_opened_and_its_session_goes_on() {
+    if missing_any(&WEB_TERMINAL_TOOLS) {
+        eprintln!("skipping lock test; required system dependencies are missing");
+        return;
+    }
+    let fixture = SshFixture::start().expect("start local sshd fixture");
+    let server = WebServer::start();
+    let start = fixture.start_request();
+    let mut browser = server.connect();
+    browser.send_json(&start);
+    browser.accept_host_key();
+    browser.wait_for_shell(false);
+    browser.type_text("KEEP=still-here\n");
+    let mut other = server.connect_as(WebServer::OTHER);
+    other.send_json(&start);
+    assert_eq!(other.read_json()["type"], "started");
+    let mut waiting = server.connect();
+    let mut events = server.request("GET", "/api/sync/v2/events");
+    let mut head = [0; 12];
+    events.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+
+    // Its time is over. The next request notices, and with it everything that is open.
+    let change = |set: &str| {
+        let db = rusqlite::Connection::open(server.root.path.join("data/portal.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let sql = format!("UPDATE web_sessions SET {set} WHERE token_hash = ?1");
+        let hash = WebServer::hash(WebServer::BROWSER.0);
+        assert_eq!(db.execute(&sql, [hash]).unwrap(), 1);
+    };
+    change("lock_after_minutes = 15, active_at = 'long ago'");
+    let locked = Instant::now();
+    let mut reply = String::new();
+    let mut request = server.request("GET", "/api/sessions");
+    request.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 423"), "{reply}");
+    browser.assert_dropped();
+    events.read_to_end(&mut Vec::new()).unwrap();
+    assert!(locked.elapsed() < Duration::from_secs(3));
+    waiting.send_json(&fixture.start_request());
+    waiting.assert_dropped();
+
+    // The session itself and the other browser that shows it do not notice.
+    other.assert_answers_ping();
+    // Open again, this browser finds the same shell.
+    change("lock_after_minutes = NULL");
+    let mut back = server.connect();
+    back.send_json(&start);
+    assert_eq!(back.read_json()["type"], "started");
+    back.type_text("echo $KEEP-1\n");
+    back.read_until(b"still-here-1", false);
+}
+
+#[test]
 fn a_terminal_must_say_quickly_and_plainly_what_it_wants() {
     let server = WebServer::start();
     let mut silent = server.connect();
@@ -601,14 +655,15 @@ impl WebServer {
         server
     }
 
-    fn sign_in(&self) {
+    fn hash(secret: &str) -> String {
         use sha2::Digest;
-        let hash = |secret: &str| -> String {
-            sha2::Sha256::digest(secret)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
+        sha2::Sha256::digest(secret)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn sign_in(&self) {
         let db = rusqlite::Connection::open(self.root.path.join("data/portal.db")).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
         db.execute(
@@ -620,7 +675,7 @@ impl WebServer {
             db.execute(
                 "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent)
                  VALUES (?1, ?2, 'owner-id', '', '', '2999-01-01T00:00:00Z', '')",
-                [hash(token), hash(key)],
+                [Self::hash(token), Self::hash(key)],
             )
             .unwrap();
         }

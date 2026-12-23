@@ -1,5 +1,6 @@
-import { createUniqueId, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createUniqueId, onCleanup, onMount, Show, useContext, type JSX } from "solid-js";
 import { Icon } from "./Icon";
+import { Resting } from "./resting";
 
 /**
  * The bare modal <dialog>. Focus trapping, Escape and the inert background come
@@ -12,10 +13,22 @@ export function Modal(props: { class: string; label?: string; labelledBy?: strin
   let gone = false;
   let field: Element | null;
   let caret: number | null = null;
+  let inside: HTMLElement | undefined;
+  const resting = useContext(Resting);
   onMount(() => {
     field = document.activeElement;
     if (field instanceof HTMLInputElement) caret = field.selectionStart;
-    dialog.showModal();
+  });
+  // Nothing can lie over an open dialog, so to rest it really closes, and at once instead of fading.
+  createEffect(() => {
+    dialog.style.transition = resting() ? "none" : "";
+    if (resting()) {
+      inside = document.activeElement as HTMLElement;
+      dialog.close();
+    } else {
+      dialog.showModal();
+      if (dialog.contains(inside!)) inside!.focus();
+    }
   });
   onCleanup(() => {
     gone = true;
@@ -27,7 +40,7 @@ export function Modal(props: { class: string; label?: string; labelledBy?: strin
   return (
     <dialog
       ref={dialog} class={props.class} role={props.alert ? "alertdialog" : undefined} aria-label={props.label} aria-labelledby={props.labelledBy} aria-describedby={props.describedBy} style={props.style}
-      onClose={() => { if (!gone) props.onClose(); }}
+      onClose={() => { if (!gone && !resting()) props.onClose(); }}
       onPointerDown={(event) => { pressedBackdrop = event.target === dialog; }}
       onClick={(event) => { if (pressedBackdrop && event.target === dialog) dialog.close(); }}
     >{props.children}</dialog>

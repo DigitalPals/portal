@@ -115,9 +115,16 @@ DELETE /api/sessions/{id}
 GET    /api/sessions/{id}/output
 GET    /api/sessions/terminal
 GET    /api/hosts/facts
+GET    /api/account
+POST   /api/account/passkeys/start
+POST   /api/account/passkeys/finish
+PATCH  /api/account/passkeys/{id}
+DELETE /api/account/passkeys/{id}
+DELETE /api/account/browsers/{id}
+PUT    /api/account/lock
 ```
 
-All of them except `/api/info` need a [sign-in](#sign-in).
+All of them except `/api/info` need a [sign-in](#sign-in), and answer `423` while the browser is [locked](#lock).
 
 ## Setup
 
@@ -161,7 +168,7 @@ revisions return HTTP `409 Conflict`.
 
 `GET /api/sync/v2/events` is an SSE stream. It emits `sync`
 events with the latest revisions, so a browser hears it when another one saved something. The stream ends when the login that opened
-it ends, as described for terminals below.
+it ends or locks, as described for terminals below.
 
 The same stream says when something else changed, without saying what: `sessions` for the list of sessions and what runs
 in them, and `facts` for [what the server knows about hosts](#host-facts). Browsers then ask for it.
@@ -179,8 +186,9 @@ of the owner; `sealed_secret` is `null` for one that cannot open the vault yet.
 12-byte IV and the ciphertext) and `secret_id`, a hash that only tells whether two
 passkeys hold the same unlock key. The first copy stays: the answer is `204`, or
 `409` when this passkey has its copy or `secret_id` differs from the one in use,
-and `404` for an unknown passkey. A second passkey gets its copy when it is used to
-sign in and the vault is then unlocked with the first. A passkey reset removes the copies.
+and `404` for an unknown passkey. A passkey that is added in the settings gets its copy right away. One from
+a setup link gets it there later, or when it is used to sign in and the vault is then unlocked with the first. A passkey
+reset removes the copies, and removing one passkey removes its copy.
 `DELETE /api/vault/passkeys` does so too, to start a new vault. It answers `409` while the vault holds any entry, because that
 could need the unlock key. The server never receives the PRF output or the unlock key.
 
@@ -242,7 +250,8 @@ pauses.
 
 When the login behind the socket ends, the server drops the connection without a WebSocket
 Close message; the session itself goes on. Connecting again then gives `401`. That is
-after signing out, when the sign-in expires and after a passkey reset.
+after signing out here or from another browser, when the sign-in expires, when the passkey that signed in is
+removed and after a passkey reset. The same happens when the login [locks](#lock), and connecting again then gives `423`.
 
 After `started`, `{"type":"ping"}` gets `{"type":"pong"}` back. Page scripts cannot send
 WebSocket pings, so this is how the web client notices a connection that died silently.
@@ -286,12 +295,15 @@ them, and saving them never conflicts with an edit.
 
 ```text
 POST   /api/web/session/start    {}  -> {"flow_id": "...", "public_key": {...}}
-POST   /api/web/session/finish   {"flow_id": "...", "credential": {...}}
-                                 -> {"id": "...", "username": "...", "key": "..."} and the cookie
-GET    /api/web/session          -> {"id": "...", "username": "..."}, or 401
+POST   /api/web/session/finish   {"flow_id": "...", "credential": {...}, "device": {"installed": false, "touch": false}}
+                                 -> {"id": "...", "username": "...", "key": "...", "lock_after_minutes": 60} and the cookie
+GET    /api/web/session          -> {"id": "...", "username": "...", "lock_after_minutes": 60, "locked": true}, or 401
 DELETE /api/web/session          -> 204, and the cookie is cleared
 DELETE /api/web/session?everywhere=true
-                                 -> 204, and every browser is signed out; or 401
+                                 -> 204, and every browser is signed out; or 401, or 423
+POST   /api/web/session/confirm/start    {}  -> like /start
+POST   /api/web/session/confirm/finish   like /finish  -> like GET /api/web/session
+POST   /api/web/session/active   {"installed": false, "touch": false}  -> 204
 ```
 
 - The cookie is `__Host-portal_web` (`portal_web` on a plain-HTTP `*.localhost`
@@ -302,13 +314,81 @@ DELETE /api/web/session?everywhere=true
   subprotocols `portal, <key>`, of which the server selects `portal`. A missing or wrong
   key gives the same `401` as an unknown cookie. The server stores only hashes of both.
 - A session ends after 30 days without use and at the latest 90 days after
-  sign-in. `GET /api/web/session` moves the 30 days on, at most once a day.
+  sign-in. `GET /api/web/session` and `active` move the 30 days on, at most once a day.
+- `device` says what a user agent does not: `installed` for a window of the installed app, and `touch` for a phone or
+  tablet. An iPad calls itself a Mac. It is for the name in the list of browsers and for how the lock starts.
 - Signing out ends the session only with a valid key; the cookie is cleared
   anyway. `everywhere=true` ends the sessions of all browsers.
 - Every request that uses the cookie must come from the server's own origin,
   including reads and the terminal WebSocket. `Origin` must equal the public URL
   and `Sec-Fetch-Site` must be `same-origin`. One of the two may be missing.
   Anything else gets `403`.
+
+### Confirming
+
+`confirm` is a passkey ceremony by a browser that is signed in. It proves that the owner is there now. It makes no new
+login: only the login that started it can finish it, and only that one is confirmed, for five minutes. What needs it answers
+`403` with `"code": "confirm"` without it: adding a passkey, removing one, and a later lock or none. Signing in
+does not count as confirming. A passkey that is not accepted gives `400`; `401` means that the login itself has ended.
+
+### Lock
+
+Each login can lock after a time without the owner. It then answers every request with `423` and `"code": "locked"`, except
+`GET /api/web/session` (with `"locked": true`), confirming and signing itself out. Its terminals and event streams
+disconnect: with the first request that finds it locked, or else within a minute. The sessions go on. Confirming opens it again.
+
+- The server decides. The client says with `active` that somebody touched, typed or clicked, at most once a minute. A page
+  that only stays open says nothing. `active` can't open a locked login.
+- A phone or tablet starts with an hour, a computer never locks unless the owner chooses it. `lock_after_minutes` is missing
+  when it never locks.
+- The server measures the time with its clock and with the time since its computer started, and the longer one counts. A
+  clock that is set back and a restart of the server open nothing. After a restart of the computer nobody can tell how long
+  it was, so a login that can lock is locked then.
+- Logins from version 0.7 have no last use either: on phones and tablets they ask for the passkey once.
+
+## Passkeys and browsers
+
+`GET /api/account` lists them for the settings:
+
+```json
+{
+  "passkeys": [
+    {
+      "id": "...", "name": "Google Password Manager", "created_at": "...", "last_used_at": "...",
+      "opens_vault": true, "credential_id": "...", "this": true
+    }
+  ],
+  "browsers": [
+    {"id": "...", "name": "Chrome on Android, installed app", "created_at": "...", "last_seen_at": "...", "locked": false, "this": true}
+  ],
+  "lock": {"after_minutes": 60}
+}
+```
+
+`this` is the passkey that signed in here, and this browser. `opens_vault` says that the passkey has its
+[copy](#vault) of the vault's unlock key. `last_seen_at` is when somebody last used that browser. The IDs are random. They
+are no part of a token, nor of a hash of one.
+
+```text
+POST   /api/account/passkeys/start    {}  -> {"flow_id": "...", "public_key": {...}}
+POST   /api/account/passkeys/finish   {"flow_id": "...", "credential": {...}, "name": "..."}  -> {"id": "...", "name": "..."}
+PATCH  /api/account/passkeys/{id}     {"name": "..."}  -> {"id": "...", "name": "..."}
+DELETE /api/account/passkeys/{id}     -> 204, 404 or 409
+DELETE /api/account/browsers/{id}     -> 204 or 404
+PUT    /api/account/lock              {"after_minutes": 60}  -> {"after_minutes": 60}
+```
+
+- Adding and removing need a [confirmation](#confirming), also at the last step. When it ran out in between, `finish` answers `403` and
+  keeps the ceremony, so the same passkey can be sent again.
+- Without a `name` the passkey is called after the password manager that made it, or else after the browser and the date.
+  Names have 60 characters at most.
+- `409` for the last passkey, and for the last one that opens a vault with anything in it.
+- Removing a passkey removes its copy of the vault's unlock key and ends the logins it made. Logins from version 0.7 that
+  do not say which passkey made them end too. In other logins its word no longer counts: what it confirmed is not confirmed
+  any more, and those that can lock are locked.
+- Signing a browser out ends its login at once, like signing out there.
+- `after_minutes` is 15, 60, 480, 1440 or `null` for never, for this browser only. Anything later than now needs a
+  confirmation.
 
 ## Web client files
 

@@ -13,7 +13,7 @@ Versions before 0.7.0 are of Portal Hub, as the server was called then.
 - A text box for longer texts, with suggestions, corrections and dictation. It goes to
   the terminal in one piece. On a computer: "Write a message" in the session menu.
 - Terminals beside each other, up to four. Drag a tab onto a terminal, press
-  Ctrl+Shift+\\, or use the button in the tab bar. Ctrl+Shift with an arrow goes from one
+  `Ctrl+Shift+\`, or use the button in the tab bar. Ctrl+Shift with an arrow goes from one
   to the other.
 - A host that crashed or left the network is noticed after about two minutes. Before,
   its terminal could look connected for two hours. A session that ended says why.
@@ -23,6 +23,12 @@ Versions before 0.7.0 are of Portal Hub, as the server was called then.
 - Light or dark can follow your device.
 - Shift+Enter starts a new line in Claude Code, Codex, fish and other programs that
   know it.
+- Settings shows your passkeys. Add a second one there: it opens your vault too, so losing
+  one loses nothing. Adding and removing ask for a passkey that works.
+- Settings shows every browser that is signed in, and signs out a lost phone on its own.
+- Portal locks when you have been away: after an hour on phones and tablets, on a computer
+  when you choose it. Your passkey opens it where you left off, and your sessions keep
+  running. Phones and tablets ask for the passkey once after this update.
 - The server never offers its SSH agent to a host any more.
 
 ## 0.7.0 - 2026-12-22

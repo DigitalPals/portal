@@ -13,7 +13,7 @@ export function memoryStorage(): Storage {
   };
 }
 
-export const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+export const page = Object.assign(new EventTarget(), { visibilityState: "visible", querySelectorAll: () => [] as { hidePopover(): void }[] });
 export const windowEvents = new EventTarget();
 
 export function installBrowser(): void {
@@ -22,7 +22,9 @@ export function installBrowser(): void {
   vi.stubGlobal("document", page);
   vi.stubGlobal("location", new URL("http://portal.test/"));
   vi.stubGlobal("history", { replaceState() {}, pushState() {} });
-  vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), { media: query, matches: query.includes("min-width") }));
+  // A wide tab on a computer.
+  const matches = (query: string) => query.includes("min-width") || query.includes("display-mode: browser");
+  vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), { media: query, matches: matches(query) }));
   vi.stubGlobal("addEventListener", windowEvents.addEventListener.bind(windowEvents));
   vi.stubGlobal("removeEventListener", windowEvents.removeEventListener.bind(windowEvents));
 }

@@ -557,6 +557,146 @@ fn a_session_cookie_opens_the_api_and_terminal_only_from_the_servers_own_origin(
     fixture.stop_web();
 }
 
+/// How the server writes down when a login was used, `minutes` ago.
+fn used(minutes: i64) -> String {
+    let mut count = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut count) },
+        0
+    );
+    let time = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    // A computer that has just started counts from its start; the clock says the rest.
+    let count = (count.tv_sec - minutes * 60).max(0);
+    format!("{} {count} {}", time.to_rfc3339(), boot.trim())
+}
+
+#[test]
+fn a_locked_browser_gets_nothing_from_any_route_also_after_a_restart() {
+    let mut fixture = Fixture::new();
+    fixture.seed_owner();
+    let expires = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let mut port = fixture.start_web();
+    // One was used an hour ago, one a moment ago. Both lock after 15 minutes.
+    for (token, minutes) in [("away", 60), ("here", 1)] {
+        fixture
+            .db()
+            .execute(
+                "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent,
+                   id, passkey_id, lock_after_minutes, active_at)
+                 VALUES (?1, ?2, 'owner-id', '', '', ?3, '', ?1, 'passkey-id', 15, ?4)",
+                [token_hash(token), token_hash("page"), expires.clone(), used(minutes)],
+            )
+            .unwrap();
+    }
+    let session = "/api/sessions/00000000-0000-0000-0000-000000000001";
+    let output = format!("{session}/output");
+    let credential = r#"{"id":"AA","rawId":"AA","type":"public-key","response":{"attestationObject":"AA","clientDataJSON":"AA"}}"#;
+    let made = format!(r#"{{"flow_id":"a","credential":{credential}}}"#);
+    // Every route that shows or changes anything belongs in this list.
+    let routes = [
+        ("GET", "/api/me", ""),
+        ("GET", "/api/sessions", ""),
+        ("GET", &output, ""),
+        ("PATCH", session, r#"{"display_name":"a"}"#),
+        ("DELETE", session, ""),
+        ("GET", "/api/hosts/facts", ""),
+        ("GET", "/api/sync/v2", ""),
+        ("PUT", "/api/sync/v2", r#"{"services":{}}"#),
+        ("GET", "/api/sync/v2/events", ""),
+        ("GET", "/api/vault/passkeys", ""),
+        (
+            "PUT",
+            "/api/vault/passkeys/AA",
+            r#"{"sealed_secret":"AA","secret_id":"AA"}"#,
+        ),
+        ("DELETE", "/api/vault/passkeys", ""),
+        ("GET", "/api/account", ""),
+        ("POST", "/api/account/passkeys/start", "{}"),
+        ("POST", "/api/account/passkeys/finish", &made),
+        (
+            "PATCH",
+            "/api/account/passkeys/passkey-id",
+            r#"{"name":"a"}"#,
+        ),
+        ("DELETE", "/api/account/passkeys/passkey-id", ""),
+        ("DELETE", "/api/account/browsers/a", ""),
+        ("PUT", "/api/account/lock", r#"{"after_minutes":15}"#),
+        ("POST", "/api/web/session/active", "{}"),
+        ("DELETE", "/api/web/session?everywhere=true", ""),
+    ];
+    let headers = |port: u16, token: &str| {
+        format!(
+            "Cookie: portal_web={token}\r\nX-Portal-Key: page\r\nOrigin: http://portal.localhost:{port}\r\n"
+        )
+    };
+    let upgrade = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let assert_locked = |port: u16| {
+        let away = headers(port, "away");
+        for (method, path, body) in routes {
+            let reply = http(port, method, path, &away, body);
+            assert!(
+                reply.starts_with("HTTP/1.1 423"),
+                "{method} {path}: {reply}"
+            );
+            assert!(
+                reply.contains(r#""code":"locked""#),
+                "{method} {path}: {reply}"
+            );
+            assert_eq!(header(&reply, "set-cookie"), "", "{method} {path}");
+        }
+        let reply = websocket_handshake(port, &(away.clone() + upgrade));
+        assert!(reply.starts_with("HTTP/1.1 423"), "{reply}");
+        let reply = http(port, "GET", "/api/web/session", &away, "");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains(r#""locked":true"#), "{reply}");
+    };
+    let is_open = |port: u16| {
+        let reply = http(port, "GET", "/api/me", &headers(port, "here"), "");
+        reply.starts_with("HTTP/1.1 200")
+    };
+    // The one that is used can do all of it, so the list proves something.
+    assert!(is_open(port));
+    let here = headers(port, "here");
+    let reply = http(port, "POST", "/api/account/passkeys/start", &here, "{}");
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(reply.contains(r#""code":"confirm""#), "{reply}");
+    assert_locked(port);
+
+    fixture.stop_web();
+    port = fixture.start_web();
+    assert_locked(port);
+    assert!(is_open(port), "a restart locks nobody who is there");
+
+    // Set back by hand, a clock does not help. The time of the last use is gone.
+    let kept: Option<String> = fixture
+        .db()
+        .query_row(
+            "SELECT active_at FROM web_sessions WHERE token_hash = ?1",
+            [token_hash("away")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, None);
+
+    // It can still sign out, and only that.
+    let reply = http(
+        port,
+        "DELETE",
+        "/api/web/session",
+        &headers(port, "away"),
+        "",
+    );
+    assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    let reply = http(port, "GET", "/api/web/session", &headers(port, "away"), "");
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    assert!(is_open(port));
+    fixture.stop_web();
+}
+
 /// The reply's head: an accepted socket stays open.
 fn websocket_handshake(port: u16, headers: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

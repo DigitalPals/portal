@@ -5,6 +5,7 @@
 //   MOCK=many        long lists and long names; MOCK_HOSTS=500 for even more
 //   MOCK=signed-out  starts at the sign-in screen. Any passkey for localhost will do, for example
 //                    one of a virtual authenticator (DevTools, More tools, WebAuthn)
+//   MOCK=locked      starts behind the lock. Also at any time: curl -X POST http://127.0.0.1:8787/mock/lock
 // Vault: the first sign-in with a passkey opens it. The keys in it are locked, as after a passkey reset;
 // vault-key.json in server/contracts/ belongs to "john@laptop". Change the vault with
 //   curl -X POST "http://127.0.0.1:8787/mock/vault?keys=0"
@@ -96,6 +97,24 @@ if (mode === "many") {
 const demoKeys = [...services.vault.payload.keys];
 
 let signedIn = mode !== "signed-out";
+let isLocked = mode === "locked";
+/** When a passkey was shown last, for what needs that. */
+let confirmedAt = 0;
+let lockAfter = 60;
+const chosen = (item, own) => ({ last_used_at: ago(60 * 24 * 2), opens_vault: true, credential_id: `demo-${item.id}`, this: false, ...item, ...own });
+const keyring = [
+  chosen({ id: uuid(501), name: "Google Password Manager", created_at: ago(60 * 24 * 90) }, { last_used_at: ago(130), this: true }),
+  ...(mode === "many" ? [
+    chosen({ id: uuid(502), name: "YubiKey on the desk in the office, the one with the red sticker on it", created_at: ago(60 * 24 * 30) }, { opens_vault: false, last_used_at: null }),
+    chosen({ id: uuid(503), name: "1Password", created_at: ago(60 * 24 * 12) }, { last_used_at: ago(60 * 24) }),
+  ] : []),
+];
+const browsers = [
+  { id: uuid(601), name: "Chrome on Linux", created_at: ago(60 * 24 * 12), last_seen_at: ago(0), locked: false, this: true },
+  { id: uuid(602), name: "Chrome on Android, installed app", created_at: ago(60 * 24 * 40), last_seen_at: ago(125), locked: true, this: false },
+  { id: uuid(603), name: "Safari on iPad", created_at: ago(60 * 24 * 3), last_seen_at: ago(14), locked: false, this: false },
+];
+const whose = () => ({ id: uuid(1), username: "john", ...(isLocked && { locked: true }), ...(lockAfter && { lock_after_minutes: lockAfter }) });
 /** Nobody signed in to the open demo, so it asks for a key only after a real sign-in. */
 let sessionKey;
 const allowed = (given) => signedIn && (!sessionKey || given === sessionKey);
@@ -131,9 +150,16 @@ createServer(async (req, res) => {
   if (route === "POST /api/web/session/start") return send(200, { flow_id: randomUUID(), public_key: { publicKey: { challenge: randomBytes(32).toString("base64url"), timeout: 60000, allowCredentials: [], userVerification: "required" } } });
   if (route === "POST /api/web/session/finish") {
     signedIn = true;
+    isLocked = false;
     if (!passkeys.has(body.credential.id)) passkeys.set(body.credential.id, undefined);
     sessionKey = randomBytes(32).toString("base64url");
-    return send(200, { id: uuid(1), username: "john", key: sessionKey });
+    return send(200, { ...whose(), key: sessionKey });
+  }
+  if (route === "POST /mock/lock") {
+    isLocked = true;
+    for (const stream of streams) stream.end();
+    for (const socket of sockets.clients) socket.terminate();
+    return send(200, whose());
   }
   if (route === "POST /mock/vault") {
     let { keys } = services.vault.payload;
@@ -145,10 +171,45 @@ createServer(async (req, res) => {
     return send(200, { keys: keys.length });
   }
   if (!allowed(req.headers["x-portal-key"])) return send(401, { error: "sign in first" });
-  if (route === "GET /api/web/session") return send(200, { id: uuid(1), username: "john" });
+  if (route === "GET /api/web/session") return send(200, whose());
   if (route === "DELETE /api/web/session") {
-    signedIn = false;
+    signedIn = isLocked = false;
     for (const stream of streams) stream.end();
+    return send(204);
+  }
+  if (route === "POST /api/web/session/confirm/start") return send(200, { flow_id: randomUUID(), public_key: { publicKey: { challenge: randomBytes(32).toString("base64url"), timeout: 60000, allowCredentials: [], userVerification: "required" } } });
+  if (route === "POST /api/web/session/confirm/finish") {
+    isLocked = false;
+    confirmedAt = Date.now();
+    if (!passkeys.has(body.credential.id)) passkeys.set(body.credential.id, undefined);
+    return send(200, whose());
+  }
+  if (isLocked) return send(423, { error: "Portal is locked. Reload the page to open it with your passkey.", code: "locked" });
+  if (route === "POST /api/web/session/active") return send(204);
+  if (route === "GET /api/account") return send(200, { passkeys: keyring.map((item) => ({ ...item, opens_vault: item.opens_vault || Boolean(passkeys.get(item.credential_id)) })), browsers, lock: { after_minutes: lockAfter } });
+  if (url.pathname.startsWith("/api/account/")) {
+    const item = url.pathname.split("/").at(-1);
+    const unconfirmed = () => Date.now() - confirmedAt > 5 * 60_000 && (send(403, { error: "Confirm this with your passkey first.", code: "confirm" }), true);
+    if (route === "PUT /api/account/lock") {
+      if ((body.after_minutes ?? Infinity) > (lockAfter ?? Infinity) && unconfirmed()) return;
+      return send(200, { after_minutes: lockAfter = body.after_minutes });
+    }
+    if (route === "POST /api/account/passkeys/start") return unconfirmed() || send(200, { flow_id: randomUUID(), public_key: { publicKey: { rp: { name: "Portal" }, user: { id: "AAAA", name: "john", displayName: "john" }, challenge: randomBytes(32).toString("base64url"), pubKeyCredParams: [{ type: "public-key", alg: -7 }], timeout: 60000, attestation: "none", authenticatorSelection: { residentKey: "preferred", userVerification: "required" } } } });
+    if (route === "POST /api/account/passkeys/finish") {
+      if (unconfirmed()) return;
+      passkeys.set(body.credential.id, undefined);
+      const made = chosen({ id: randomUUID(), name: body.name || "Security key, 22 Dec 2026", created_at: ago(0), credential_id: body.credential.id }, { opens_vault: false, last_used_at: null });
+      keyring.push(made);
+      return send(200, { id: made.id, name: made.name });
+    }
+    if (route.startsWith("DELETE /api/account/browsers/")) { browsers.splice(browsers.findIndex((browser) => browser.id === item), 1); return send(204); }
+    const at = keyring.findIndex((passkey) => passkey.id === item);
+    if (at < 0) return send(404, { error: "This passkey is not there any more." });
+    if (req.method === "PATCH") { keyring[at].name = body.name; return send(200, { id: item, name: body.name }); }
+    if (unconfirmed()) return;
+    if (keyring.length < 2) return send(409, { error: "This is your only passkey. Add another one first." });
+    if (keyring.filter((passkey) => passkey.opens_vault).length < 2 && keyring[at].opens_vault) return send(409, { error: "Only this passkey opens your vault. Let another one open it first." });
+    keyring.splice(at, 1);
     return send(204);
   }
   if (route === "GET /api/sync/v2") return send(200, { api_version: 2, services });
@@ -189,7 +250,7 @@ createServer(async (req, res) => {
   send(404, { error: "not found" });
 }).on("upgrade", (req, socket, head) => {
   const [, key] = (req.headers["sec-websocket-protocol"] ?? "").split(/, */);
-  if (new URL(req.url, "http://mock").pathname !== "/api/sessions/terminal" || !allowed(key)) return socket.destroy();
+  if (new URL(req.url, "http://mock").pathname !== "/api/sessions/terminal" || !allowed(key) || isLocked) return socket.destroy();
   sockets.handleUpgrade(req, socket, head, (ws) => fakeShell(ws));
 }).listen(PORT, "127.0.0.1", () => console.log(`Mock server on http://127.0.0.1:${PORT}`));
 

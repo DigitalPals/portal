@@ -53,10 +53,13 @@ to, `shownTabs()` are all on screen. Below 900 px there is only room for the one
 - **Secrets stay in memory.** No private key, vault secret or terminal text in storage, URLs, logs or errors. Two things
   are stored until the sign-in ends, and neither opens anything alone. The session key in `localStorage` is half of the sign-in;
   scripts cannot read the other half, a cookie. The key made from the passkey is in IndexedDB, where scripts can use it
-  but not read it, and it needs what the server only gives to who is signed in.
+  but not read it, and it needs what the server only gives to who is signed in. Signing out and locking wipe the second one.
 - **Every request goes through `src/api`.** Browsers send the server's cookie to all ports of its host, so the server also asks
   for the session key: a header on requests, `readEvents()` for event streams (`EventSource` cannot send headers) and
   `socketProtocols()` for WebSockets.
+- **A lock stops the app.** The server answers `423`, and `src/api/http.ts` lets that request wait until a passkey has opened
+  Portal. The page takes everything out of sight and out of memory, like after signing out. Only the synced lists and an open
+  dialog stay, because of what is typed in it (`src/ui/resting.ts`), but not a form that can hold a private key.
 - **Edits outlive the sign-in.** What is not saved when the sign-in ends waits in memory for the same user. Signing out
   by choice asks first.
 - **The passkey opens the vault, nothing else does.** Its PRF answer becomes a key, that key opens the vault secret that

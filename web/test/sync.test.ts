@@ -2,7 +2,7 @@ import { unwrap } from "solid-js/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page, windowEvents } from "./browser";
 import { FakeServer, FakeStream, host, json } from "./fake-server";
-import { onUnauthorized, setSessionKey } from "../src/api/http";
+import { onLocked, onUnauthorized, setSessionKey } from "../src/api/http";
 import { dropUnsaved, edit, online, preload, refresh, startSync, sync, unsaved } from "../src/data/sync";
 
 const hosts = () => sync.services.hosts.payload.hosts;
@@ -13,7 +13,7 @@ const outcome = (promise: Promise<unknown>) => {
   promise.then(() => { result.value = "saved"; }, (error: Error) => { result.value = error.message; });
   return result;
 };
-let stop: (() => void) | undefined;
+let stop: ReturnType<typeof startSync> | undefined;
 let server: FakeServer;
 const start = async (with_: FakeServer) => {
   server = with_;
@@ -394,6 +394,33 @@ describe("signing out", () => {
     expect(server.services.hosts.payload.hosts[0].name).toBe("web");
     expect(unsaved()).toBe(0);
     expect(leaving()).toBe(false);
+  });
+
+  it("keeps the lists behind a lock for a dialog that waits, is silent, and saves once it is open", async () => {
+    for (const changedElsewhere of [false, true]) {
+      await start(new FakeServer([host(1), host(2)]));
+      let open = () => {};
+      onLocked(() => { stop!(true); return new Promise((resolve) => { open = resolve; }); });
+      server.before = (method) => (method === "PUT" ? json({ error: "locked", code: "locked" }, 423) : undefined);
+      const saved = outcome(rename(1, "web"));
+      await settle(300_000);
+      expect(hosts().map((item) => item.name)).toEqual(["web", "host-2"]);
+      expect([sync.ready, unsaved(), saved.value]).toEqual([true, 1, undefined]);
+      expect(server.requests).toHaveLength(1);
+      expect(FakeStream.open()).toHaveLength(0);
+      server.before = () => undefined;
+      if (changedElsewhere) server.change("hosts", (draft) => { draft.hosts[1].name = "db"; });
+      // The save that met the lock goes out again, next to the one of the new start.
+      stop = startSync();
+      open();
+      await settle(2000);
+      expect(saved.value).toBe("saved");
+      expect(unsaved()).toBe(0);
+      const names = ["web", changedElsewhere ? "db" : "host-2"];
+      expect(server.services.hosts.payload.hosts.map((item: { name: string }) => item.name)).toEqual(names);
+      expect(hosts().map((item) => item.name)).toEqual(names);
+      stop();
+    }
   });
 
   it("does not save them for someone else", async () => {

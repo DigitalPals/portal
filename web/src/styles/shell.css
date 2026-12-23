@@ -120,5 +120,6 @@
 .gate h1 { font-size: 22px; }
 .gate p { max-width: 340px; color: var(--text-2); }
 .gate .btn { height: 42px; min-width: 240px; margin-top: 14px; font-size: 14px; border-radius: 10px; }
+.gate .btn + .btn { margin-top: -4px; }
 .gate .gate-error { color: var(--danger); min-height: 1.45em; }
 .gate small { position: absolute; inset: auto 24px max(28px, env(safe-area-inset-bottom)); color: var(--text-3); font-size: 12.5px; text-wrap: balance; }

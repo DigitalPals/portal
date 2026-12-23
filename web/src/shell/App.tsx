@@ -1,58 +1,71 @@
 import { createEffect, createMemo, createSignal, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js";
+import { Dynamic } from "solid-js/web";
 import { checkSession, guardSignOut, session, type SessionState } from "../api/session";
 import "../data/prefs";
 import "../lib/install";
 import { startFacts } from "../data/hosts";
 import { startSessions } from "../data/sessions";
 import { dropUnsaved, online, preload, startSync, unsaved } from "../data/sync";
-import { plural } from "../lib/text";
 import { Button } from "../ui/controls";
-import { Dialog } from "../ui/Dialog";
+import { didNotOpen, whenIdle } from "../ui/late";
+import { Resting } from "../ui/resting";
 import { Toasts } from "../ui/toast";
 import { clearKeys } from "../vault/store";
 import { startVault } from "../vault/vault";
 import { Login } from "./Login";
+import { Overlays } from "./Overlays";
+import { createParts } from "./parts";
 import { Shell } from "./Shell";
 
 const check = (): Promise<void> => { preload(); return checkSession(); };
+const isLocked = () => session().state === "locked";
+const late = createParts({ leaving: () => import("./Leaving").then((file) => file.Leaving) });
 
 export function App(): JSX.Element {
-  const user = createMemo(() => { const now = session(); return now.state === "signed-in" ? now.user.id : undefined; });
+  const user = createMemo(() => { const now = session(); return "user" in now ? now.user.id : undefined; });
   const [leaving, setLeaving] = createSignal<(leave: boolean) => void>();
   const answer = (leave: boolean) => { leaving()?.(leave); setLeaving(undefined); };
   guardSignOut(async () => {
-    // A save under way gets a moment to finish.
-    for (let wait = 0; wait < 15 && unsaved() && online(); wait++) await new Promise((resolve) => setTimeout(resolve, 100));
-    return !unsaved() || new Promise((resolve) => { setLeaving(() => resolve); });
+    // A save under way gets a moment to finish. Behind the lock nothing is under way.
+    for (let wait = 0; wait < 15 && unsaved() && online() && !isLocked(); wait++) await new Promise((resolve) => setTimeout(resolve, 100));
+    if (!unsaved()) return true;
+    return late.load("leaving").then(() => new Promise<boolean>((resolve) => { setLeaving(() => resolve); }), (error) => { didNotOpen(error); return false; });
   });
   createEffect(() => { const now = session(); if (now.state === "signed-out" && now.chosen) dropUnsaved(); });
-  // Also when the sign-in ended while this page was closed.
-  createEffect(() => { if (session().state === "signed-out") clearKeys().catch(() => {}); });
-  // The changes made it to the server while the question was open.
-  createEffect(() => { if (leaving() && !unsaved()) answer(true); });
-  onMount(check);
+  // Also when the sign-in ended or locked while this page was closed.
+  createEffect(() => { if (/out|lock/.test(session().state)) clearKeys().catch(() => {}); });
+  onMount(() => {
+    void check();
+    whenIdle(() => {
+      late.prefetch();
+      import("../data/away").then((file) => file.watchUse()).catch(() => {});
+    });
+  });
   return (
     <>
       <Show when={user()} keyed fallback={<Gate />}>{(id) => <SignedIn user={id} />}</Show>
-      <Show when={leaving()}>
-        <Dialog title="Sign out without saving?" onClose={() => answer(false)}
-          description={`${plural(unsaved(), "change is", "changes are")} not saved yet. Signing out now loses ${unsaved() === 1 ? "it" : "them"}.`}
-          footer={<>
-            <Button autofocus onClick={() => answer(false)}>Stay signed in</Button>
-            <Button variant="danger" onClick={() => answer(true)}>Sign out</Button>
-          </>} />
-      </Show>
+      <Show when={leaving()}><Dynamic component={late.get("leaving")} answer={answer} /></Show>
     </>
   );
 }
 
+/** A lock stops the app and takes it out of the page. Only an open dialog waits, because of what is typed in it. */
 function SignedIn(props: { user: string }): JSX.Element {
+  return (
+    <>
+      <Show when={!isLocked()} fallback={<Gate />}><Running user={props.user} /></Show>
+      <Resting.Provider value={isLocked}><Overlays /></Resting.Provider>
+    </>
+  );
+}
+
+function Running(props: { user: string }): JSX.Element {
   const stops = [startSync(props.user), startVault(), startSessions(), startFacts()];
-  onCleanup(() => stops.forEach((stop) => stop()));
+  onCleanup(() => stops.forEach((stop) => stop(isLocked())));
   return <Shell />;
 }
 
-/** Everything before the app itself. */
+/** Everything before the app itself, and the lock. */
 function Gate(): JSX.Element {
   // Messages from the app outlive it: an edit can fail while the sign-in page opens.
   onMount(() => document.querySelector<HTMLElement>(".toasts:has(.toast):not(:popover-open)")?.showPopover());
@@ -60,10 +73,11 @@ function Gate(): JSX.Element {
     <>
       <Switch>
         <Match when={session().state === "checking"}><Connecting /></Match>
-        <Match when={session().state === "signed-out"}><Login /></Match>
         <Match when={session().state === "unreachable"}><Unreachable /></Match>
+        <Match when={true}><Login locked={isLocked()} /></Match>
       </Switch>
-      <Toasts />
+      {/* A message can name what is behind the lock. */}
+      <div hidden={isLocked()}><Toasts /></div>
     </>
   );
 }

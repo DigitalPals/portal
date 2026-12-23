@@ -21,7 +21,10 @@ phone: the shells keep running on the server.
 ## What it does
 
 - **Terminals that stay.** Sessions run on the server. Closing a tab, losing Wi-Fi or changing device only detaches.
-- **One passkey.** No passwords and nothing to install. The same passkey opens your key vault.
+- **Passkeys only.** No passwords and nothing to install. Your passkey opens your key vault too, and a second one in
+  Settings is your spare.
+- **Locks when you are away.** A phone asks for your passkey again after an hour. Settings lists every signed-in browser
+  and signs out a lost one.
 - **Hosts, groups, tags and snippets**, the same in every browser.
 - **An encrypted key vault.** Keys are encrypted in your browser. The server only stores them, and can't read them.
 - **An app when you want one.** Install it from the browser menu for a window or an icon of its own.
@@ -64,7 +67,8 @@ Rather no Docker? See [installing by hand](docs/manual-install.md).
 
 Updates and backups stop Portal for a moment and so close the terminals that are open. The installer asks first.
 
-**Keep your key files.** Your passkey opens the vault, and nobody can recover the keys without it.
+**Keep your key files, and add a second passkey in Settings.** Only your passkeys open the vault, and nobody can recover
+the keys without them.
 
 ## Coming from Portal Hub or the apps
 

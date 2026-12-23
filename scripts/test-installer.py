@@ -61,7 +61,7 @@ def terminal(database, target):
     digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
     with sqlite3.connect(database, timeout=5) as db:
         db.execute("INSERT INTO users (id, username, created_at) VALUES ('test', 'test', '')")
-        db.execute("INSERT INTO web_sessions VALUES (?, ?, 'test', '', '', '2999-01-01T00:00:00Z', '')", (digest("cookie"), digest("key")))
+        db.execute("INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent) VALUES (?, ?, 'test', '', '', '2999-01-01T00:00:00Z', '')", (digest("cookie"), digest("key")))
     connection = socket.create_connection(("127.0.0.1", 8080))
     connection.settimeout(20)
     connection.sendall("\r\n".join([

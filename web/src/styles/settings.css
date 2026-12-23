@@ -49,3 +49,38 @@ a.btn { color: inherit; text-decoration: none; }
   .setting:has(.slider) { flex-direction: column; align-items: stretch; gap: 10px; }
   .slider input { flex: 1; width: auto; height: 32px; }
 }
+
+/* Passkeys, browsers and the lock */
+.account-row { min-width: 0; }
+.account-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; color: var(--text-2); background: color-mix(in srgb, var(--text-3) 13%, transparent); }
+.account-name { display: flex; align-items: center; gap: 8px; color: var(--text) !important; font-size: inherit !important; }
+.account-name strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.account-name .badge { flex: none; }
+.account-weak { color: color-mix(in srgb, var(--warn) 70%, var(--text)); }
+.account-row > .btn { flex: none; }
+.account-add { justify-content: space-between; padding-left: 16px !important; }
+.account-add .setting-text { font-size: 12.5px; color: var(--text-2); }
+.account-add .btn { flex: none; }
+.account-warning { margin-top: 14px; }
+.account-lock { flex: none; width: auto; min-width: 206px; }
+.section-title:focus { outline: 0; }
+
+.steps { display: grid; gap: 16px; padding: 4px 0 0; list-style: none; }
+.steps li { display: flex; gap: 12px; color: var(--text-2); }
+.steps strong { font-weight: 550; }
+.steps p { margin-top: 1px; font-size: 12.5px; color: var(--text-2); }
+.steps li[data-state] strong { color: var(--text); }
+.step-mark { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--text-3) 16%, transparent); }
+.steps li[data-state="now"] .step-mark { color: var(--on-accent); background: var(--accent); }
+.steps li[data-state="done"] .step-mark { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+.step-error:not(:empty) { margin-top: 14px; }
+.passkey-name { margin-top: 16px; }
+@media (max-width: 720px) {
+  .account-row:has(.account-share) { flex-wrap: wrap; }
+  .account-row:has(.account-share) .lines { flex-basis: 160px; }
+  .account-share { order: 1; margin-left: 46px; }
+  .account-add { flex-wrap: wrap; }
+  .account-add .setting-text { flex: 1 1 200px; }
+  .setting:has(.account-lock) { flex-direction: column; align-items: stretch; gap: 10px; }
+  .account-lock { width: 100%; }
+}

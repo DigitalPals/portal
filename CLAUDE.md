@@ -53,8 +53,10 @@ server/
 │   ├── web.rs           # Routes, database, sync, terminal WebSocket, host keys, uploads, the server's own pages
 │   └── web/
 │       ├── browser.rs   # The browser's sign-in: cookie and key, same-origin checks, expiry
-│       ├── login.rs     # Who sent a request, and when a terminal or event stream must stop
+│       ├── login.rs     # Who sent a request, what it may do, and when a terminal or event stream must stop
+│       ├── lock.rs, clock.rs  # The lock of a browser, confirming with a passkey, time that nobody can set back
 │       ├── owner.rs     # Passkeys: setup links, sign-in ceremonies, reset
+│       ├── account.rs, names.rs  # Passkeys and browsers in the settings
 │       ├── cut_over.rs  # Cleans the data of Portal Hub, once
 │       ├── vault_passkeys.rs  # The vault secret as each passkey sealed it
 │       ├── known_hosts.rs, output.rs, pacing.rs  # Host keys, recorded output, flow control
@@ -75,7 +77,10 @@ docs/                    # server.md, api.md, manual-install.md
 
 ### Sign-in and vault
 
-- One owner, passkeys only. New passkeys start from a one-time link that only the server's administrator can make.
+- One owner, passkeys only. The first one, and the way back in, start from a one-time link that only the server's
+  administrator can make. More of them come from the settings, after a passkey that works has confirmed it.
+- A browser locks when nobody has used it for a while. `authenticated_login` refuses a locked one, so every endpoint
+  has to start with it. What changes the account runs in `login::change`, which looks again inside the transaction.
 - A sign-in is a cookie that scripts cannot read plus a key that the page keeps. Neither works alone, and requests must
   come from the server's own origin.
 - The passkey's PRF answer opens the vault secret, which opens the entries. All of that happens in the browser. The server

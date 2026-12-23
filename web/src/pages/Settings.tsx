@@ -1,12 +1,11 @@
 import { createResource, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { api } from "../api/http";
-import { session, signOut, signOutEverywhere } from "../api/session";
+import { session, signOut } from "../api/session";
 import type { ServerInfo } from "../api/types";
 import { FONT_SIZE, fontSize, prefs, scrollSpeed, setPref, theme, type Prefs } from "../data/prefs";
 import { canInstall, install, isInstalled } from "../lib/install";
 import { THEMES, themeFor, type PortalTheme } from "../lib/themes";
 import { report } from "../shell/actions";
-import { openOverlay } from "../shell/overlays";
 import { ShortcutList } from "../shell/Shortcuts";
 import { Button, Icon, PageHeader, Switch } from "../ui";
 import { Account } from "./settings/Account";
@@ -29,7 +28,6 @@ export default function Settings(): JSX.Element {
 
         <Group title="This browser">
           <Row label="Signed in" note={`As ${user()}, with a passkey.`}><Button icon="log-out" onClick={() => report(signOut())}>Sign out</Button></Row>
-          <Row label="All browsers" note="For a lost laptop or a shared computer. This browser signs out too."><Button onClick={askSignOut}>Sign out all browsers</Button></Row>
           <Row label="App window" note={isInstalled() ? "Portal is installed. This window belongs to it."
             : canInstall() ? "Install Portal to give it a window of its own, without browser bars."
             : "To install Portal, use your browser's menu: Install, or Add to Home Screen."}>
@@ -55,11 +53,6 @@ export default function Settings(): JSX.Element {
     </div>
   );
 }
-
-const askSignOut = () => openOverlay({
-  kind: "ask", title: "Sign out all browsers?", text: "Every browser, this one too, then needs your passkey again. Your sessions keep running.",
-  no: "Stay signed in", yes: "Sign out all browsers", icon: "log-out", run: signOutEverywhere,
-});
 
 /** Says where a value comes from, and lets go of the one set here. */
 function Source(props: { of: "theme" | "fontSize" | "scrollSpeed" }): JSX.Element {

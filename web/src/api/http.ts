@@ -1,5 +1,6 @@
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  /** `code` is there when the client can do something about it: "confirm" asks for the passkey. */
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "ApiError";
   }
@@ -30,6 +31,9 @@ export const socketProtocols = (): string[] => ["portal", sessionKey()].filter(B
 let unauthorized: () => void = () => {};
 /** Called once a request finds the browser signed out. */
 export const onUnauthorized = (handler: () => void) => { unauthorized = handler; };
+let locked = async (): Promise<void> => {};
+/** Called when a request finds Portal locked. What it returns settles when Portal is open again, or fails when that will not happen. */
+export const onLocked = (handler: () => Promise<void>) => { locked = handler; };
 
 const UNREACHABLE = "Can't reach Portal. Check that this device is connected to Tailscale.";
 const stopped = (signal?: AbortSignal): boolean => Boolean(signal?.aborted) && (signal!.reason as Error)?.name !== "TimeoutError";
@@ -50,8 +54,11 @@ export async function request(method: string, path: string, body?: unknown, sign
     throw new ApiError(UNREACHABLE, 0);
   }
   if (response.ok) return response;
-  const message = await response.json().then((json: { error?: string }) => json.error, () => undefined);
-  if (response.status === 401 && !path.startsWith("/api/web/session/")) {
+  const { error, code } = await response.json().catch(() => ({})) as { error?: string; code?: string };
+  // The server did nothing yet, so this waits for the owner like everything else.
+  if (response.status === 423) return locked().then(() => request(method, path, body, signal));
+  // At the sign-in itself it says that the passkey was not accepted.
+  if (response.status === 401 && !/session\/(start|finish)$/.test(path)) {
     // Another tab signed in again after this request left.
     if (sessionKey() && sessionKey() !== key) return request(method, path, body, signal);
     setSessionKey("");
@@ -59,7 +66,7 @@ export async function request(method: string, path: string, body?: unknown, sign
   }
   // 502 to 504 come from a proxy in front of the server, such as Tailscale's.
   const other = [502, 503, 504].includes(response.status) ? "Portal does not answer. It may be restarting." : `Portal answered with an error (${response.status}).`;
-  throw new ApiError(message ?? other, response.status);
+  throw new ApiError(error ?? other, response.status, code);
 }
 
 export async function api<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {

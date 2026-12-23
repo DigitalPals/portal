@@ -46,13 +46,16 @@ mod activity;
 mod alerts;
 mod browser;
 mod client;
+mod clock;
 mod connection;
 mod cut_over;
 mod facts;
 mod files;
 mod install_key;
 mod known_hosts;
+mod lock;
 mod login;
+mod names;
 mod output;
 mod owner;
 mod pacing;
@@ -121,7 +124,7 @@ struct AppState {
     activity: Arc<activity::Board>,
     /// Downloads that were asked for and not fetched yet.
     downloads: Arc<files::Tickets>,
-    /// Signalled after a sign-out or a passkey reset, see [`login`].
+    /// Signalled when a login has ended or locked, see [`login`].
     logins_ended: watch::Sender<()>,
     stopping: Arc<AtomicBool>,
 }
@@ -543,6 +546,7 @@ fn init_db(db: &Connection) -> Result<()> {
     )?;
     tx.execute_batch(facts::TABLE)?;
     ensure_password_hash_column(&tx)?;
+    account::upgrade(&tx)?;
     cut_over::from_portal_hub(&tx)?;
     tx.commit()?;
     Ok(())

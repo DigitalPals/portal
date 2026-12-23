@@ -138,7 +138,7 @@ fn forget_when_empty(state: &AppState, user_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn holds_entries(vault: &Value) -> bool {
+pub(super) fn holds_entries(vault: &Value) -> bool {
     vault
         .get("keys")
         .is_some_and(|keys| keys.as_array().is_none_or(|list| !list.is_empty()))
@@ -153,7 +153,7 @@ fn is_short_base64(value: &str, limit: usize) -> bool {
 }
 
 /// How browsers write the ID of a passkey.
-fn credential_id(passkey: &Passkey) -> String {
+pub(super) fn credential_id(passkey: &Passkey) -> String {
     URL_SAFE_NO_PAD.encode(passkey.cred_id())
 }
 

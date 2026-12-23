@@ -7,7 +7,6 @@ import { Spinner } from "../ui/controls";
 import { whenIdle } from "../ui/late";
 import { toast, Toasts } from "../ui/toast";
 import { Hosts } from "../pages/Hosts";
-import { Overlays } from "./Overlays";
 import { createParts, Loaded } from "./parts";
 import { BottomNav, Sidebar } from "./Sidebar";
 import { installShortcuts } from "./shortcuts";
@@ -48,7 +47,6 @@ export function Shell(): JSX.Element {
         <Show when={missing()}><p class="finding loading" role="status"><Spinner />Looking for this session</p></Show>
       </main>
       <BottomNav />
-      <Overlays />
       <Toasts />
     </div>
   );

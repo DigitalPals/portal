@@ -12,6 +12,7 @@ import { findClosedKeys, isClosed } from "../vault/closed";
 import { vaultKeys } from "../vault/entries";
 import { deleteVaultKey, hostsUsingKey, renameVaultKey, startNewVault } from "../vault/manage";
 import { checkVault, passkeyCannotOpen, unlockVault, unreadyPasskeys, vaultAccess, vaultProblem } from "../vault/vault";
+import { goToSetting } from "./settings/jump";
 import "../styles/overlays.css";
 import "../styles/vault.css";
 
@@ -57,7 +58,7 @@ export default function Vault(): JSX.Element {
               <Show when={keys().some(isClosed)}><p class="vault-note">Your passkey can't open the keys marked Locked yet: they were added before a passkey reset. Choose their key file once.</p></Show>
               <p class="vault-note">{vaultAccess() === "locked" ? "" : keys().some(isClosed) ? "It opens the other keys and every key you add here." : "Your passkey opens these keys."} Portal can't read them, and nobody can recover them without your passkey, so keep your key files too.</p>
               <Show when={unreadyPasskeys() > 0}>
-                <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. Sign in with it once, and choose Unlock here with the passkey you use now.</span></p>
+                <p class="callout vault-callout" data-tone="warn"><Icon name="passkey" /><span>{unreadyPasskeys() === 1 ? "Another passkey of yours" : `${unreadyPasskeys()} of your other passkeys`} can't open the vault yet, so don't count on it as a spare. <button type="button" class="link" onClick={() => goToSetting("passkeys")}>Let it open the vault</button> in Settings.</span></p>
               </Show>
             </section>
           </Show>

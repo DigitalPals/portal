@@ -224,7 +224,8 @@ try {
 
   // 8. Signing out.
   await click("Settings");
-  await click("Sign out");
+  await see("This browser never locks"); // the lists above it are there, with buttons for other browsers
+  await click("Sign out", ".setting button");
   await see("Sign in with passkey");
   check(await replay("/api/sync/v2", { "x-portal-key": key }) === 401 && await evaluate("localStorage.getItem('portal.key')") === null, "signing out ends the session on the server");
   await shot("9-signed-out");

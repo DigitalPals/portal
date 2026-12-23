@@ -13,6 +13,11 @@
 use super::*;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderValue, header};
+use clock::Moment;
+use lock::HANDHELD_MINUTES;
+pub(super) use lock::is_locked;
+use login::{Refusal, even_locked};
+use names::Device;
 
 const SESSION_DAYS: i64 = 30;
 /// A session that is used every day still ends this long after signing in.
@@ -28,12 +33,25 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/web/session", get(current).delete(sign_out))
         .route("/api/web/session/start", post(start))
         .route("/api/web/session/finish", post(finish))
+        .merge(lock::routes())
+}
+
+/// Whose browser this is, and whether the passkey has to open it first.
+#[derive(Debug, Serialize)]
+struct Whose {
+    #[serde(flatten)]
+    user: MeResponse,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
+    /// Missing when it never locks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock_after_minutes: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
 struct SignedIn {
     #[serde(flatten)]
-    user: MeResponse,
+    whose: Whose,
     key: String,
 }
 
@@ -67,42 +85,70 @@ async fn finish(
         Ok(Json(request)) => request,
         Err(rejection) => return json_error(rejection.status(), anyhow!(rejection.body_text())),
     };
-    let now = Utc::now();
-    let signed_in = owner::login_finish(&state, request, |db, user_id| {
+    let now = Moment::now();
+    let device = request.device;
+    let signed_in = owner::login_finish(&state, request, |db, passkey| {
         let username = db.query_row(
             "SELECT username FROM users WHERE id = ?1",
-            [user_id],
+            [&passkey.user_id],
             |row| row.get(0),
         )?;
         let user = MeResponse {
-            id: user_id.to_string(),
+            id: passkey.user_id.clone(),
             username,
         };
-        Ok((user, create(db, user_id, user_agent(&headers), now)?))
+        Ok((
+            user,
+            create(db, passkey, &user_agent(&headers), device, &now)?,
+        ))
     });
     match signed_in {
         Ok((user, session)) => {
-            let cookie = session_cookie(&state, &session.token, session.expires_at - now);
+            let cookie = session_cookie(&state, &session.token, session.expires_at - now.time);
+            let whose = Whose {
+                user,
+                locked: false,
+                lock_after_minutes: session.lock_after_minutes,
+            };
             let key = session.key;
-            with_cookie(private(Json(SignedIn { user, key })), &cookie)
+            with_cookie(private(Json(SignedIn { whose, key })), &cookie)
         }
         Err(error) => json_error(StatusCode::UNAUTHORIZED, error),
     }
 }
 
-/// Who is signed in. The client asks this when it starts, so this is also
-/// where a session in use gets its new expiry date.
-async fn current(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (id, username) = match authenticated_user(&state, &headers) {
-        Ok(user) => user,
-        Err(response) => return response,
-    };
-    let response = private(Json(MeResponse { id, username }));
-    match refreshed_cookie(&state, &headers) {
-        Ok(Some(cookie)) => with_cookie(response, &cookie),
-        Ok(None) => response,
-        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+/// Who is signed in, also when it is locked. The client asks this when it starts, so
+/// this is also where a session in use gets its new expiry date.
+async fn current(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Refusal> {
+    let (login, locked) = even_locked(&state, &headers)?;
+    let response = whose(&state, &login, locked)?;
+    if locked {
+        return Ok(response);
     }
+    Ok(with_new_expiry(&state, &headers, response)?)
+}
+
+pub(super) fn whose(state: &AppState, login: &Login, locked: bool) -> Result<Response> {
+    let lock_after_minutes = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("database lock poisoned"))?
+        .query_row(
+            "SELECT lock_after_minutes FROM web_sessions WHERE token_hash = ?1",
+            [&login.token_hash],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let user = MeResponse {
+        id: login.user_id.clone(),
+        username: login.username.clone(),
+    };
+    Ok(private(Json(Whose {
+        user,
+        locked,
+        lock_after_minutes,
+    })))
 }
 
 async fn sign_out(
@@ -112,6 +158,10 @@ async fn sign_out(
 ) -> Response {
     if let Err(response) = require_same_origin(&state, &headers) {
         return response;
+    }
+    // A locked browser can go itself, but it has no say about the others.
+    if query.everywhere && matches!(even_locked(&state, &headers), Ok((_, true))) {
+        return Refusal::Locked.into_response();
     }
     let ended = state
         .db
@@ -137,7 +187,8 @@ async fn sign_out(
     with_cookie(response, &cookie)
 }
 
-/// The login behind the session cookie, or `None` when there is no cookie.
+/// The login behind the session cookie, or `None` when there is no cookie. It can be
+/// locked: see [`login::authenticated_login`].
 #[allow(clippy::result_large_err)]
 pub(super) fn cookie_login(
     state: &AppState,
@@ -198,39 +249,51 @@ struct NewSession {
     token: String,
     key: String,
     expires_at: DateTime<Utc>,
+    lock_after_minutes: Option<i64>,
 }
 
 fn create(
     db: &Connection,
-    user_id: &str,
-    user_agent: String,
-    now: DateTime<Utc>,
+    passkey: &owner::UsedPasskey,
+    user_agent: &str,
+    device: Device,
+    now: &Moment,
 ) -> Result<NewSession> {
     db.execute(
         "DELETE FROM web_sessions WHERE expires_at <= ?1",
-        [now.to_rfc3339()],
+        [now.time.to_rfc3339()],
     )?;
+    let is_handheld = device.touch || names::is_handheld(user_agent);
     let session = NewSession {
         token: random_token(),
         key: random_token(),
-        expires_at: expiry(now, now),
+        expires_at: expiry(now.time, now.time),
+        lock_after_minutes: is_handheld.then_some(HANDHELD_MINUTES),
     };
+    // The ID is for the owner's list of browsers. It has nothing to do with the token.
     db.execute(
-        "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent)
-         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+        "INSERT INTO web_sessions (token_hash, key_hash, user_id, created_at, last_seen_at, expires_at, user_agent,
+           id, passkey_id, active_at, lock_after_minutes, installed, touch)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             token_hash(&session.token),
             token_hash(&session.key),
-            user_id,
-            now.to_rfc3339(),
+            passkey.user_id,
+            now.time.to_rfc3339(),
             session.expires_at.to_rfc3339(),
-            user_agent
+            user_agent,
+            Uuid::new_v4().to_string(),
+            passkey.id,
+            now.to_string(),
+            session.lock_after_minutes,
+            device.installed,
+            device.touch
         ],
     )?;
     audit_db(
         db,
         "login_success",
-        Some(user_id),
+        Some(&passkey.user_id),
         json!({"client_id": "portal-web", "auth_method": "passkey"}),
     )?;
     Ok(session)
@@ -249,40 +312,33 @@ fn find(db: &Connection, proof: &SessionProof, now: DateTime<Utc>) -> Result<Opt
     let Some((user_id, username, expires_at)) = row else {
         return Ok(None);
     };
-    Ok(is_later(&expires_at, now)?.then(|| Login {
+    let is_over = DateTime::parse_from_rfc3339(&expires_at)? <= now;
+    Ok((!is_over).then(|| Login {
         user_id,
         username,
         token_hash: proof.token_hash.clone(),
     }))
 }
 
-/// Whether a session that was proven before is still there.
-pub(super) fn is_valid(db: &Connection, token_hash: &str, now: DateTime<Utc>) -> Result<bool> {
-    let expires_at: Option<String> = db
-        .query_row(
-            "SELECT expires_at FROM web_sessions WHERE token_hash = ?1",
-            [token_hash],
-            |row| row.get(0),
-        )
-        .optional()?;
-    expires_at.map_or(Ok(false), |expires_at| is_later(&expires_at, now))
-}
-
-fn is_later(expires_at: &str, now: DateTime<Utc>) -> Result<bool> {
-    Ok(DateTime::parse_from_rfc3339(expires_at)? > now)
-}
-
-fn refreshed_cookie(state: &AppState, headers: &HeaderMap) -> Result<Option<String>> {
+/// The answer to a request that shows that the session is in use, with a new cookie when
+/// its expiry date moves.
+pub(super) fn with_new_expiry(
+    state: &AppState,
+    headers: &HeaderMap,
+    response: Response,
+) -> Result<Response> {
     let Some(token) = session_token(state, headers) else {
-        return Ok(None);
+        return Ok(response);
     };
     let now = Utc::now();
     let db = state
         .db
         .lock()
         .map_err(|_| anyhow!("database lock poisoned"))?;
-    let expires_at = refresh(&db, token, now)?;
-    Ok(expires_at.map(|expires_at| session_cookie(state, token, expires_at - now)))
+    Ok(match refresh(&db, token, now)? {
+        Some(expires_at) => with_cookie(response, &session_cookie(state, token, expires_at - now)),
+        None => response,
+    })
 }
 
 /// Move the expiry date of a live session, at most once a day.
@@ -290,22 +346,22 @@ fn refresh(db: &Connection, token: &str, now: DateTime<Utc>) -> Result<Option<Da
     let hash = token_hash(token);
     let row = db
         .query_row(
-            "SELECT created_at, last_seen_at FROM web_sessions WHERE token_hash = ?1",
+            "SELECT created_at, expires_at FROM web_sessions WHERE token_hash = ?1",
             [&hash],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    let Some((created_at, last_seen_at)) = row else {
+    let Some((created_at, before)) = row else {
         return Ok(None);
     };
-    let last_seen_at = DateTime::parse_from_rfc3339(&last_seen_at)?.to_utc();
-    if now - last_seen_at < ChronoDuration::hours(REFRESH_AFTER_HOURS) {
+    let expires_at = expiry(DateTime::parse_from_rfc3339(&created_at)?.to_utc(), now);
+    let gained = expires_at - DateTime::parse_from_rfc3339(&before)?.to_utc();
+    if gained < ChronoDuration::hours(REFRESH_AFTER_HOURS) {
         return Ok(None);
     }
-    let expires_at = expiry(DateTime::parse_from_rfc3339(&created_at)?.to_utc(), now);
     db.execute(
-        "UPDATE web_sessions SET last_seen_at = ?1, expires_at = ?2 WHERE token_hash = ?3",
-        params![now.to_rfc3339(), expires_at.to_rfc3339(), hash],
+        "UPDATE web_sessions SET expires_at = ?1 WHERE token_hash = ?2",
+        params![expires_at.to_rfc3339(), hash],
     )?;
     Ok(Some(expires_at))
 }
@@ -436,7 +492,7 @@ pub(super) fn client_address(headers: &HeaderMap) -> String {
         .unwrap_or_default()
 }
 
-fn user_agent(headers: &HeaderMap) -> String {
+pub(super) fn user_agent(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -461,7 +517,9 @@ fn with_cookie(mut response: Response, cookie: &str) -> Response {
 pub(super) mod tests {
     use super::super::tests::test_state;
     use super::owner::SetupMode;
-    use super::owner::tests::{ORIGIN, answer, authenticator, count, mint, register, server};
+    use super::owner::tests::{
+        Authenticator, ORIGIN, answer, authenticator, count, mint, register, server,
+    };
     use super::*;
 
     fn request(headers: &[(&'static str, &str)]) -> HeaderMap {
@@ -496,8 +554,55 @@ pub(super) mod tests {
         ])
     }
 
+    /// Signs a new browser in through the handlers. Returns the headers it sends from then on.
+    pub(in crate::web) async fn sign_in_with(
+        state: &AppState,
+        device: &mut Authenticator,
+        user_agent: &str,
+        page: Value,
+    ) -> HeaderMap {
+        let mut headers = request(&[("origin", ORIGIN), ("user-agent", user_agent)]);
+        let begun = owner::login_start(state, "").unwrap();
+        let mut answer = answer(begun, device).unwrap();
+        answer["device"] = page;
+        let body = Ok(Json(serde_json::from_value(answer).unwrap()));
+        let done = finish(State(state.clone()), headers.clone(), body).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let cookie = done.headers()["set-cookie"].to_str().unwrap();
+        let pair = cookie.split(';').next().unwrap().parse().unwrap();
+        headers.insert("cookie", pair);
+        let key = json(done).await["key"].as_str().unwrap().parse().unwrap();
+        headers.insert("x-portal-key", key);
+        headers
+    }
+
+    /// Who the server says these headers belong to.
+    pub(in crate::web) async fn whoami(state: &AppState, headers: &HeaderMap) -> Response {
+        current(State(state.clone()), headers.clone())
+            .await
+            .into_response()
+    }
+
+    pub(in crate::web) async fn leave(
+        state: &AppState,
+        headers: &HeaderMap,
+        everywhere: bool,
+    ) -> Response {
+        let query = Query(SignOutQuery { everywhere });
+        sign_out(State(state.clone()), headers.clone(), query).await
+    }
+
     fn another_browser(state: &AppState, id: &str) -> NewSession {
-        create(&state.db.lock().unwrap(), id, "Firefox".into(), Utc::now()).unwrap()
+        sign_in(&state.db.lock().unwrap(), id, &Moment::now())
+    }
+
+    /// A computer that signed in with some passkey.
+    fn sign_in(db: &Connection, id: &str, now: &Moment) -> NewSession {
+        let passkey = owner::UsedPasskey {
+            id: "passkey".into(),
+            user_id: id.into(),
+        };
+        create(db, &passkey, "Firefox", Device::default(), now).unwrap()
     }
 
     /// The headers this browser sends with a request from the server's own page.
@@ -517,7 +622,7 @@ pub(super) mod tests {
         }
     }
 
-    async fn json(response: Response) -> Value {
+    pub(in crate::web) async fn json(response: Response) -> Value {
         let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
         serde_json::from_slice(&body.unwrap()).unwrap()
     }
@@ -730,21 +835,21 @@ pub(super) mod tests {
         let db = state.db.lock().unwrap();
         let id = Uuid::new_v4();
         insert_user(&db, id, "owner", "").unwrap();
-        let start = Utc::now();
-        let day = |days: i64| start + ChronoDuration::days(days);
-        let sign_in = || create(&db, &id.to_string(), String::new(), start).unwrap();
+        let start = Moment::now();
+        let day = |days: i64| start.time + ChronoDuration::days(days);
+        let sign_in_at = |now: &Moment| sign_in(&db, &id.to_string(), now);
 
         // Unused: gone after 30 days.
-        let idle = sign_in();
+        let idle = sign_in_at(&start);
         assert_eq!(idle.expires_at, day(30));
         let find = |session: &NewSession, now| find(&db, &proof(session), now).unwrap();
         assert!(find(&idle, day(29)).is_some());
         assert!(find(&idle, day(30)).is_none());
 
         // Used: moves on, but not on every request, and not past the limit.
-        let used = sign_in();
+        let used = sign_in_at(&start);
         let refresh = |now| refresh(&db, &used.token, now).unwrap();
-        let soon = start + ChronoDuration::hours(23);
+        let soon = start.time + ChronoDuration::hours(23);
         assert_eq!(refresh(soon), None);
         assert_eq!(refresh(day(25)), Some(day(55)));
         assert_eq!(refresh(day(25)), None);
@@ -754,7 +859,7 @@ pub(super) mod tests {
         assert!(find(&used, day(90)).is_none());
 
         // The next sign-in removes what has expired.
-        create(&db, &id.to_string(), String::new(), day(91)).unwrap();
+        sign_in_at(&start.later(ChronoDuration::days(91)));
         let rows: i64 = db
             .query_row("SELECT COUNT(*) FROM web_sessions", [], |row| row.get(0))
             .unwrap();
@@ -820,11 +925,15 @@ pub(super) mod tests {
         let mut browser = ours.clone();
         let pair = cookie.split(';').next().unwrap();
         browser.insert("cookie", HeaderValue::from_str(pair).unwrap());
-        let half = current(State(state.clone()), browser.clone()).await;
+        let half = current(State(state.clone()), browser.clone())
+            .await
+            .into_response();
         assert_eq!(half.status(), StatusCode::UNAUTHORIZED);
         let key = done["key"].as_str().unwrap();
         browser.insert("x-portal-key", key.parse().unwrap());
-        let known = current(State(state.clone()), browser.clone()).await;
+        let known = current(State(state.clone()), browser.clone())
+            .await
+            .into_response();
         assert_eq!(known.status(), StatusCode::OK);
         assert!(!known.headers().contains_key("set-cookie"));
         // A day later the same question also moves the expiry date.
@@ -833,11 +942,13 @@ pub(super) mod tests {
             .lock()
             .unwrap()
             .execute(
-                "UPDATE web_sessions SET last_seen_at = ?1",
-                [(Utc::now() - ChronoDuration::days(2)).to_rfc3339()],
+                "UPDATE web_sessions SET expires_at = ?1",
+                [(Utc::now() + ChronoDuration::days(28)).to_rfc3339()],
             )
             .unwrap();
-        let known = current(State(state.clone()), browser.clone()).await;
+        let known = current(State(state.clone()), browser.clone())
+            .await
+            .into_response();
         assert!(
             known.headers()["set-cookie"]
                 .to_str()
@@ -854,7 +965,7 @@ pub(super) mod tests {
         let ended = sign_out(State(state.clone()), browser.clone(), this_one()).await;
         assert_eq!(ended.status(), StatusCode::NO_CONTENT);
         assert_eq!(count(&state, "SELECT COUNT(*) FROM web_sessions"), 0);
-        let unknown = current(State(state.clone()), browser).await;
+        let unknown = current(State(state.clone()), browser).await.into_response();
         assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
         // Signing out twice, or without a cookie, is fine.
         let ended = sign_out(State(state), ours, this_one()).await;
@@ -872,8 +983,8 @@ pub(super) mod tests {
             serde_json::from_value(answer(begun, device).unwrap()).unwrap()
         };
         let finish = |request| {
-            owner::login_finish(&state, request, |db, id| {
-                create(db, id, String::new(), Utc::now())
+            owner::login_finish(&state, request, |db, passkey| {
+                create(db, passkey, "", Device::default(), &Moment::now())
             })
         };
         let session = finish(begin(&mut device)).unwrap();
