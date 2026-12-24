@@ -11,7 +11,7 @@ sources=()
 for archive in "$@"; do
   digest=$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d ' ' -f 1)
   # All: the image's provenance and software list go with it.
-  skopeo copy --all --preserve-digests ${SKOPEO_ARGS:-} "oci-archive:$archive" "docker://$image@sha256:$digest" >&2
+  skopeo copy --all --preserve-digests "oci-archive:$archive" "docker://$image@sha256:$digest" >&2
   sources+=("$image@sha256:$digest")
 done
 docker buildx imagetools create --tag "$image:$version" "${sources[@]}" >&2
