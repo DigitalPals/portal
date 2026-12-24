@@ -82,8 +82,8 @@ commit, then the workflow publishes
 3. Before pushing, run `fast-test`, `cargo fmt --all -- --check` and `cargo audit`. CI fails on all of these.
 4. Do the human test above when it applies.
 5. Commit only intentional files, push to `main` once, and tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z"`.
-6. Follow the jobs by name. The Dockerfile compiles for arm64 on amd64; only the packages of that image are installed
-   under emulation.
+6. Follow the jobs by name. `Image (amd64)` and `Image (arm64)` in the Tests each build and test the image on a machine
+   of that platform; `Publish image` publishes those same images and builds nothing.
    If the release fails before a GitHub release exists, fix `main`, move the tag to the fixed commit and run it again.
 
 A new package on ghcr.io starts private. After the first release under the name `portal`, make it public in the package
