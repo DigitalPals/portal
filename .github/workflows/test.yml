@@ -5,6 +5,11 @@ name: Tests
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      keep-images:
+        description: Keep the tested images as artifacts, for the release to publish
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,8 +63,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y openssh-server openssh-client dtach util-linux pkg-config
           sudo mkdir -p /run/sshd
-          # The pinned sidecar exercises legacy iptables inside its own namespace.
-          sudo modprobe iptable_filter
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
       - name: Test the server
@@ -68,20 +71,72 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test the installer
         run: python3 -m unittest discover -s deploy/tests -v
+      - name: Validate real bind-mount guards
+        run: sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-mounts.py
+
+  # The image of each platform, compiled on a machine of that platform and tested there. Beside the server's tests, on
+  # GitHub's runners: a release publishes these very images (release.yml), and nothing kept from another run goes in.
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - name: Read the version
+        id: version
+        run: python3 -c 'import tomllib; print("version=" + tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_OUTPUT"
       - name: Build the container
-        run: docker build -f deploy/Dockerfile -t portal:ci .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: portal:ci
+          build-args: PORTAL_VERSION=${{ steps.version.outputs.version }}
+          provenance: false
+      # The pinned sidecar exercises legacy iptables inside its own namespace.
+      - name: Load the sidecar's kernel module
+        run: sudo modprobe iptable_filter
       - name: Validate actual container bootstrap and restart
         run: python3 scripts/test-container.py portal:ci
       - name: Validate pinned Tailscale networking
         run: python3 scripts/test-sidecar.py portal:ci
       - name: Validate real Docker image import and a real installation
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
-          docker tag portal:ci "localhost/portal:$version"
-          python3 scripts/test-image-import.py "localhost/portal:$version"
-          sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-installer.py "localhost/portal:$version"
-      - name: Validate real bind-mount guards
-        run: sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-mounts.py
+          docker tag portal:ci "localhost/portal:$VERSION"
+          python3 scripts/test-image-import.py "localhost/portal:$VERSION"
+          sudo --preserve-env=GITHUB_ACTIONS python3 scripts/test-installer.py "localhost/portal:$VERSION"
+      # The same build again, from the builder's own cache, now with its provenance and software list.
+      - name: Pack the tested image
+        if: inputs.keep-images
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          outputs: type=oci,dest=${{ runner.temp }}/portal-${{ matrix.arch }}.tar
+          build-args: PORTAL_VERSION=${{ steps.version.outputs.version }}
+          provenance: mode=max
+          sbom: true
+      - name: Check that it is the tested image
+        if: inputs.keep-images
+        run: python3 scripts/same-image.py portal:ci "$RUNNER_TEMP/portal-${{ matrix.arch }}.tar"
+      - uses: actions/upload-artifact@v7
+        if: inputs.keep-images
+        with:
+          name: portal-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/portal-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   fmt:
     name: Format
