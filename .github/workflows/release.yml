@@ -37,11 +37,13 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/portal" >> "$GITHUB_OUTPUT"
 
-  # The full test suite on the tagged commit; nothing is built or published unless it passes.
+  # The full test suite on the tagged commit. It also builds and tests the images; nothing is published unless all passes.
   tests:
     name: Tests
     needs: prepare
     uses: ./.github/workflows/test.yml
+    with:
+      keep-images: true
 
   image:
     name: Publish image
@@ -61,19 +63,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # The images the tests of this run built and tried, not new ones.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: portal-image-*
+          path: images
+          merge-multiple: true
       - name: Publish amd64 and arm64 images
         id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}
-          build-args: PORTAL_VERSION=${{ needs.prepare.outputs.version }}
-          provenance: mode=max
-          sbom: true
-      # arm64 is compiled on amd64, so nothing has run it yet.
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: scripts/publish-images.sh "$IMAGE" "$VERSION" images/portal-amd64.tar images/portal-arm64.tar >> "$GITHUB_OUTPUT"
+      # What the registry hands out, for both platforms.
       - name: Start both images
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}@${{ steps.build.outputs.digest }}
